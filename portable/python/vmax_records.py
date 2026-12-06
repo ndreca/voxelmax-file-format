@@ -78,7 +78,7 @@ def _check_set(kind, records):
 def read(data):
     """Return (kind, records) after checking all outer checksums and lengths."""
     if len(data) < 9 or not data.startswith(MAGIC):
-        raise ValueError("expected compact object file")
+        raise ValueError("expected compact object file; decode the original encoding with vmax_object.ObjectCodec")
     kind, at, records = data[4] >> 6, 4, []
     while at < len(data):
         start = at

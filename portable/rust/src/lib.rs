@@ -79,7 +79,9 @@ fn check_set(file: &ObjectFile<'_>) -> Result<()> {
 /// Verify record bounds, types and checksums. The object model is a separate layer.
 pub fn read(bytes: &[u8]) -> Result<ObjectFile<'_>> {
     if !bytes.starts_with(MAGIC) || bytes.len() < 9 {
-        return Err(bad("missing VXC record"));
+        return Err(bad(
+            "not a compact object file; decode the original encoding with the apple-codec feature",
+        ));
     }
     let mut i = 4;
     let mut file = ObjectFile {
