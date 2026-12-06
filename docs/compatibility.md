@@ -47,7 +47,8 @@ When opening a zipped scene, the app unzips it, copies the scene into the galler
 The gallery's Compress action writes `Name.vmax.zip`:
 
 - entries at the archive root, with no top-level folder, compressed with Deflate;
-- `scene.json`, each object's contents and palette files, `.vxtex` textures, `animations.vmaxa` and `QuickLook/` previews;
+- only the visible objects and groups: hidden ones and their files are left out;
+- a `scene.json` written from the app's model, the visible objects' contents and palette files, `.vxtex` textures, `animations.vmaxa`, and freshly rendered `QuickLook/` previews;
 - no undo history and no saved selections;
 - object files copied unchanged, so a version 6 scene gives a version 6 archive.
 
