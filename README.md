@@ -27,9 +27,9 @@ The C, Rust and Python readers run on Linux and macOS but cannot inflate LZ4 or 
 
 ## Readers in other languages
 
-Readers in more languages are welcome, in this repository under `portable/<language>/` or in your own. Each one must pass the same checks as the libraries above; [the reader guide](.agents/skills/implement-reader/SKILL.md) gives the reading order through the specification and the definition of done. Open a [New language reader](https://github.com/ndreca/voxelmax-file-format/issues/new?template=new-language-reader.yml) issue first so work is not duplicated. [CONTRIBUTING](CONTRIBUTING.md) says what else is welcome, including tools that use the format and how to work with an AI assistant.
+Readers in more languages are welcome, in this repository under `portable/<language>/` or in your own. [The reader guide](.agents/skills/implement-reader/SKILL.md) gives the reading order through the specification and the definition of done that each one must meet. Open a [New language reader](https://github.com/ndreca/voxelmax-file-format/issues/new?template=new-language-reader.yml) issue first so work is not duplicated. [CONTRIBUTING](CONTRIBUTING.md) says what else is welcome, including tools that use the format and how to work with an AI assistant.
 
-| Language | Where | Reads | Writes | Maintainer |
+| Language | Where | Reads (Beacon only, or app scenes) | Writes | Maintainer |
 | --- | --- | --- | --- | --- |
 | *Yours here* | | | | |
 

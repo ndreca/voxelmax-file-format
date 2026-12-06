@@ -17,12 +17,11 @@ Report problems; do not repair the file unless asked. For every problem give the
    - IDs are unique UUIDs. Every `pid` names a group. No two objects, and no two groups, share `ind[2]`.
    - Colours are `#RRGGBBAA`. `ao`, `ag` and `vl` are in range.
 3. **Files.** Every object's `data` file exists. List missing optional files (palette, history) as notes, not errors. List files no object refers to.
-4. **Encoding.** Recognise each contents, selection and `.vmaxhvsb` file by its first bytes (SPEC §3). At `v` 6 all of them must be compact; below 6 all must be in the original encoding (SPEC §1). A mix is an error.
-5. **Compact files.** Check the record framing and every checksum (SPEC §4). With the Swift package (`swift run`) or the bridge, decode each file fully.
+4. **Encoding.** Recognise each contents, selection and `.vmaxhvsb` file by its first bytes (SPEC §3). Voxel Max writes all of them compact at `v` 6 and in the original encoding below 6 (SPEC §1). Each file is read by its own first bytes, so a mix opens; report it as a warning, because some test builds wrote mixed scenes.
+5. **Compact files.** Check the record framing and every checksum (SPEC §4). On macOS, decode each file fully with the Swift package: `swift run -c release vmax-object contents plist FILE OUT.plist` ([languages](../../../docs/languages.md)).
    Without them, `python3 -I -c 'import sys; sys.path.insert(0, "portable/python"); import vmax_records as v; print(v.read(open(sys.argv[1], "rb").read()))' FILE` checks the framing.
 6. **Palettes** ([palette](../../../docs/palette.md)): settings files are uncompressed binary property lists with `indices`, `current`, `name`, `type` and `transparency`; `colors` is a multiple of 4 bytes; a palette strip PNG is at most 256 × 1.
-7. **History** ([history](../../../docs/history.md)): if an object's contents changed after its history was written, the history is stale; recommend deleting the object's three history files.
-8. **Animation** ([animation](../../../docs/animation.md)): `animations.vmaxa` parses, `format_version` is supported, and every track's `targetID` names an object or group in `scene.json`.
+7. **Animation** ([animation](../../../docs/animation.md)): `animations.vmaxa` parses, `format_version` is supported, and every track's `targetID` names an object or group in `scene.json`.
 
 ## Report
 

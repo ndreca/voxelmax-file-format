@@ -1,12 +1,11 @@
 name: New language reader
 description: Tell others you are writing a .vmax reader or writer in a new programming language.
 title: "Reader: <language>"
-labels: ["new reader"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you! Follow `.agents/skills/implement-reader/SKILL.md`; it works for people and AI assistants alike. A reader is done when it reproduces `interop/vectors/beacon-summary.txt` for both Beacon archives.
+        Thank you! Follow `.agents/skills/implement-reader/SKILL.md`; it works for people and AI assistants alike. A reader is done when it meets the definition of done in that guide.
   - type: input
     id: language
     attributes:
