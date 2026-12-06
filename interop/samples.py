@@ -66,47 +66,61 @@ check("Python, Beacon compact directory", directory(compact_dir), portable_metad
 check("Python, Beacon-compact.vmax.zip", compact_zip, portable_metadata)
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
-    inspect, rewrite = tmp / "inspect", tmp / "rewrite"
-    for source, exe in (("portable/c/inspect.c", inspect), ("interop/rewrite.c", rewrite)):
-        run("cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", source, "-o", exe)
-    original = tmp / "original.vmaxb"
-    original.write_bytes(original_zip("contents.vmaxb"))
-    truncated = tmp / "truncated.vmaxb"
-    truncated.write_bytes((compact_dir / "contents.vmaxb").read_bytes()[:6])
-    lone_index = tmp / "lone-index.vmaxb"
-    lone_index.write_bytes(bytes.fromhex("5658431a82616263c3455957"))
-    for path, hinted in ((original, True), (truncated, False), (lone_index, False)):
-        for reader, cmd in (("C", [inspect]), ("Rust", ["cargo", "run", "--quiet", "--locked", "--manifest-path",
-                                                        manifest, "--example", "inspect", "--"])):
-            result = subprocess.run([str(a) for a in cmd + [path]], cwd=root, capture_output=True, text=True)
-            if result.returncode == 0 or result.stdout or ("codec" in result.stderr.lower()) != hinted:
-                raise AssertionError(f"{reader} on {path.name}: {result.returncode} {result.stderr!r}")
+    inspect, rewrite, ctest = tmp / "inspect", tmp / "rewrite", tmp / "test"
+    sanitize = ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    for source, exe in (("portable/c/inspect.c", inspect), ("interop/rewrite.c", rewrite), ("portable/c/test.c", ctest)):
+        run("cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", *sanitize, source, "-o", exe)
+    run(ctest)
+    run("cargo", "build", "--quiet", "--locked", "--manifest-path", manifest, "--examples", "--target-dir", tmp / "rust")
+    rust_inspect, rust_rewrite = tmp / "rust/debug/examples/inspect", tmp / "rust/debug/examples/rewrite"
+
+    def declines(label, cmd, path, hinted):
+        result = subprocess.run([str(a) for a in cmd + [path]], cwd=root, capture_output=True)
+        stderr = result.stderr.decode(errors="replace")
+        if (result.returncode != 1 or result.stdout or "Sanitizer" in stderr
+                or (hinted is not None and ("codec" in stderr.lower()) != hinted)):
+            raise AssertionError(f"{label} on {path.name}: {result.returncode} {stderr!r}")
+
+    def python_declines(label, action, path, hinted):
         try:
-            vx.read(path.read_bytes())
+            action(path.read_bytes())
         except ValueError as error:
-            if ("Codec" in str(error)) != hinted:
-                raise AssertionError(f"Python on {path.name}: {error}")
+            if hinted is not None and ("Codec" in str(error)) != hinted:
+                raise AssertionError(f"{label} on {path.name}: {error}")
         else:
-            raise AssertionError(f"Python accepted {path.name}")
-    print("C, Rust and Python decline original Beacon contents with a pointer to the Apple codec, and reject truncated files and a lone index")
+            raise AssertionError(f"{label} accepted {path.name}")
+
+    beacon = (compact_dir / "contents.vmaxb").read_bytes()
+    bad = {"original.vmaxb": (original_zip("contents.vmaxb"), True), "empty.vmaxb": (b"", None),
+           "two-bytes.vmaxb": (beacon[:2], None), "six-bytes.vmaxb": (beacon[:6], False),
+           "eight-bytes.vmaxb": (beacon[:8], False),
+           "lone-index.vmaxb": (bytes.fromhex("5658431a82616263c3455957"), False)}
+    for name, (data, hinted) in bad.items():
+        path = tmp / name
+        path.write_bytes(data)
+        for label, cmd in (("C inspect", [inspect]), ("Rust inspect", [rust_inspect]),
+                           ("C rewrite", [rewrite]), ("Rust rewrite", [rust_rewrite])):
+            declines(label, cmd, path, hinted)
+        python_declines("Python read", vx.read, path, hinted)
+        python_declines("Python rewrite", lambda d: vx.write(*vx.read(d)), path, hinted)
+    print("Readers and rewriters in C, Rust and Python reject the original encoding, short files and a lone index;"
+          " C runs under AddressSanitizer and UndefinedBehaviorSanitizer")
+
     generated = tmp / "Generated.vmax"
     make(generated)
     check("Python generator output", directory(generated), portable_metadata)
     source = compact_dir / "contents.vmaxb"
-    outputs = {"Python": vx.write(*vx.read(source.read_bytes())),
-               "C": run(rewrite, source),
-               "Rust": cargo("rewrite", source)}
+    outputs = {"Python": vx.write(*vx.read(beacon)), "C": run(rewrite, source), "Rust": run(rust_rewrite, source)}
     for writer, data in outputs.items():
-        if data != source.read_bytes():
+        if data != beacon:
             raise AssertionError(f"{writer} rewrite changed the bytes")
         written = tmp / f"{writer}.vmaxb"
         written.write_bytes(data)
-        readers = {"Python": framing(data), "C": run(inspect, written).decode(),
-                   "Rust": cargo("inspect", written).decode()}
+        readers = {"Python": framing(data), "C": run(inspect, written).decode(), "Rust": run(rust_inspect, written).decode()}
         if len(set(readers.values())) != 1:
             raise AssertionError(f"{writer} output read differently: {readers}")
         files = {"contents.vmaxb": data}
-        check(f"{writer} writer, read back by C, Rust and Python",
+        check(f"{writer} rewrite is byte-identical, C, Rust and Python list the same records, and Python decodes it",
               lambda name: files.get(name) or directory(compact_dir)(name), portable_metadata)
 
     if bridge:
@@ -115,8 +129,8 @@ with tempfile.TemporaryDirectory() as tmp:
         run("cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "interop/object_plist.c", f"-L{bridge.parent}",
             "-lVXSceneBridge", f"-Wl,-rpath,{bridge.parent}", "-o", tmp / "object_plist")
         to_plist = lambda data: codec.convert(data, "contents", "plist")
-        check("Swift codec, Beacon.vmax.zip (original)", original_zip, to_plist)
-        check("Swift codec, Beacon-compact.vmax.zip", compact_zip, to_plist)
+        check("Swift codec expands Beacon.vmax.zip (original) and Python decodes the plist", original_zip, to_plist)
+        check("Swift codec expands Beacon-compact.vmax.zip and Python decodes the plist", compact_zip, to_plist)
         swift_compact = codec.convert(original_zip("contents.vmaxb"), "contents", "compact")
         swift_original = codec.convert(compact_zip("contents.vmaxb"), "contents", "original")
         for label, data in (("original", original_zip("contents.vmaxb")), ("compact", compact_zip("contents.vmaxb")),
@@ -126,15 +140,15 @@ with tempfile.TemporaryDirectory() as tmp:
             plists = {"Python": to_plist(data), "C": run(tmp / "object_plist", "contents", path),
                       "Rust": cargo("plist", "contents", path, features=["apple-codec"])}
             if len(set(plists.values())) != 1:
-                raise AssertionError(f"{label}: bridge callers disagree")
-            check(f"C, Rust and Python through the Swift codec, {label}", lambda n: data if n == "contents.vmaxb"
-                  else compact_zip(n), lambda d, p=plists["C"]: p)
+                raise AssertionError(f"{label}: bridge wrappers disagree")
+            check(f"C, Rust and Python wrappers return the same Swift codec plist and Python decodes it, {label}",
+                  lambda n: data if n == "contents.vmaxb" else compact_zip(n), lambda d, p=plists["C"]: p)
         written = tmp / "swift.vmaxb"
         written.write_bytes(swift_compact)
         readers = {"Python": framing(swift_compact), "C": run(inspect, written).decode(),
-                   "Rust": cargo("inspect", written).decode()}
+                   "Rust": run(rust_inspect, written).decode()}
         if len(set(readers.values())) != 1:
             raise AssertionError(f"Swift-written compact file read differently: {readers}")
-        print("Swift-written compact Beacon: identical framing in C, Rust and Python:", readers["C"].strip())
+        print("Swift-written compact Beacon: C, Rust and Python list the same records:", readers["C"].strip())
     else:
         print("Original encoding skipped: pass the VXSceneBridge library path to decode it")

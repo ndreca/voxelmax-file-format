@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
     long n = ftell(fp);
     if (n < 1 || fseek(fp, 0, SEEK_SET)) { fclose(fp); return 1; }
     uint8_t *in = malloc((size_t)n);
-    if (!in || fread(in, 1, (size_t)n, fp) != (size_t)n) { fclose(fp); return 1; }
+    if (!in || fread(in, 1, (size_t)n, fp) != (size_t)n) { fclose(fp); free(in); return 1; }
     fclose(fp);
     uint8_t *out = NULL;
     size_t size = 0;
