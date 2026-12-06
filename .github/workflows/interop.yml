@@ -4,16 +4,26 @@ permissions:
   contents: read
 jobs:
   portable:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
-      - run: python3 interop/check.py
+      - run: cargo clippy --locked --all-targets --manifest-path portable/rust/Cargo.toml -- -D warnings
+      - run: python3 -I interop/check.py
+      - run: python3 -I interop/samples.py
   apple:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
+      - run: swift build
+      - run: swift test
       - run: swift test -c release
       - run: swift build -c release --product VXSceneBridge
-      - run: python3 interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
+      - run: cargo clippy --locked --all-targets --features apple-codec --manifest-path portable/rust/Cargo.toml -- -D warnings
+      - run: python3 -I interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
+      - run: python3 -I interop/samples.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"

@@ -23,6 +23,8 @@ Read `MyBeacon.vmax/scene.json` to find the tower's UUID. The same UUID is the p
 
 The portable APIs verify record framing and stored checksums. Their payloads stay compressed when the file says LZ4 or LZFSE. The Apple codec expands those records and interprets snapshot data. The original encoding uses LZFSE-compressed binary plists. [Installation, reading and writing in each language](docs/languages.md)
 
+The C, Rust and Python readers run on Linux and macOS but cannot inflate LZ4 or LZFSE themselves, so they decline the original encoding with an error that points to the Apple codec. The compact Beacon keeps its metadata raw, so Python reads its voxels with `plistlib`. Files saved by Voxel Max usually compress that record with LZFSE. C and Rust hand you the stored bytes and include no property-list, PNG or JSON parser. The Swift package and the Apple codec need macOS, iOS or Mac Catalyst.
+
 ## What's in a scene?
 
 | File | Role |
@@ -34,7 +36,7 @@ The portable APIs verify record framing and stored checksums. Their payloads sta
 
 ## Verify a reader
 
-Run `python3 interop/check.py` with a C99 compiler and Cargo. It checks the same checked-in beacon and history bytes with three independent implementations, including corrupt and truncated input. On macOS, also run:
+Run `python3 interop/check.py` with a C99 compiler and Cargo. It checks the same checked-in beacon and history bytes with three independent implementations, including corrupt and truncated input. Then run `python3 interop/samples.py`. It reads both Beacon downloads and the unpacked scene, compares voxel positions, colour indices, palette and animation with [the shared summary](interop/vectors/beacon-summary.txt), and reads back the files that Python, C and Rust write. On macOS, pass the path of `libVXSceneBridge.dylib` to `samples.py` to include the original encoding and the Swift writer; `swift test` checks the same summary in Swift. GitHub Actions runs these checks on Ubuntu and macOS. On macOS, also run:
 
 ```sh
 swift test -c release
@@ -42,4 +44,6 @@ swift build -c release --product VXSceneBridge
 python3 interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
 ```
 
-Code and the generated Beacon example are [MIT licensed](LICENSE). The specifications and guides are [CC BY 4.0](LICENSE-SPEC).
+To check your own scenes too, set `VXSCENE_CORPUS` to one or more folders of `.vmax` scenes, separated by `:`, before `swift test`. Without it, those tests are skipped.
+
+Code, the Beacon sample in `Samples/` (the scene from `examples/make_beacon.py` and both downloads made from it) and the test vectors are [MIT licensed](LICENSE). The specifications and guides are [CC BY 4.0](LICENSE-SPEC). The repository contains no other artwork.

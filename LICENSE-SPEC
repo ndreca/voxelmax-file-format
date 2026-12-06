@@ -10,4 +10,6 @@ credit, provide a link to the license, and indicate if changes were made.
 Full legal text: https://creativecommons.org/licenses/by/4.0/legalcode
 Summary: https://creativecommons.org/licenses/by/4.0/
 
-The code, generated Beacon scene and interoperability vectors are licensed under the MIT License in LICENSE.
+The code, the Beacon sample in Samples/ (the scene from examples/make_beacon.py and
+both downloads made from it) and the interoperability vectors are licensed under
+the MIT License in LICENSE. The repository contains no other artwork.
