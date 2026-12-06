@@ -1,0 +1,10 @@
+voxels 524
+voxel-sha256 c6facaf587d12694e074e42ef9d476f26580aecf34bf8c3c79e738bc1876c7d0
+bounds 1 1 0 9 9 11
+colours 0:277 1:100 2:147
+palette 254459ff df6651ff ffd373ff
+palette-sha256 4b89ad4b15943287e9a9d82b6564c4f36b598781e4c83d789648876c80274499
+animation-format 1 clips 1
+clip Beacon lift duration 1 fps 24 loop loop markers Apex@0.5
+track position Beacon 0=0,0,0:linear;0.5=0,0,3:linear;1=0,0,0:linear
+plays Beacon lift on Beacon at 0 speed 1
