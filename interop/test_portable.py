@@ -1,0 +1,71 @@
+"""Conformance tests using the same bytes in the C, Rust and Python examples."""
+from pathlib import Path
+import plistlib
+import sys
+import tempfile
+import unittest
+from uuid import UUID
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "portable/python"), str(ROOT / "examples")]
+import vmax_records as v
+from make_beacon import make
+
+
+class FormatTests(unittest.TestCase):
+    def test_wire_vectors(self):
+        empty = bytes.fromhex("5658431ac09575f091")
+        self.assertEqual(v.write(v.HISTORY, [v.Record(v.NONE, v.RAW, b"")]), empty)
+        self.assertEqual(v.write(*v.read(empty)), empty)
+        for n in range(len(empty)):
+            with self.assertRaises(ValueError):
+                v.read(empty[:n])
+        for i in range(len(empty)):
+            damaged = bytearray(empty)
+            damaged[i] ^= 1
+            with self.assertRaises(ValueError):
+                v.read(damaged)
+
+    def test_record_layouts(self):
+        # The outer framing carries compressed bytes unchanged.
+        rows = [v.Record(v.META, v.RAW, b"bplist00" + bytes(300)),
+                v.Record(v.SIDX, v.LZ4, b"opaque", 500),
+                v.Record(v.SDAT, v.LZFSE, b"opaque", 800)]
+        wire = v.write(v.CONTENTS, rows)
+        self.assertEqual(v.write(*v.read(wire)), wire)
+        for tag in (0xc0, 0xf8, 0xfe):
+            with self.assertRaises(ValueError):
+                v.read(v.MAGIC + bytes([tag]) + bytes(8))
+        with self.assertRaises(ValueError):
+            v.write(v.CONTENTS, [v.Record(v.META, v.LZ4, b"abc", 40)])
+        with self.assertRaises(ValueError):
+            v.write(v.HISTORY, [v.Record(v.SDAT, v.RAW, b"x")])
+
+    def test_beacon(self):
+        scene = ROOT / "Samples/Beacon.vmax"
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = Path(tmp) / "Beacon.vmax"
+            make(generated)
+            for p in scene.iterdir():
+                self.assertEqual(p.read_bytes(), (generated / p.name).read_bytes(), p.name)
+        import json
+        manifest = json.loads((scene / "scene.json").read_text())
+        obj, = manifest["objects"]
+        kind, (record,) = v.read((scene / obj["data"]).read_bytes())
+        self.assertEqual((kind, record.record_type, record.codec), (v.CONTENTS, v.META, v.RAW))
+        voxels, = plistlib.loads(record.stored)["voxels"]
+        self.assertEqual(len(voxels), 32**3)
+        self.assertEqual(set(voxels), {0, 1, 2, 3})
+        doc = json.loads((scene / "animations.vmaxa").read_text())
+        clip, = doc["clips"]
+        track, = clip["tracks"]
+        action, = doc["scene_composition"]
+        self.assertEqual(UUID(track["targetID"]), UUID(obj["id"]))
+        self.assertEqual(action["element_id"], obj["id"])
+        self.assertEqual(action["clip_id"], clip["id"])
+        self.assertEqual([(k["time"]*clip["frameRate"], k["value"]["vector3"]["z"])
+                          for k in track["keyframes"]], [(0, 0), (12, 3), (24, 0)])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+[package]
+name = "vmax-records"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Read and write compact Voxel Max object records"
+publish = false
+
+[features]
+apple-codec = []

@@ -1,0 +1,13 @@
+Copyright (c) 2026 ndreca
+
+The specification (SPEC.md), README.md and guides in docs/
+are licensed under
+the Creative Commons Attribution 4.0 International License (CC BY 4.0).
+
+You may share and adapt them for any purpose, provided you give appropriate
+credit, provide a link to the license, and indicate if changes were made.
+
+Full legal text: https://creativecommons.org/licenses/by/4.0/legalcode
+Summary: https://creativecommons.org/licenses/by/4.0/
+
+The code, generated Beacon scene and interoperability vectors are licensed under the MIT License in LICENSE.

@@ -1,0 +1,48 @@
+import Foundation
+
+enum SnapshotFileFields {
+    static func read(_ entry: [String: Any]) throws -> HistorySnapshot {
+        let (decoded, valid) = try HistoryCoder.snapshot(entry)
+        var snapshot = decoded
+        guard valid else { throw VXFormatError.malformed("invalid file snapshot") }
+        let canonical = CBOR.from(plist: generated(snapshot).foundationValue)
+        snapshot.v1Extras = changes(from: canonical, to: .from(plist: entry))?.encoded
+        return snapshot
+    }
+
+    static func generated(_ snapshot: HistorySnapshot) -> PlistValue {
+        let id: [String: Any] = ["s": snapshot.session, "c": snapshot.chunk, "t": snapshot.type]
+        var storage: [String: Any] = ["id": id, "st": snapshot.stats.plist]
+        storage["ds"] = snapshot.voxels?.data
+        storage["lc"] = snapshot.masks?.occupied
+        storage["dlc"] = snapshot.masks?.deselected
+        return V1Values.plist(.from(plist: ["s": storage]))
+    }
+
+    static func olderEntry(_ snapshot: HistorySnapshot) throws -> PlistValue {
+        let entry = generated(snapshot)
+        guard let fields = snapshot.v1Extras else { return entry }
+        return V1Values.plist(restore(CBOR.from(plist: entry.foundationValue), try CBORDecoder.decode(fields)))
+    }
+
+    private static func changes(from base: CBOR, to value: CBOR) -> CBOR? {
+        guard base != value else { return nil }
+        guard let old = base.mapValue, let new = value.mapValue else { return value }
+        var fields: [CBOR: CBOR] = [:]
+        for (key, v) in new {
+            if let before = old[key] { fields[key] = changes(from: before, to: v) }
+            else { fields[key] = v }
+        }
+        for key in old.keys where new[key] == nil { fields[key] = .null }
+        return .map(fields)
+    }
+
+    private static func restore(_ value: CBOR, _ fields: CBOR) -> CBOR {
+        guard var result = value.mapValue, let updates = fields.mapValue else { return fields }
+        for (key, v) in updates {
+            if v.isNull { result.removeValue(forKey: key) }
+            else { result[key] = result[key].map { restore($0, v) } ?? v }
+        }
+        return .map(result)
+    }
+}

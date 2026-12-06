@@ -1,0 +1,19 @@
+name: Format interoperability
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: python3 interop/check.py
+  apple:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: swift test -c release
+      - run: swift build -c release --product VXSceneBridge
+      - run: python3 interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
