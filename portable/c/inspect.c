@@ -20,10 +20,21 @@ int main(int argc, char **argv) {
     }
     size_t pos = 0;
     vmax_record r;
+    unsigned count[VMAX_MASK + 1] = {0};
     do {
         if (!vmax_next(bytes, (size_t)length, &pos, &r)) {
             fputs("Invalid compact record or checksum\n", stderr); free(bytes); return 1;
         }
+        count[r.type]++;
+    } while (r.more);
+    if (count[VMAX_META] != (r.kind == VMAX_CONTENTS) || count[VMAX_SIDX] > 1 ||
+        count[VMAX_SMSK] + count[VMAX_MASK] > 1 ||
+        (count[VMAX_SDAT] + count[VMAX_SMSK] + count[VMAX_MASK] && !count[VMAX_SIDX])) {
+        fputs("Invalid record set\n", stderr); free(bytes); return 1;
+    }
+    pos = 0;
+    do {
+        vmax_next(bytes, (size_t)length, &pos, &r);
         printf("kind=%u record=%u codec=%u stored=%zu\n", r.kind, r.type, r.codec, r.size);
     } while (r.more);
     free(bytes);
