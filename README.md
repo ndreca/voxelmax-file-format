@@ -42,4 +42,6 @@ swift build -c release --product VXSceneBridge
 python3 interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
 ```
 
-Code and the generated Beacon example are [MIT licensed](LICENSE). The specifications and guides are [CC BY 4.0](LICENSE-SPEC).
+To check your own scenes too, set `VXSCENE_CORPUS` to one or more folders of `.vmax` scenes, separated by `:`, before `swift test`. Without it, those tests are skipped.
+
+Code, the Beacon sample in `Samples/` (the scene from `examples/make_beacon.py` and both downloads made from it) and the test vectors are [MIT licensed](LICENSE). The specifications and guides are [CC BY 4.0](LICENSE-SPEC). The repository contains no other artwork.

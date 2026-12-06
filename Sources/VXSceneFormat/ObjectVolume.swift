@@ -1,6 +1,6 @@
 import Foundation
 
-public struct V2VolumeChunk: Sendable {
+public struct ObjectVolumeChunk: Sendable {
     public let id: Int
     public let session: Int
     public let type: Int
@@ -9,8 +9,8 @@ public struct V2VolumeChunk: Sendable {
     public let masks: SnapshotLayerMasks?
 }
 
-public struct V2VolumeRead: Sendable {
+public struct ObjectVolume: Sendable {
     public let metadata: PlistValue
     public let palette: PlistValue?
-    public let chunks: [V2VolumeChunk]
+    public let chunks: [ObjectVolumeChunk]
 }

@@ -36,18 +36,18 @@ public enum ObjectContentsFile {
         try FileSnapshotRuns.decode(file, each: each)
     }
 
-    public static func decodeVolume(_ data: Data, palette: PlistValue? = nil) throws -> V2VolumeRead {
+    public static func decodeVolume(_ data: Data, palette: PlistValue? = nil) throws -> ObjectVolume {
         var metadata: PlistValue = .dict([])
-        var chunks: [V2VolumeChunk] = []
+        var chunks: [ObjectVolumeChunk] = []
         try decode(data, metadata: { bytes in
             metadata = try V1Values.plist(.from(plist: HistoryCoder.plistRoot(bytes)))
         }, each: { snap in
-            chunks.append(V2VolumeChunk(id: snap.chunk, session: snap.session, type: snap.type, stats: snap.stats,
+            chunks.append(ObjectVolumeChunk(id: snap.chunk, session: snap.session, type: snap.type, stats: snap.stats,
                                         voxels: snap.voxels ?? ChunkVoxels(first: 0, data: Data()), masks: snap.masks))
         })
         let embedded: PlistValue?
         if case .dict? = metadata["pal"] { embedded = metadata["pal"] } else { embedded = nil }
-        return V2VolumeRead(metadata: metadata, palette: palette ?? embedded, chunks: chunks)
+        return ObjectVolume(metadata: metadata, palette: palette ?? embedded, chunks: chunks)
     }
 
     static func v1Contents(_ data: Data) throws -> (metadata: Data, snapshots: [HistorySnapshot]) {
