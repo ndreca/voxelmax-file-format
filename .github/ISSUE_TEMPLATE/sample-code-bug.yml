@@ -1,0 +1,45 @@
+name: Sample code bug
+description: A library, example or interop check in this repository crashes, rejects a valid file, accepts an invalid one, or gives a wrong result.
+title: "Bug: <language>"
+body:
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language
+      options:
+        - Swift
+        - C
+        - Rust
+        - Python
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, toolchain version, and the commit you built.
+      placeholder: macOS 26.2, Swift 6.2, commit abc1234
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The exact command you ran, from the repository root.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What it printed, and what you expected instead.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: Input file
+      description: If a file triggers it, attach it or say how to make it. Only share files you have the right to share.

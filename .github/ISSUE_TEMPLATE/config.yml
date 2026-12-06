@@ -1,1 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/ndreca/voxelmax-file-format/blob/main/CONTRIBUTING.md
+    about: What contributions are welcome, how to work with an AI assistant, and how pull requests are reviewed.
+  - name: Voxel Max for developers
+    url: https://voxelmax.com/developers
+    about: The format, sample scenes and tools built on them.

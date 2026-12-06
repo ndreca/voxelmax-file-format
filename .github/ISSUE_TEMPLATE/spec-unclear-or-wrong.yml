@@ -1,0 +1,35 @@
+name: Spec unclear or wrong
+description: A passage in SPEC.md or docs/ is wrong, contradicts another passage, or does not say how to handle a case.
+title: "Spec: <section>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! This repository describes the format Voxel Max reads and writes; issues can fix the description, not change the format. To propose a format change, explain it in the last box. `.agents/skills/report-spec-issue/SKILL.md` walks through a good report.
+  - type: input
+    id: section
+    attributes:
+      label: File and section
+      placeholder: SPEC.md §4, or docs/palette.md "Reading order"
+    validations:
+      required: true
+  - type: textarea
+    id: quote
+    attributes:
+      label: The passage
+      description: Quote the exact sentences.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is unclear or wrong
+      description: What you expected, what you found, and how you checked it (a sample file, a test vector, a command and its output, or what Voxel Max did, with its version).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested wording
+      description: Optional. The smallest change that fixes it.
