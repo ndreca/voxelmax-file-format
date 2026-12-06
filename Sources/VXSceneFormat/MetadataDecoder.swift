@@ -2,7 +2,7 @@ import Foundation
 
 extension PlistValue {
     public func decoder(userInfo: [CodingUserInfoKey: any Sendable] = [:]) -> any Decoder {
-        V2MetadataDecoder(value: self, codingPath: [], userInfo: userInfo)
+        ObjectMetadataDecoder(value: self, codingPath: [], userInfo: userInfo)
     }
 
     public var foundationValue: Any {
@@ -22,14 +22,14 @@ extension PlistValue {
     }
 }
 
-private struct V2MetadataDecoder: Decoder, SingleValueDecodingContainer {
+private struct ObjectMetadataDecoder: Decoder, SingleValueDecodingContainer {
     let value: PlistValue
     let codingPath: [any CodingKey]
     let userInfo: [CodingUserInfoKey: Any]
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
         guard case let .dict(pairs) = value else { throw mismatch([String: PlistValue].self) }
-        return KeyedDecodingContainer(V2MetadataKeyed<Key>(
+        return KeyedDecodingContainer(ObjectMetadataKeyed<Key>(
             decoder: self,
             values: Dictionary(pairs, uniquingKeysWith: { _, last in last })
         ))
@@ -37,7 +37,7 @@ private struct V2MetadataDecoder: Decoder, SingleValueDecodingContainer {
 
     func unkeyedContainer() throws -> any UnkeyedDecodingContainer {
         guard case let .array(values) = value else { throw mismatch([PlistValue].self) }
-        return V2MetadataUnkeyed(decoder: self, values: values)
+        return ObjectMetadataUnkeyed(decoder: self, values: values)
     }
 
     func singleValueContainer() throws -> any SingleValueDecodingContainer { self }
@@ -47,7 +47,7 @@ private struct V2MetadataDecoder: Decoder, SingleValueDecodingContainer {
     }
 
     func mismatch(_ type: Any.Type) -> DecodingError {
-        .typeMismatch(type, .init(codingPath: codingPath, debugDescription: "Unexpected v2 metadata value"))
+        .typeMismatch(type, .init(codingPath: codingPath, debugDescription: "Unexpected object metadata value"))
     }
 
     func decodeNil() -> Bool {
@@ -112,8 +112,8 @@ private struct V2MetadataDecoder: Decoder, SingleValueDecodingContainer {
     }
 }
 
-private struct V2MetadataKeyed<Key: CodingKey>: KeyedDecodingContainerProtocol {
-    let decoder: V2MetadataDecoder
+private struct ObjectMetadataKeyed<Key: CodingKey>: KeyedDecodingContainerProtocol {
+    let decoder: ObjectMetadataDecoder
     let values: [String: PlistValue]
 
     var codingPath: [any CodingKey] { decoder.codingPath }
@@ -121,9 +121,9 @@ private struct V2MetadataKeyed<Key: CodingKey>: KeyedDecodingContainerProtocol {
 
     func contains(_ key: Key) -> Bool { values[key.stringValue] != nil }
 
-    private func child(_ key: any CodingKey) throws -> V2MetadataDecoder {
+    private func child(_ key: any CodingKey) throws -> ObjectMetadataDecoder {
         guard let value = values[key.stringValue] else {
-            throw DecodingError.keyNotFound(key, .init(codingPath: codingPath, debugDescription: "Missing v2 metadata"))
+            throw DecodingError.keyNotFound(key, .init(codingPath: codingPath, debugDescription: "Missing object metadata"))
         }
         return decoder.child(value, at: key)
     }
@@ -144,7 +144,7 @@ private struct V2MetadataKeyed<Key: CodingKey>: KeyedDecodingContainerProtocol {
     func superDecoder(forKey key: Key) throws -> any Decoder { try child(key) }
 }
 
-private struct V2MetadataUnkeyed: UnkeyedDecodingContainer {
+private struct ObjectMetadataUnkeyed: UnkeyedDecodingContainer {
     struct Index: CodingKey {
         let intValue: Int?
         var stringValue: String { "Index \(intValue ?? 0)" }
@@ -153,7 +153,7 @@ private struct V2MetadataUnkeyed: UnkeyedDecodingContainer {
         init?(stringValue: String) { return nil }
     }
 
-    let decoder: V2MetadataDecoder
+    let decoder: ObjectMetadataDecoder
     let values: [PlistValue]
     var currentIndex = 0
 
@@ -161,9 +161,9 @@ private struct V2MetadataUnkeyed: UnkeyedDecodingContainer {
     var count: Int? { values.count }
     var isAtEnd: Bool { currentIndex >= values.count }
 
-    private func child() throws -> V2MetadataDecoder {
+    private func child() throws -> ObjectMetadataDecoder {
         guard !isAtEnd else {
-            throw DecodingError.valueNotFound(PlistValue.self, .init(codingPath: codingPath, debugDescription: "End of v2 metadata array"))
+            throw DecodingError.valueNotFound(PlistValue.self, .init(codingPath: codingPath, debugDescription: "End of object metadata array"))
         }
         return decoder.child(values[currentIndex], at: Index(intValue: currentIndex))
     }
