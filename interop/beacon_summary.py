@@ -59,7 +59,7 @@ def number(value):
 def summarize(metadata, png, scene, animations):
     cells = voxels(metadata)
     rgba = palette(png)
-    names = {o["id"].upper(): o["name"] for o in scene["objects"]}
+    names = {o["id"].upper(): o["n"] for o in scene["objects"]}
     used = sorted({c for *_, c in cells})
     counts = {c: sum(1 for *_, k in cells if k == c) for c in used}
     lines = [

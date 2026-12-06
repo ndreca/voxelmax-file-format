@@ -68,7 +68,7 @@ final class SampleSceneTests: XCTestCase {
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: scene) as? [String: Any])
         let objects = try XCTUnwrap(manifest["objects"] as? [[String: Any]])
         var names: [String: String] = [:]
-        for object in objects { names[(object["id"] as? String ?? "").uppercased()] = object["name"] as? String }
+        for object in objects { names[(object["id"] as? String ?? "").uppercased()] = object["n"] as? String }
         let used = Set(cells.map { $0[3] }).sorted()
         let hex = { (bytes: ArraySlice<UInt8>) in bytes.map { String(format: "%02x", $0) }.joined() }
         let listing = cells.map { "\($0[0]) \($0[1]) \($0[2]) \($0[3])\n" }.joined()

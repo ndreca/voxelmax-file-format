@@ -42,7 +42,7 @@ def make(dest):
                + chunk(b"IDAT", zlib.compress(b"\0" + colors)) + chunk(b"IEND", b""))
     (dest / "palette.png").write_bytes(palette)
     node = ident("tower")
-    scene = {"v": 6, "cam": camera, "groups": [], "objects": [{"id": node, "name": "Beacon",
+    scene = {"v": 6, "cam": camera, "groups": [], "objects": [{"id": node, "n": "Beacon",
              "ind": [0, 0, 0], "data": "contents.vmaxb", "pal": "palette.png", "hist": "history.vmaxhb",
              "t_p": [0, 0, 0], "t_r": [0, 0, 1, 0], "t_s": [1, 1, 1]}]}
     keys = [{"id": ident(f"key-{i}"), "time": i / 2, "interpolation": "linear",
