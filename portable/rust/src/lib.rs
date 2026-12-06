@@ -78,10 +78,13 @@ fn check_set(file: &ObjectFile<'_>) -> Result<()> {
 }
 /// Verify record bounds, types and checksums. The object model is a separate layer.
 pub fn read(bytes: &[u8]) -> Result<ObjectFile<'_>> {
-    if !bytes.starts_with(MAGIC) || bytes.len() < 9 {
+    if !bytes.starts_with(MAGIC) {
         return Err(bad(
             "not a compact object file; decode the original encoding with the apple-codec feature",
         ));
+    }
+    if bytes.len() < 9 {
+        return Err(bad("truncated compact object file"));
     }
     let mut i = 4;
     let mut file = ObjectFile {

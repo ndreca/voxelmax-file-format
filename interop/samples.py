@@ -64,18 +64,31 @@ compact_zip = archive(root / "Samples/Beacon-compact.vmax.zip")
 original_zip = archive(root / "Samples/Beacon.vmax.zip")
 check("Python, Beacon compact directory", directory(compact_dir), portable_metadata)
 check("Python, Beacon-compact.vmax.zip", compact_zip, portable_metadata)
-try:
-    vx.read(original_zip("contents.vmaxb"))
-except ValueError as error:
-    print(f"Python portable reader declines original Beacon contents: {error}")
-else:
-    raise AssertionError("portable reader accepted original encoding")
-
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     inspect, rewrite = tmp / "inspect", tmp / "rewrite"
     for source, exe in (("portable/c/inspect.c", inspect), ("interop/rewrite.c", rewrite)):
         run("cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", source, "-o", exe)
+    original = tmp / "original.vmaxb"
+    original.write_bytes(original_zip("contents.vmaxb"))
+    truncated = tmp / "truncated.vmaxb"
+    truncated.write_bytes((compact_dir / "contents.vmaxb").read_bytes()[:6])
+    lone_index = tmp / "lone-index.vmaxb"
+    lone_index.write_bytes(bytes.fromhex("5658431a82616263c3455957"))
+    for path, hinted in ((original, True), (truncated, False), (lone_index, False)):
+        for reader, cmd in (("C", [inspect]), ("Rust", ["cargo", "run", "--quiet", "--locked", "--manifest-path",
+                                                        manifest, "--example", "inspect", "--"])):
+            result = subprocess.run([str(a) for a in cmd + [path]], cwd=root, capture_output=True, text=True)
+            if result.returncode == 0 or result.stdout or ("codec" in result.stderr.lower()) != hinted:
+                raise AssertionError(f"{reader} on {path.name}: {result.returncode} {result.stderr!r}")
+        try:
+            vx.read(path.read_bytes())
+        except ValueError as error:
+            if ("Codec" in str(error)) != hinted:
+                raise AssertionError(f"Python on {path.name}: {error}")
+        else:
+            raise AssertionError(f"Python accepted {path.name}")
+    print("C, Rust and Python decline original Beacon contents with a pointer to the Apple codec, and reject truncated files and a lone index")
     generated = tmp / "Generated.vmax"
     make(generated)
     check("Python generator output", directory(generated), portable_metadata)
