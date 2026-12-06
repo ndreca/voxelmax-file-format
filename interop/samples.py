@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -43,6 +44,9 @@ def framing(data):
 
 
 def check(label, read, metadata):
+    objects = json.loads(read("scene.json"))["objects"]
+    if any("n" not in o or "name" in o for o in objects):
+        raise AssertionError(f"{label}: an object name must use the key n, as Voxel Max reads it")
     actual = summarize_files(read, metadata)
     if actual != expected:
         raise AssertionError(f"{label}: summary differs\n{actual}")
