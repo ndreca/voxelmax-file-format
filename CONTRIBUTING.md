@@ -4,7 +4,7 @@ Thank you for helping other tools read and write Voxel Max scenes.
 
 ## What we welcome
 
-- **Readers and writers in new languages**: Go, C#, JavaScript or TypeScript, Kotlin, Java, Zig and others. A reader is ready when it reproduces [`interop/vectors/beacon-summary.txt`](interop/vectors/beacon-summary.txt) exactly for both Beacon archives in `Samples/`. Open a [New language reader](../../issues/new?template=new-language-reader.yml) issue first so work is not duplicated.
+- **Readers and writers in new languages**: Go, C#, JavaScript or TypeScript, Kotlin, Java, Zig and others. A reader is ready when it meets the [definition of done](.agents/skills/implement-reader/SKILL.md#3-definition-of-done) in the reader guide. Open a [New language reader](https://github.com/ndreca/voxelmax-file-format/issues/new?template=new-language-reader.yml) issue first so work is not duplicated.
 - **Tools built on the format**: importers for Blender, Godot or Unity, a web viewer, converters to other voxel formats. These usually live in their own repositories. Open a pull request that adds yours to the list in the README.
 - **Clarity fixes and errata** to the specification: a passage that is wrong, ambiguous or missing. Say how you checked it.
 - **Test vectors**: small files that exercise a rule, added to `interop/vectors/` with the expected result.

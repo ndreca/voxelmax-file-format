@@ -22,30 +22,28 @@ The specification and reference libraries for the Voxel Max `.vmax` scene format
 2. **Voxel Max defines the format.** Pull requests never change the format itself. Spec pull requests only fix wording or errors. Proposals for format changes go to an issue.
 3. **Small pull requests.** One reader, one fix, or one clarification per pull request.
 4. **No reformatting.** Do not reflow, re-indent or rename code or text you are not otherwise changing.
-5. **Every claim is checked.** A reader is done only when it passes the checks in `implement-reader`: it reproduces `interop/vectors/beacon-summary.txt` exactly for the compact Beacon and the unpacked scene, and either reproduces it for the original-encoding archive or declines that file with a clear error. A spec clarification states how it was checked.
+5. **Every claim is checked.** A reader is done only when it meets the definition of done in `implement-reader`. A spec clarification states how it was checked.
 6. **Sign off and disclose.** Every commit carries `Signed-off-by:` from the human who submits it (the [Developer Certificate of Origin](https://developercertificate.org); `git commit -s`). Work done with an AI assistant also carries an `Assisted-by:` trailer naming the tool, for example `Assisted-by: Claude Code`. The human who signs off is responsible for the change.
 7. **No secrets, no private paths, no artwork.** Test data is generated (see `examples/make_beacon.py`) or added as a test vector under the MIT licence.
 
 ## Commands
 
-Run the checks for what you changed. GitHub Actions runs all of them on Ubuntu and macOS.
+Run the checks for what you changed. GitHub Actions runs the first group on Ubuntu and macOS and the Swift group on macOS (`.github/workflows/interop.yml`).
 
 ```sh
-# C, Rust and Python: framing, corrupt and truncated input, round trips (needs a C99 compiler and Cargo)
-python3 -I interop/check.py
+# Ubuntu and macOS (needs a C99 compiler `cc`, Cargo and Python 3)
+cargo clippy --locked --all-targets --manifest-path portable/rust/Cargo.toml -- -D warnings
+python3 -I interop/check.py      # C, Rust and Python: framing, corrupt and truncated input, round trips
+python3 -I interop/samples.py    # compact Beacon files to the shared summary; the original-encoding archive is skipped without the bridge
 
-# Every library reads both Beacon archives to the shared summary
-python3 -I interop/samples.py
-
-# Swift (macOS)
+# macOS only: Swift package, bridge, and the original encoding
+swift build
 swift test
 swift test -c release
 swift build -c release --product VXSceneBridge
+cargo clippy --locked --all-targets --features apple-codec --manifest-path portable/rust/Cargo.toml -- -D warnings
 python3 -I interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
 python3 -I interop/samples.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
-
-# Rust lints
-cargo clippy --locked --all-targets --manifest-path portable/rust/Cargo.toml -- -D warnings
 ```
 
 ## Skills
