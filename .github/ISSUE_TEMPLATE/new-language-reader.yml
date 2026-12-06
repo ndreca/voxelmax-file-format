@@ -1,0 +1,46 @@
+name: New language reader
+description: Tell others you are writing a .vmax reader or writer in a new programming language.
+title: "Reader: <language>"
+labels: ["new reader"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Follow `.agents/skills/implement-reader/SKILL.md`; it works for people and AI assistants alike. A reader is done when it reproduces `interop/vectors/beacon-summary.txt` for both Beacon archives.
+  - type: input
+    id: language
+    attributes:
+      label: Language and version
+      placeholder: Go 1.23
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Reader
+        - Reader and writer
+    validations:
+      required: true
+  - type: dropdown
+    id: home
+    attributes:
+      label: Where will the code live?
+      options:
+        - In this repository, under portable/<language>
+        - In my own repository (listed in the README)
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Libraries you plan to use for ZIP, binary property lists, LZFSE and PNG, or say you will write them.
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Agreement
+      options:
+        - label: I will sign off my commits (git commit -s) and disclose AI assistance with an Assisted-by trailer.
+          required: true
