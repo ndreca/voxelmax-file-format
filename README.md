@@ -4,7 +4,7 @@ Read a voxel object, write an animation, or build a converter for Voxel Max. A `
 
 ## Try it with the beacon
 
-The [Beacon scene](Samples/Beacon.vmax) contains a voxel lighthouse and a one-second loop. Its three position keys raise the tower by three voxel units and bring it back. Recreate the complete scene with Python 3.9 or later in a **new** directory:
+The [Beacon scene](Samples/Beacon.vmax) contains a voxel lighthouse and a one-second loop. [Download the scene archive](Samples/Beacon.vmax.zip?raw=true) to open a copy in Voxel Max. Its three position keys raise the tower by three voxel units and bring it back. Recreate the complete scene with Python 3.9 or later in a **new** directory:
 
 ```sh
 python3 examples/make_beacon.py MyBeacon.vmax

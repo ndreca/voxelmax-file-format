@@ -48,6 +48,11 @@ class FormatTests(unittest.TestCase):
             make(generated)
             for p in scene.iterdir():
                 self.assertEqual(p.read_bytes(), (generated / p.name).read_bytes(), p.name)
+        from zipfile import ZipFile
+        with ZipFile(scene.with_suffix(".vmax.zip")) as archive:
+            self.assertEqual(set(archive.namelist()), {scene.name + "/" + p.name for p in scene.iterdir()})
+            for p in scene.iterdir():
+                self.assertEqual(archive.read(scene.name + "/" + p.name), p.read_bytes())
         import json
         manifest = json.loads((scene / "scene.json").read_text())
         obj, = manifest["objects"]
