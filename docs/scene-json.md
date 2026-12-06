@@ -7,7 +7,7 @@ The rules below were checked against the source of Voxel Max 1.5.59. Where the a
 ## 1. Encoding
 
 - The app writes `scene.json` with `JSONEncoder`, sorted keys, and the "extended wrapper" flag set. That flag adds the cached bounds keys `e_c`, `e_mi` and `e_ma` to every object and group.
-- `v` is the scene version: 2, 3, 4, 5 or 6. Voxel Max 1.5.59 refuses any other value.
+- `v` is the scene version, 0 to 6. Voxel Max 1.5.59 refuses any other value ([compatibility](compatibility.md#scene-versions)).
 - Vectors are JSON arrays: `[x, y, z]` for 3-vectors and `[x, y, z, w]` for 4-vectors. Integer vectors (`ind`) hold integers.
 - IDs are UUID strings.
 - Colours are strings starting with `#`. The reader accepts 3, 4, 6 or 8 hex digits. With 8 digits the order is `RRGGBBAA`. The writer always writes 8 upper-case digits, for example `#151313FF`.
@@ -66,7 +66,7 @@ If `objects` is empty and `oie` is not `true`, the app tries to rebuild the obje
 | `t_po` | `[x,y,z]` | Pivot offset, added to the centre before the pivot is chosen. | `[0,0,0]` | When not zero. |
 | `t_prp` | `[x,y,z]` | Fixed pivot reference position, used for imported joints. Must be finite. | none | When set. |
 | `pid` | string (UUID) | Parent group. | Top level. | When set. |
-| `ind` | `[x,y,z]` integers | Index (§6). | Next free index. | Always. |
+| `ind` | `[x,y,z]` integers | Index (§6). | Next counter value (see §6). Always write it. | Always. |
 | `n` | string | Display name. | none | When set. |
 | `s` | boolean | Selected. | `false` | Only when `true`. |
 | `h` | boolean | Hidden. | `false` | Only when `true`. |
@@ -113,7 +113,7 @@ The writer writes every key above. Angle units are not traced here.
 
 ## 6. `ind` and ordering
 
-`ind` is `[x, y, z]`. The reader keeps a supplied `ind` unchanged and moves its counter past `z`. A missing `ind` gets the next unused `z`. Object counters start at `[0,0,0]` and group counters at `[0,1,0]`.
+`ind` is `[x, y, z]`. The reader keeps a supplied `ind` unchanged and moves its counter past `z`. A missing `ind` gets the next counter value in array order, which can collide with a `z` given explicitly to a later object. Always write `ind`. Object counters start at `[0,0,0]` and group counters at `[0,1,0]`.
 
 Only `z` takes part in ordering and identity:
 
@@ -181,7 +181,7 @@ world(p) = G_root · … · G_parent · T(t_p) · R(t_r) · S(t_s) · p
 
 The centre of voxel `(x, y, z)` is `p = (x + 0.5, y + 0.5, z + 0.5)`.
 
-**Pivot.** `t_pf`, `t_pa`, `t_po` and `t_prp` do not enter the matrix. They choose the handle the editor rotates and scales about. The pivot is a corner, edge or face centre of the box `e_c + t_po + [e_mi, e_ma]`, or `t_prp + t_po` when `t_prp` is set. With the defaults (centre Z, centre) it is the box centre.
+**Pivot.** `t_pf`, `t_pa`, `t_po` and `t_prp` do not enter the matrix. They choose the handle the editor rotates and scales about. The pivot is a corner, edge or face centre of the box `e_c + t_po + [e_mi, e_ma]`, or `t_prp + t_po` when `t_prp` is set. With the defaults (centre Z, centre) it is `e_c + t_po`.
 
 ## 10. Adding an object
 
@@ -201,7 +201,7 @@ A minimal new object in `scene.json`:
 ```
 
 - Use an index not already used by another file in the package, and a `z` in `ind` not used by another object.
-- `contents7.vmaxb` must exist. Without it the scene fails to open.
+- `contents7.vmaxb` must exist. Without it the app cannot load that object.
 - Its metadata plist needs `v` = 4, `cam` with `wa`, `ha`, `px`, `py`, `z`, and `snapshots` (§8). Write the contents in the encoding the scene already uses (SPEC §1).
 - A palette file is optional for loading (§7). The "share selection" export, however, fails when neither `palette7.png` nor `palette7.settings.vmaxpsb` exists.
 - History files are optional (below).
@@ -212,7 +212,7 @@ A minimal new object in `scene.json`:
 - A missing `history{N}.vmaxhb` gives the object a new, empty history.
 - Missing `.vmaxhvsb` or `.vmaxhvsc` files load nothing.
 - If the history references snapshots that are not present, the app drops those sessions, or the whole history.
-- A history file that fails to decode throws.
+- A history file whose container or session list cannot be decoded stops the object from opening for editing. A session whose steps cannot be decoded is kept with no steps.
 
 So deleting all three history files of an edited object is safe; the object opens with no undo steps. Instances that share `data` normally share `hist` too, so the deletion affects all of them.
 
