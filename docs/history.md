@@ -17,7 +17,7 @@ A package without history is normal. The app produces one itself: when the user 
 
 - A missing `.vmaxhb` gives the object a new, empty history.
 - A missing `.vmaxhvsb` or `.vmaxhvsc` loads no snapshots. When undo steps then point at snapshots that are not present, the app discards the sessions up to the newest such step, or the whole history if steps are still missing.
-- A history file that is present but cannot be decoded stops the object from opening for editing. Delete history rather than leave a damaged file.
+- A history file whose container or session list cannot be decoded stops the object from opening for editing; a session whose steps cannot be decoded is kept with no steps. Delete history rather than leave a damaged file.
 
 ## Files
 
@@ -54,6 +54,6 @@ When it loads, the app moves snapshots of older batches from `.vmaxhvsb` into `.
 
 Meshes imported from other formats are stored as Apple object archives. Treat them as opaque and carry them through unchanged.
 
-- **`contents{N}.scndata`** normally holds an LZFSE-compressed `NSKeyedArchiver` archive of the mesh geometry and a map from material properties to texture IDs. An object whose `data` ends in `.scndata` is an imported mesh. A `.scndata` file can instead hold voxel object contents: the app treats it as contents when it starts with the compact contents header, or when it starts with `bvx` and its decompressed bytes do not contain `NSKeyedArchiver`. A converter converts only such files.
+- **`contents{N}.scndata`** normally holds an LZFSE-compressed `NSKeyedArchiver` archive of the mesh geometry and a map from material properties to texture IDs. An object whose `data` ends in `.scndata` is an imported mesh. A `.scndata` file can instead hold voxel object contents: the app treats it as contents when it starts with the compact contents header, or when it starts with `bvx` and its decompressed bytes do not contain `NSKeyedArchiver`. A converter converts only such files, and only the contents file: that object's selection and `.vmaxhvsb` stay in the original encoding, so in this one case a version 6 scene can hold original-encoding files.
 - **`<id>.vxtex`** is an uncompressed `NSKeyedArchiver` archive of one texture, named by a UUID.
 - **`trsc`** in `scene.json` maps each `.scndata` contents name to the ordered list of texture IDs it uses. A tool that copies, renames or drops an imported mesh updates `trsc` and copies, renames or drops the matching `.vxtex` files.
