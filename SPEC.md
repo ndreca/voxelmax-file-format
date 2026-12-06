@@ -4,7 +4,7 @@ This specification describes what the `VXSceneFormat` package in this repository
 
 ## 1. Scene directory
 
-A scene is a directory ending in `.vmax`. Start with `scene.json`. Its references identify the files used by each object. Index zero uses `contents.vmaxb`. Index one uses `contents1.vmaxb`. Gaps are normal. Instances can share a contents file. Preserve such references when rewriting a scene.
+A scene is a directory ending in `.vmax`. It can also arrive as a ZIP archive, and each Voxel Max release opens a known range of versions; see [compatibility and zipped scenes](docs/compatibility.md). Start with `scene.json`. Its references identify the files used by each object. Index zero uses `contents.vmaxb`. Index one uses `contents1.vmaxb`. Gaps are normal. Instances can share a contents file. Preserve such references when rewriting a scene.
 
 | File | Contents |
 | --- | --- |
