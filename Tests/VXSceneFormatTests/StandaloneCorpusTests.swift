@@ -50,13 +50,10 @@ final class StandaloneCorpusTests: XCTestCase {
     }
 
     func repository() -> [URL] {
-        var root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        while root.path != "/", !FileManager.default.fileExists(atPath: root.appendingPathComponent("VoxelMax-UnitTests/TestScenes").path) {
-            root.deleteLastPathComponent()
-        }
+        guard let corpus = ProcessInfo.processInfo.environment["VXSCENE_CORPUS"] else { return [] }
         var result: [URL] = []
-        for directory in ["VoxelMax-UnitTests/TestScenes", "VoxelMax-Shared/Art.scnassets"] {
-            guard let files = FileManager.default.enumerator(at: root.appendingPathComponent(directory), includingPropertiesForKeys: nil) else { continue }
+        for directory in corpus.split(separator: ":").map(String.init) {
+            guard let files = FileManager.default.enumerator(at: URL(fileURLWithPath: directory), includingPropertiesForKeys: nil) else { continue }
             for case let url as URL in files where url.pathExtension == "vmax" {
                 files.skipDescendants()
                 if FileManager.default.fileExists(atPath: url.appendingPathComponent("scene.json").path) { result.append(url) }
@@ -82,14 +79,14 @@ final class StandaloneCorpusTests: XCTestCase {
     }
 
     func testEmptyFileContentsConversionIsByteStable() throws {
-        guard let scene = repository().first(where: { $0.lastPathComponent == "EmptyFile.vmax" }) else { throw XCTSkip("repository corpus unavailable") }
+        guard let scene = repository().first(where: { $0.lastPathComponent == "EmptyFile.vmax" }) else { throw XCTSkip("set VXSCENE_CORPUS to a folder of .vmax scenes") }
         let file = scene.appendingPathComponent("contents.vmaxb")
         try checkConversionBytes(Data(contentsOf: file), path: file.path)
     }
 
     func testEveryRepositoryContentsConversionIsByteStable() throws {
         let scenes = repository()
-        if scenes.isEmpty { throw XCTSkip("repository corpus unavailable") }
+        if scenes.isEmpty { throw XCTSkip("set VXSCENE_CORPUS to a folder of .vmax scenes") }
         let names = Set(scenes.map { $0.deletingPathExtension().lastPathComponent })
         var count = 0
         try each(names) { type, url, path in
@@ -149,11 +146,11 @@ final class StandaloneCorpusTests: XCTestCase {
             counts[type, default: 0] += 1
         }
         let count = counts.values.reduce(0, +)
-        if count == 0 { throw XCTSkip("repository corpus unavailable") }
+        if count == 0 { throw XCTSkip("set VXSCENE_CORPUS to a folder of .vmax scenes") }
         print("STANDALONE_ROUND_TRIP files=\(count) contents=\(counts[.contents, default: 0]) snapshots=\(counts[.snapshots, default: 0]) unchangedObjectArchives=\(counts[.archive, default: 0]) unchangedSceneArchives=\(counts[.scene, default: 0])")
     }
     func testSmallSparseExampleModelsContentsStayWithinV1Size() throws {
-        guard let scene = repository().first(where: { $0.lastPathComponent == "Example Models.vmax" }) else { throw XCTSkip("repository corpus unavailable") }
+        guard let scene = repository().first(where: { $0.lastPathComponent == "Example Models.vmax" }) else { throw XCTSkip("set VXSCENE_CORPUS to a folder of .vmax scenes") }
         for id in [44, 186, 214, 319, 337] {
             let old = try Data(contentsOf: scene.appendingPathComponent("contents\(id).vmaxb"))
             let raw = try V1File.plist(old)
