@@ -1,4 +1,6 @@
 """Verify the Apple shared codec from a non-Swift caller and its C/Rust bindings."""
+from zipfile import ZipFile
+import json
 import ctypes
 import os
 from pathlib import Path
@@ -31,6 +33,16 @@ assert codec.load(empty, "history") == []
 beacon = (root/"Samples/Beacon.vmax/contents.vmaxb").read_bytes()
 meta = codec.load(beacon)
 assert meta == codec.load(codec.dump(meta, output="original"))
+with ZipFile(root / "Samples/Beacon.vmax.zip") as compatible:
+    scene_dir = root / "Samples/Beacon.vmax"
+    assert set(compatible.namelist()) == {scene_dir.name + "/" + p.name for p in scene_dir.iterdir()}
+    encoded = compatible.read("Beacon.vmax/contents.vmaxb")
+    assert not encoded.startswith(b"VXC") and codec.load(encoded) == meta
+    manifest = json.loads((scene_dir / "scene.json").read_bytes())
+    manifest["v"] = 4
+    assert json.loads(compatible.read("Beacon.vmax/scene.json")) == manifest
+    for name in ("palette.png", "animations.vmaxa"):
+        assert compatible.read("Beacon.vmax/" + name) == (scene_dir / name).read_bytes()
 try:
     codec.load(compact, "contents")
 except ValueError:
