@@ -8,10 +8,10 @@ A scene is a directory ending in `.vmax`. Start with `scene.json`. Its reference
 
 | File | Contents |
 | --- | --- |
-| `scene.json` | UTF-8 JSON. The app sorts keys and omits many default values. |
+| `scene.json` | UTF-8 JSON. The app sorts keys and omits many default values. Every key, the placement rules and a minimal new object are in [scene.json](docs/scene-json.md). |
 | `contents{N}.vmaxb` | Voxel object contents in either encoding below. |
 | `contents{N}.selection.vmaxb` | Optional saved selection in the same contents encoding. |
-| `palette{N}.settings.vmaxpsb` | Binary property list of palette colours, material layers and settings. Older scenes can carry a palette strip in `palette{N}.png`. A scene record can still name the PNG when a settings file with that stem exists. |
+| `palette{N}.settings.vmaxpsb` | Binary property list of palette colours, material layers and settings. Older scenes can carry a palette strip in `palette{N}.png`. An object's `pal` always names `palette{N}.png`, and the settings file name is derived from it; the PNG itself may be absent. |
 | `history{N}.vmaxhb`, `scene.vmaxhb` | LZFSE-compressed property lists for object and scene undo sessions respectively. |
 | `history{N}.vmaxhvsb` | Active chunk snapshots in either encoding below. |
 | `history{N}.vmaxhvsc` | Binary property list holding older compressed snapshot batches, grouped by 100 sessions. |
@@ -23,7 +23,7 @@ The integer `v` in `scene.json` is the **scene version**. Version 4 is the usual
 
 The `objects` and `groups` arrays describe the hierarchy. `id` is a UUID, `pid` names the parent when present, and `ind` records ordering. Object keys `data`, `pal` and `hist` name the contents, palette and undo files. Translation `t_p`, axis-angle rotation `t_r` in radians and scale `t_s` compose as translation × rotation × scale. `e_c`, `e_mi` and `e_ma` cache the centre and bounds. `cam` describes the scene camera. Other root settings include `background` and `af`.
 
-History, selections, animations and previews are optional. Read document-relative references within the package. On save, carry other files, unknown keys and newer animation data through unchanged. Stage changes in a sibling directory and replace the original package atomically. On conversion, change the scene version only after every required file has converted successfully, and confirm the staged `scene.json` still decodes before replacing the original. Object file conversion alone does not update `scene.json`.
+History, selections, animations and previews are optional. Read document-relative references within the package. On save, carry other files, unknown keys and newer animation data through unchanged. Voxel Max itself rebuilds `scene.json` from its model and drops keys it does not know. Stage changes in a sibling directory and replace the original package atomically. On conversion, change the scene version only after every required file has converted successfully, and confirm the staged `scene.json` still decodes before replacing the original. Object file conversion alone does not update `scene.json`.
 
 ## 2. Coordinates and voxel bytes
 
