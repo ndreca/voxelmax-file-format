@@ -103,7 +103,7 @@ pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
     if !bytes.starts_with(MAGIC) {
         return v1_contents(bytes);
     }
-    let records = container(bytes, Kind::Contents)?;
+    let (records, runs) = container(bytes, Kind::Contents)?;
     let metas: Vec<&Record> = records.iter().filter(|r| r.code == META).collect();
     let [meta] = metas[..] else {
         return Err(bad("object metadata must be one META record"));
@@ -117,13 +117,14 @@ pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
     }
     Ok(Contents {
         metadata,
-        snapshots: snapshots(&records)?,
+        snapshots: snapshots(&records, &runs)?,
     })
 }
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
-        return snapshots(&container(bytes, Kind::History)?);
+        let (records, runs) = container(bytes, Kind::History)?;
+        return snapshots(&records, &runs);
     }
     let root = plist::parse(&v1_plist(bytes)?)?;
     let entries = root
@@ -235,7 +236,34 @@ struct Record {
     payload: Vec<u8>,
 }
 
-fn container(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
+/// An SDAT record, inflated only when a descriptor first reaches it.
+struct Run<'a> {
+    codec: u8,
+    stored: &'a [u8],
+    raw: Option<usize>,
+}
+
+impl<'a> Run<'a> {
+    fn new(codec: u8, stored: &'a [u8], raw: Option<usize>) -> Result<Self> {
+        let run = Run { codec, stored, raw };
+        if run.size() == 0 || run.size() > RUN_LIMIT {
+            return Err(bad("SDAT length outside 1 byte to 1 MiB"));
+        }
+        Ok(run)
+    }
+
+    fn size(&self) -> usize {
+        self.raw.unwrap_or(self.stored.len())
+    }
+
+    fn inflate(&self) -> Result<Vec<u8>> {
+        codec::decompress(self.codec, self.stored, self.raw)
+    }
+}
+
+type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
+
+fn container(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     if bytes.len() >= 5 && bytes[4] & 0x80 != 0 {
         compact(bytes, kind)
     } else {
@@ -274,12 +302,13 @@ fn length(bytes: &[u8], at: &mut usize) -> Result<usize> {
     Err(bad("record length varint longer than five bytes"))
 }
 
-fn compact(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
+fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     let prefix = if kind == Kind::Contents { 0x80 } else { 0xc0 };
     if bytes[4] & 0xc0 != prefix {
         return Err(bad("object file kind differs from its role"));
     }
     let mut records = Vec::new();
+    let mut runs = Vec::new();
     let mut at = 4;
     loop {
         let start = at;
@@ -317,13 +346,14 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
             return Err(bad("compact record checksum mismatch"));
         }
         if code == 0 {
-            if !records.is_empty() || more || codec != 0 || size != 0 || kind != Kind::History {
+            if start != 4 || more || codec != 0 || size != 0 || kind != Kind::History {
                 return Err(bad("NONE is only valid as the whole empty history"));
             }
+        } else if kind == Kind::History && code == META {
+            return Err(bad("META in a snapshot history file"));
+        } else if code == SDAT {
+            runs.push(Run::new(codec, payload, raw)?);
         } else {
-            if kind == Kind::History && code == META {
-                return Err(bad("META in a snapshot history file"));
-            }
             records.push(Record {
                 code,
                 payload: codec::decompress(codec, payload, raw)?,
@@ -333,10 +363,10 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
             break;
         }
     }
-    Ok(records)
+    Ok((records, runs))
 }
 
-fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
+fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     if bytes.len() < 32 {
         return Err(bad("truncated VXC header"));
     }
@@ -359,6 +389,7 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
         return Err(bad("VXC record count exceeds the data"));
     }
     let mut records = Vec::new();
+    let mut runs = Vec::new();
     let mut at = 32;
     for _ in 0..count {
         let h = take(bytes, &mut at, 32)?;
@@ -387,18 +418,23 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Vec<Record>> {
         if codec > 3 {
             return Err(bad("unknown VXC record codec"));
         }
-        let payload = if flags & 2 != 0 {
-            codec::decompress(codec, stored, Some(raw_len as usize))?
+        let (codec, raw) = if flags & 2 != 0 {
+            (codec, Some(raw_len as usize))
         } else if raw_len == stored_len {
-            stored.to_vec()
+            (0, None)
         } else {
             return Err(bad("VXC raw record lengths differ"));
         };
+        if code == SDAT {
+            runs.push(Run::new(codec, stored, raw)?);
+            continue;
+        }
+        let payload = codec::decompress(codec, stored, raw)?;
         if code != 0 {
             records.push(Record { code, payload });
         }
     }
-    Ok(records)
+    Ok((records, runs))
 }
 
 struct Cursor<'a> {
@@ -788,9 +824,8 @@ struct Blob {
     mode: u8,
 }
 
-fn snapshots(records: &[Record]) -> Result<Vec<Snapshot>> {
+fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
     let index: Vec<&Record> = records.iter().filter(|r| r.code == SIDX).collect();
-    let runs: Vec<&Record> = records.iter().filter(|r| r.code == SDAT).collect();
     let masks: Vec<&Record> = records
         .iter()
         .filter(|r| r.code == SMSK || r.code == MASK)
@@ -821,13 +856,11 @@ fn snapshots(records: &[Record]) -> Result<Vec<Snapshot>> {
     let masks = read_masks(&masks, n)?;
     let mut spans = Vec::with_capacity(runs.len());
     let mut total = 0usize;
-    for r in &runs {
-        if r.payload.is_empty() || r.payload.len() > RUN_LIMIT {
-            return Err(bad("SDAT length outside 1 byte to 1 MiB"));
-        }
+    for r in runs {
         spans.push(total);
-        total += r.payload.len();
+        total += r.size();
     }
+    let mut inflated: Vec<Option<Vec<u8>>> = vec![None; runs.len()];
     let mut blobs: Vec<Blob> = Vec::new();
     let mut references: HashMap<usize, usize> = HashMap::new();
     let mut entries = Vec::with_capacity(n);
@@ -881,9 +914,12 @@ fn snapshots(records: &[Record]) -> Result<Vec<Snapshot>> {
                 }
                 let run = spans.partition_point(|&s| s <= offset).wrapping_sub(1);
                 let fits = run < runs.len()
-                    && offset.saturating_add(length) <= spans[run] + runs[run].payload.len();
+                    && offset.saturating_add(length) <= spans[run] + runs[run].size();
                 if !fits {
                     return Err(bad("snapshot slice outside one SDAT"));
+                }
+                if inflated[run].is_none() {
+                    inflated[run] = Some(runs[run].inflate()?);
                 }
                 next_offset += length;
                 references.insert(offset, blobs.len());
@@ -914,7 +950,10 @@ fn snapshots(records: &[Record]) -> Result<Vec<Snapshot>> {
     let expanded = blobs
         .iter()
         .map(|b| {
-            let packed = &runs[b.run].payload[b.start..b.start + b.length];
+            let packed = inflated[b.run]
+                .as_deref()
+                .and_then(|run| run.get(b.start..b.start + b.length))
+                .ok_or_else(|| bad("snapshot slice outside one SDAT"))?;
             let value = match b.mode {
                 4 => Some(packed.to_vec()),
                 5 => pair_runs(packed, b.count),
@@ -969,6 +1008,32 @@ pub fn v1_plist(bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// The metadata as Swift's PropertyListEncoder writes it again: it writes each
+/// equal real or date once, so in its write order (dictionary keys sorted,
+/// keys before values) a value equal to an earlier one of its kind takes the
+/// earlier value, and a later -0.0 becomes 0.0. NaN never merges.
+fn reencode(v: &mut Value, first: &mut HashMap<(u8, u64), Value>) {
+    let key = match v {
+        Value::Real32(f) if !f.is_nan() => (4, u64::from((*f + 0.0).to_bits())),
+        Value::Real64(d) if !d.is_nan() => (8, (*d + 0.0).to_bits()),
+        Value::Date(d) if !d.is_nan() => (0, (*d + 0.0).to_bits()),
+        Value::Array(items) => {
+            items.iter_mut().for_each(|item| reencode(item, first));
+            return;
+        }
+        Value::Dict(pairs) => {
+            let mut order: Vec<usize> = (0..pairs.len()).collect();
+            order.sort_by(|&a, &b| pairs[a].0.cmp(&pairs[b].0));
+            for i in order {
+                reencode(&mut pairs[i].1, first);
+            }
+            return;
+        }
+        _ => return,
+    };
+    *v = first.entry(key).or_insert_with(|| v.clone()).clone();
+}
+
 fn foundation_value(v: &Value) -> bool {
     match v {
         Value::Null | Value::Fill | Value::Uid(_) => false,
@@ -1008,7 +1073,7 @@ fn v1_contents(bytes: &[u8]) -> Result<Contents> {
     }
     if !pairs
         .iter()
-        .all(|(k, v)| k == "snapshots" || foundation_value(v))
+        .all(|(k, v)| &**k == "snapshots" || foundation_value(v))
     {
         return Err(bad("unsupported property list value in object metadata"));
     }
@@ -1018,11 +1083,12 @@ fn v1_contents(bytes: &[u8]) -> Result<Contents> {
         .collect::<Result<Vec<_>>>()?;
     if let Value::Dict(pairs) = &mut root {
         for (k, v) in pairs.iter_mut() {
-            if k == "snapshots" {
+            if &**k == "snapshots" {
                 *v = Value::Array(Vec::new());
             }
         }
     }
+    reencode(&mut root, &mut HashMap::new());
     Ok(Contents {
         metadata: root,
         snapshots,
@@ -1096,7 +1162,7 @@ fn plist_mask(storage: &Value, key: &str) -> Result<Mask> {
     match storage.get(key) {
         None => Ok(Mask::Absent),
         Some(Value::Data(d)) if d.is_empty() => Ok(Mask::Empty),
-        Some(Value::Data(d)) if d.len() == 256 => Ok(Mask::Bytes(d.clone())),
+        Some(Value::Data(d)) if d.len() == 256 => Ok(Mask::Bytes(d.to_vec())),
         Some(_) => Err(bad("snapshot layer mask is not 0 or 256 bytes of data")),
     }
 }
@@ -1172,6 +1238,9 @@ fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
     };
     let field = |k: &str, default: i64| id.get(k).and_then(Value::int_value).unwrap_or(default);
     let (chunk, session, snapshot_type) = (field("c", -1), field("s", 0), field("t", 0));
+    if !(0..4096).contains(&chunk) {
+        return Err(bad("snapshot chunk id outside 0 to 4095"));
+    }
     let voxels = v1_voxels(s, st, snapshot_type);
     let occupied = plist_mask(s, "lc")?;
     let deselected = plist_mask(s, "dlc")?;
@@ -1281,8 +1350,8 @@ fn from_plist(v: &Value) -> Result<Cbor> {
         Value::Real64(d) => Cbor::Float(*d),
         Value::Bool(b) => Cbor::Bool(*b),
         Value::Date(d) => Cbor::Tagged(1, Box::new(Cbor::Float(d + 978_307_200.0))),
-        Value::Data(b) => Cbor::Bytes(b.clone()),
-        Value::String(s) => Cbor::Text(s.clone()),
+        Value::Data(b) => Cbor::Bytes(b.to_vec()),
+        Value::String(s) => Cbor::Text(s.to_string()),
         Value::Array(items) => Cbor::Array(items.iter().map(from_plist).collect::<Result<_>>()?),
         Value::Dict(pairs) => Cbor::Map(
             pairs
@@ -1370,5 +1439,156 @@ mod tests {
             Some(vec![0, 0, 0, 0, 4, 9, 4, 9])
         );
         assert_eq!(pair_runs(&[8], 4), None);
+    }
+
+    fn varint(mut n: usize, out: &mut Vec<u8>) {
+        while n >= 128 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+
+    /// A compact history file from (record type, payload, LZ4 raw length).
+    fn history(records: &[(u8, &[u8], Option<usize>)]) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        for (i, (code, payload, raw)) in records.iter().enumerate() {
+            let more = i + 1 < records.len();
+            let mut header =
+                vec![0xc0 | code | if more { 0x20 } else { 0 } | if raw.is_some() { 8 } else { 0 }];
+            if more {
+                varint(payload.len(), &mut header);
+            }
+            if let Some(raw) = raw {
+                varint(*raw, &mut header);
+            }
+            let crc = crc32c(&header, crc32c(payload, 0));
+            out.extend(header);
+            out.extend_from_slice(payload);
+            out.extend(crc.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn runs_inflate_only_when_a_descriptor_reaches_them() {
+        let garbage: &[u8] = &[0xff; 4];
+        let mut records = vec![(SDAT, garbage, Some(RUN_LIMIT)); 300];
+        records.push((SIDX, &[0, 0, 0, 0], None));
+        let error = read_history(&history(&records)).unwrap_err().to_string();
+        assert!(error.contains("unreferenced"), "{error}");
+        for raw in [0, RUN_LIMIT + 1] {
+            let error = read_history(&history(&[
+                (SDAT, garbage, Some(raw)),
+                (SIDX, &[0; 4], None),
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("SDAT length"), "{error}");
+        }
+        let mut vxc = MAGIC.to_vec();
+        vxc.extend([1, 0, 0, 0]);
+        vxc.extend(b"OSNP");
+        vxc.extend([0; 12]);
+        vxc.extend(1u32.to_le_bytes());
+        vxc.extend(crc32c(&vxc, 0).to_le_bytes());
+        vxc.extend(b"SDAT");
+        vxc.extend((2u32 | 1 << 8).to_le_bytes());
+        vxc.extend(4u64.to_le_bytes());
+        vxc.extend((2 * RUN_LIMIT as u64).to_le_bytes());
+        vxc.extend(crc32c(garbage, 0).to_le_bytes());
+        vxc.extend([0; 4]);
+        vxc.extend(garbage);
+        let error = read_history(&vxc).unwrap_err().to_string();
+        assert!(error.contains("SDAT length"), "{error}");
+    }
+
+    fn dict(pairs: &[(&str, Value)]) -> Value {
+        Value::Dict(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn original_snapshots_need_a_chunk_id() {
+        let zero = Value::Array(vec![Value::Int(0); 4]);
+        let stats = dict(&[
+            ("count", Value::Int(0)),
+            ("scount", Value::Int(0)),
+            ("min", zero.clone()),
+            ("max", zero.clone()),
+            ("smin", zero.clone()),
+            ("smax", zero),
+            ("extent", dict(&[("o", Value::Int(0))])),
+        ]);
+        let entry = |c: Option<i128>| {
+            let mut id = vec![("s", Value::Int(1)), ("t", Value::Int(4))];
+            id.extend(c.map(|c| ("c", Value::Int(c))));
+            dict(&[("s", dict(&[("id", dict(&id)), ("st", stats.clone())]))])
+        };
+        assert_eq!(v1_snapshot(&entry(Some(4095))).unwrap().chunk, 4095);
+        for c in [None, Some(-1), Some(4096)] {
+            assert!(v1_snapshot(&entry(c)).is_err(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn reencoding_merges_equal_reals_in_write_order() {
+        let (zero, negative) = (Value::Real64(0.0), Value::Real64(-0.0));
+        let mut root = dict(&[
+            ("b", negative.clone()),
+            (
+                "a",
+                Value::Array(vec![zero.clone(), Value::Real64(f64::NAN)]),
+            ),
+            ("c", Value::Real32(-0.0)),
+            ("d", Value::Date(-0.0)),
+            ("e", Value::Real64(f64::NAN)),
+        ]);
+        reencode(&mut root, &mut HashMap::new());
+        let bits = |k: &str| match root.get(k) {
+            Some(Value::Real64(d) | Value::Date(d)) => d.to_bits(),
+            Some(Value::Real32(f)) => u64::from(f.to_bits()),
+            _ => unreachable!(),
+        };
+        assert_eq!(bits("b"), 0);
+        assert_eq!(bits("c"), u64::from((-0.0f32).to_bits()));
+        assert_eq!(bits("d"), (-0.0f64).to_bits());
+        assert!(matches!(root.get("e"), Some(Value::Real64(d)) if d.is_nan()));
+        let mut later = dict(&[("a", Value::Array(vec![negative])), ("b", zero)]);
+        reencode(&mut later, &mut HashMap::new());
+        assert!(matches!(later.get("b"), Some(Value::Real64(d)) if d.is_sign_negative()));
+    }
+
+    #[test]
+    fn extension_and_mask_keys_are_integers() {
+        let fields = read_extensions(&[0xa1, 0xf9, 0x3c, 0x00, 0xa0], 2).unwrap();
+        assert_eq!(fields, vec![None, Some(vec![0xa0])]);
+        for tail in [
+            &[0xa1, 0xf9, 0x3e, 0x00, 0xa0][..],
+            &[0xa1, 0x80, 0xa0],
+            &[0xa1, 0xa0, 0xa0],
+            &[0xa1, 0x61, 0x31, 0xa0],
+            &[0xa2, 0x01, 0xa0, 0xf9, 0x3c, 0x00, 0xa0],
+        ] {
+            assert!(read_extensions(tail, 2).is_err(), "{tail:?}");
+        }
+        let smsk = |payload: &[u8]| {
+            let record = Record {
+                code: SMSK,
+                payload: payload.to_vec(),
+            };
+            read_masks(&[&record], 2)
+        };
+        assert!(smsk(&[0xa1, 0x01, 0x82, 0xf6, 0x40]).is_ok());
+        for key in [&[0xf9, 0x3c, 0x00][..], &[0x80], &[0xa0], &[0x20]] {
+            let mut payload = vec![0xa1];
+            payload.extend_from_slice(key);
+            payload.extend([0x82, 0xf6, 0x40]);
+            assert!(smsk(&payload).is_err(), "{key:?}");
+        }
     }
 }

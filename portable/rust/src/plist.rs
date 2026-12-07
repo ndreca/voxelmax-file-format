@@ -1,9 +1,11 @@
 //! Apple binary property lists (`bplist00`).
 use crate::bad;
+use std::collections::HashSet;
 use std::io::Result;
+use std::sync::Arc;
 
 pub const MAGIC: &[u8] = b"bplist00";
-const MAX_DEPTH: usize = 512;
+pub const MAX_DEPTH: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -17,22 +19,22 @@ pub enum Value {
     Real64(f64),
     /// Seconds since 1 January 2001.
     Date(f64),
-    Data(Vec<u8>),
-    String(String),
+    Data(Arc<[u8]>),
+    String(Arc<str>),
     Uid(u64),
     Array(Vec<Value>),
-    Dict(Vec<(String, Value)>),
+    Dict(Vec<(Arc<str>, Value)>),
 }
 
 impl Value {
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
-            Value::Dict(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Value::Dict(pairs) => pairs.iter().find(|(k, _)| **k == *key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    pub fn as_dict(&self) -> Option<&[(String, Value)]> {
+    pub fn as_dict(&self) -> Option<&[(Arc<str>, Value)]> {
         match self {
             Value::Dict(pairs) => Some(pairs),
             _ => None,
@@ -124,6 +126,7 @@ struct Parser<'a> {
     offsets: Vec<usize>,
     ref_size: usize,
     active: Vec<bool>,
+    scalars: Vec<Option<Value>>,
     budget: usize,
 }
 
@@ -131,8 +134,11 @@ fn be(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |v, &b| v << 8 | u64::from(b))
 }
 
-/// Parse a binary property list. Shared objects expand into copies; the total
-/// is capped so that a small file cannot expand without bound.
+/// Parse a binary property list. Shared objects expand into copies that share
+/// their string and data bytes. The expansion (the top value plus every
+/// reference, counted each time it is reached) may not hold more values than
+/// the property list has bytes, and no value may lie deeper than
+/// [`MAX_DEPTH`].
 pub fn parse(bytes: &[u8]) -> Result<Value> {
     if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 32 {
         return Err(bad("not a binary property list"));
@@ -167,9 +173,10 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
     let mut parser = Parser {
         bytes: &bytes[..table],
         active: vec![false; offsets.len()],
+        scalars: vec![None; offsets.len()],
         offsets,
         ref_size,
-        budget: (1 << 20) + 16 * bytes.len(),
+        budget: bytes.len(),
     };
     parser.object(top as usize, 0)
 }
@@ -207,15 +214,29 @@ impl Parser<'_> {
     }
 
     fn object(&mut self, index: usize, depth: usize) -> Result<Value> {
-        if depth > MAX_DEPTH || index >= self.offsets.len() || self.active[index] {
-            return Err(bad(
-                "property list reference cycle, depth or index out of range",
-            ));
+        if index >= self.offsets.len() || self.active[index] {
+            return Err(bad("property list reference cycle or index out of range"));
+        }
+        if depth > MAX_DEPTH {
+            return Err(bad("property list nested too deeply"));
         }
         if self.budget == 0 {
-            return Err(bad("property list expands beyond the limit"));
+            return Err(bad(
+                "property list expands to more values than it has bytes",
+            ));
         }
         self.budget -= 1;
+        if let Some(value) = &self.scalars[index] {
+            return Ok(value.clone());
+        }
+        let value = self.decode(index, depth)?;
+        if !matches!(value, Value::Array(_) | Value::Dict(_)) {
+            self.scalars[index] = Some(value.clone());
+        }
+        Ok(value)
+    }
+
+    fn decode(&mut self, index: usize, depth: usize) -> Result<Value> {
         let mut at = self.offsets[index];
         let marker = self.take(at, 1)?[0];
         at += 1;
@@ -244,7 +265,7 @@ impl Parser<'_> {
             3 if marker == 0x33 => Value::Date(f64::from_bits(be(self.take(at, 8)?))),
             4 => {
                 let n = self.length(marker, &mut at)?;
-                Value::Data(self.take(at, n)?.to_vec())
+                Value::Data(self.take(at, n)?.into())
             }
             5 => {
                 let n = self.length(marker, &mut at)?;
@@ -252,7 +273,7 @@ impl Parser<'_> {
                 if !raw.is_ascii() {
                     return Err(bad("non-ASCII byte in a property list ASCII string"));
                 }
-                Value::String(String::from_utf8_lossy(raw).into_owned())
+                Value::String(String::from_utf8_lossy(raw).into())
             }
             6 => {
                 let n = self.length(marker, &mut at)?;
@@ -263,7 +284,7 @@ impl Parser<'_> {
                     .iter()
                     .map(|u| u16::from_be_bytes(*u))
                     .collect();
-                Value::String(String::from_utf16_lossy(&units))
+                Value::String(String::from_utf16_lossy(&units).into())
             }
             8 => Value::Uid(be(self.take(at, usize::from(marker & 15) + 1)?)),
             0xa => {
@@ -282,7 +303,7 @@ impl Parser<'_> {
                 let keys = self.refs(at, n)?;
                 let values = self.refs(at + n * self.ref_size, n)?;
                 self.active[index] = true;
-                let pairs = self.pairs(keys, values, depth);
+                let pairs = self.pairs(keys, values, depth + 1);
                 self.active[index] = false;
                 Value::Dict(pairs?)
             }
@@ -296,17 +317,17 @@ impl Parser<'_> {
         keys: Vec<usize>,
         values: Vec<usize>,
         depth: usize,
-    ) -> Result<Vec<(String, Value)>> {
-        let mut pairs: Vec<(String, Value)> = Vec::with_capacity(keys.len());
+    ) -> Result<Vec<(Arc<str>, Value)>> {
+        let mut pairs = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
         for (k, v) in keys.into_iter().zip(values) {
-            let Value::String(key) = self.object(k, depth + 1)? else {
+            let Value::String(key) = self.object(k, depth)? else {
                 return Err(bad("property list dictionary key is not a string"));
             };
-            if pairs.iter().any(|(existing, _)| *existing == key) {
+            if !seen.insert(key.clone()) {
                 return Err(bad("duplicate property list dictionary key"));
             }
-            let value = self.object(v, depth + 1)?;
-            pairs.push((key, value));
+            pairs.push((key, self.object(v, depth)?));
         }
         Ok(pairs)
     }
@@ -349,12 +370,59 @@ mod tests {
         assert_eq!(v.get("b"), Some(&Value::Int(-2)));
         assert!(parse(&plist(&[&[0xa1, 0]], 0)).is_err());
         assert!(parse(&plist(&[&[0xd2, 1, 1, 2, 2], b"\x51a", &[0x09]], 0)).is_err());
-        let mut bomb: Vec<Vec<u8>> = (0..40u8).map(|i| vec![0xa2, i + 1, i + 1]).collect();
-        bomb.push(vec![0x09]);
-        let refs: Vec<&[u8]> = bomb.iter().map(Vec::as_slice).collect();
-        assert!(parse(&plist(&refs, 0)).is_err());
         for n in 0..bytes.len() {
             let _ = parse(&bytes[..n]);
         }
+    }
+
+    fn objects(list: &[Vec<u8>]) -> Vec<u8> {
+        let refs: Vec<&[u8]> = list.iter().map(Vec::as_slice).collect();
+        plist(&refs, 0)
+    }
+
+    #[test]
+    fn shared_objects_expand_within_the_file_length() {
+        let mut bomb: Vec<Vec<u8>> = (0..30u8).map(|k| vec![0xa2, k + 1, k + 1]).collect();
+        bomb.push(vec![0x10, 7]);
+        let started = std::time::Instant::now();
+        assert!(parse(&objects(&bomb)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let shared = objects(&[vec![0xa3, 1, 1, 1], vec![0xa2, 2, 2], vec![0x09]]);
+        let item = Value::Array(vec![Value::Bool(true); 2]);
+        assert_eq!(parse(&shared).unwrap(), Value::Array(vec![item; 3]));
+        let mut text = vec![0x5f, 0x11, 0x01, 0x00];
+        text.extend([b'x'; 256]);
+        let mut wide = vec![0xaf, 0x10, 200];
+        wide.extend([1; 200]);
+        let Value::Array(items) = parse(&objects(&[wide, text])).unwrap() else {
+            panic!()
+        };
+        let Value::String(first) = &items[0] else {
+            panic!()
+        };
+        assert!(items
+            .iter()
+            .all(|i| matches!(i, Value::String(s) if Arc::ptr_eq(s, first))));
+    }
+
+    #[test]
+    fn nesting_stops_at_depth_100() {
+        let chain = |levels: u8| {
+            let mut list: Vec<Vec<u8>> = (0..levels).map(|k| vec![0xa1, k + 1]).collect();
+            list.push(vec![0x09]);
+            objects(&list)
+        };
+        assert!(parse(&chain(100)).is_ok());
+        assert!(parse(&chain(101)).is_err());
+        let reused = |top: Vec<u8>| {
+            let mut list = vec![top];
+            list.extend((1..51u8).map(|k| vec![0xa1, k + 1]));
+            list.push(vec![0xa1, 52]);
+            list.extend((52..101u8).map(|k| vec![0xa1, k + 1]));
+            list.push(vec![0x09]);
+            parse(&objects(&list))
+        };
+        assert!(reused(vec![0xa1, 52]).is_ok());
+        assert!(reused(vec![0xa2, 52, 1]).is_err());
     }
 }

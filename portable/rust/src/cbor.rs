@@ -3,7 +3,8 @@
 use crate::bad;
 use std::io::Result;
 
-pub const MAX_DEPTH: usize = 512;
+/// The deepest level a value may occupy; the top value is at depth 0.
+pub const MAX_DEPTH: usize = 100;
 
 #[derive(Debug, Clone)]
 pub enum Cbor {
@@ -381,8 +382,26 @@ mod tests {
         assert!(decode(&[0x00, 0x00]).is_err());
         assert!(decode(&[0x1c]).is_err());
         assert!(decode(&[0x9f, 0x01]).is_err());
-        let deep: Vec<u8> = std::iter::repeat_n(0x81, 600).chain([0x00]).collect();
-        assert!(decode(&deep).is_err());
-        assert!(decode(&deep[90..]).is_ok());
+        let nested = |levels: usize| {
+            let bytes: Vec<u8> = std::iter::repeat_n(0x81, levels).chain([0x00]).collect();
+            decode(&bytes)
+        };
+        assert!(nested(100).is_ok());
+        assert!(nested(101).is_err());
+        let tagged: Vec<u8> = std::iter::repeat_n(0xc1, 101).chain([0x00]).collect();
+        assert!(decode(&tagged).is_err());
+        let mut keyed: Vec<u8> = std::iter::repeat_n(0x81, 99).collect();
+        keyed.extend([0xa1, 0x80, 0x00]);
+        assert!(decode(&keyed).is_ok());
+        keyed.insert(99, 0x81);
+        assert!(decode(&keyed).is_err());
+    }
+
+    #[test]
+    fn container_keys_compare_without_panic() {
+        let two = decode(&[0xa2, 0xa0, 0x00, 0x80, 0x01]).unwrap();
+        assert_eq!(encoded(&two), [0xa2, 0x80, 0x01, 0xa0, 0x00]);
+        assert!(decode(&[0xa2, 0xa1, 0x01, 0x02, 0x00, 0xa1, 0x01, 0x02, 0x01]).is_err());
+        assert!(decode(&[0xa2, 0x81, 0x80, 0x00, 0x81, 0x80, 0x01]).is_err());
     }
 }

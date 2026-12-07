@@ -1,7 +1,10 @@
 //! Scene packages (SPEC §1, docs/): a `.vmax` directory, a `Name.vmax.zip`, or a
 //! single-file ZIP `.vmax`, with scene.json, palettes and animations.vmaxa.
-//! Values missing from scene.json or the animation file, or of the wrong type,
-//! read as `None` (interop/vectors/README.md, "Scene summary").
+//! scene.json must be an object with an integer `v` and an `objects` array,
+//! and every object and group an object with a string `id`. Other values
+//! missing from scene.json or the animation file, or of the wrong type, read
+//! as `None` (interop/vectors/README.md, "Scene summary").
+use crate::cbor::MAX_DEPTH;
 use crate::hash::{crc32, sha256_hex};
 use crate::object::{self, Contents};
 use crate::plist::{self, Value};
@@ -9,11 +12,13 @@ use crate::summary::{g17, geometry};
 use crate::{bad, codec, lzfse};
 use miniz_oxide::inflate::TINFLStatus;
 use serde_json::{Number, Value as Json};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
 use std::io::Result;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rotation {
@@ -32,7 +37,7 @@ pub struct Transform {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
-    pub id: Option<String>,
+    pub id: String,
     pub name: Option<String>,
     pub parent: Option<String>,
     pub group_type: Option<String>,
@@ -79,7 +84,7 @@ pub struct Palette {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
-    pub id: Option<String>,
+    pub id: String,
     pub name: Option<String>,
     pub parent: Option<String>,
     pub data: Option<String>,
@@ -153,7 +158,7 @@ pub struct Animation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
-    pub version: Option<i64>,
+    pub version: i64,
     pub groups: Vec<Group>,
     pub objects: Vec<Object>,
     /// `None` without animations.vmaxa; an error when it is not UTF-8 JSON
@@ -172,9 +177,20 @@ struct ZipEntry {
     name: Vec<u8>,
 }
 
-enum Package {
+enum Source {
     Directory(PathBuf),
-    Files(HashMap<String, Vec<u8>>),
+    Zip {
+        bytes: Vec<u8>,
+        entries: HashMap<String, ZipEntry>,
+    },
+}
+
+/// The files of a scene package, each read when the scene uses it and at
+/// most 1 GiB in total.
+struct Package {
+    source: Source,
+    files: RefCell<HashMap<String, Rc<[u8]>>>,
+    used: Cell<u64>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -287,44 +303,96 @@ fn zip_read(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Every file of a zipped scene: entries at the root when it holds
-/// scene.json, otherwise those under the first top-level `*.vmax/` folder.
-fn unzip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return Err(bad("not a scene directory or ZIP archive"));
-    }
-    let entries = zip_entries(bytes).ok_or_else(|| bad("invalid ZIP archive"))?;
-    let files = || entries.keys().filter(|n| !n.ends_with('/'));
-    let prefix = if files().any(|n| n == "scene.json") {
-        String::new()
-    } else {
-        files()
-            .filter_map(|n| n.split_once('/').map(|(root, _)| root))
-            .filter(|root| root.ends_with(".vmax"))
-            .min()
-            .map_or(String::new(), |root| format!("{root}/"))
-    };
-    files()
-        .filter(|n| n.starts_with(&prefix) && !n.starts_with("__MACOSX/"))
-        .map(|n| Ok((n[prefix.len()..].to_owned(), zip_read(bytes, &entries[n])?)))
-        .collect()
-}
-
 impl Package {
+    fn new(source: Source) -> Package {
+        Package {
+            source,
+            files: RefCell::default(),
+            used: Cell::new(0),
+        }
+    }
+
     fn open(path: &Path) -> Result<Package> {
         if path.is_dir() {
-            Ok(Package::Directory(path.to_path_buf()))
+            Ok(Package::new(Source::Directory(path.to_path_buf())))
         } else {
-            Ok(Package::Files(unzip(&fs::read(path)?)?))
+            Package::zip(fs::read(path)?)
         }
     }
 
-    fn read(&self, name: &str) -> Option<Vec<u8>> {
-        match self {
-            Package::Directory(dir) => fs::read(dir.join(name)).ok(),
-            Package::Files(files) => files.get(name).cloned(),
+    /// The entries at the root when it holds scene.json, otherwise those under
+    /// the first top-level `*.vmax/` folder.
+    fn zip(bytes: Vec<u8>) -> Result<Package> {
+        if !bytes.starts_with(b"PK\x03\x04") {
+            return Err(bad("not a scene directory or ZIP archive"));
+        }
+        let entries = zip_entries(&bytes).ok_or_else(|| bad("invalid ZIP archive"))?;
+        let files = || entries.keys().filter(|n| !n.ends_with('/'));
+        let prefix = if files().any(|n| n == "scene.json") {
+            String::new()
+        } else {
+            files()
+                .filter_map(|n| n.split_once('/').map(|(root, _)| root))
+                .filter(|root| root.ends_with(".vmax"))
+                .min()
+                .map_or(String::new(), |root| format!("{root}/"))
+        };
+        let entries = entries
+            .into_iter()
+            .filter(|(n, _)| {
+                !n.ends_with('/') && n.starts_with(&prefix) && !n.starts_with("__MACOSX/")
+            })
+            .map(|(n, e)| (n[prefix.len()..].to_owned(), e))
+            .collect();
+        Ok(Package::new(Source::Zip { bytes, entries }))
+    }
+
+    /// `None` when the package has no such file.
+    fn read(&self, name: &str) -> Result<Option<Rc<[u8]>>> {
+        if let Some(data) = self.files.borrow().get(name) {
+            return Ok(Some(data.clone()));
+        }
+        let size = match &self.source {
+            Source::Directory(dir) => match fs::metadata(dir.join(name)) {
+                Ok(m) if m.is_file() => m.len(),
+                _ => return Ok(None),
+            },
+            Source::Zip { entries, .. } => match entries.get(name) {
+                Some(e) => e.size,
+                None => return Ok(None),
+            },
+        };
+        if size > (codec::LIMIT as u64).saturating_sub(self.used.get()) {
+            return Err(bad("scene files exceed 1 GiB"));
+        }
+        let data: Rc<[u8]> = match &self.source {
+            Source::Directory(dir) => fs::read(dir.join(name))?,
+            Source::Zip { bytes, entries } => zip_read(bytes, &entries[name])?,
+        }
+        .into();
+        self.used
+            .set(self.used.get().saturating_add(data.len() as u64));
+        self.files
+            .borrow_mut()
+            .insert(name.to_owned(), data.clone());
+        Ok(Some(data))
+    }
+}
+
+/// Whether a value lies deeper than [`MAX_DEPTH`]; object keys are one level
+/// below their object.
+fn too_deep(json: &Json) -> bool {
+    let mut stack = vec![(json, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            _ if depth > MAX_DEPTH => return true,
+            Json::Object(map) if !map.is_empty() && depth >= MAX_DEPTH => return true,
+            Json::Object(map) => stack.extend(map.values().map(|v| (v, depth + 1))),
+            Json::Array(items) => stack.extend(items.iter().map(|v| (v, depth + 1))),
+            _ => {}
         }
     }
+    false
 }
 
 /// A file name the scene may reference: no folders, not empty, `.` or `..`.
@@ -440,16 +508,22 @@ fn material(m: &Value) -> Material {
     }
 }
 
-fn palette(package: &Package, pal: Option<&str>) -> Palette {
-    let png = pal.and_then(|p| package.read(p));
-    let settings = pal
-        .map(|p| {
-            p.strip_suffix(".png")
-                .map_or(p.to_owned(), |base| format!("{base}.settings.vmaxpsb"))
-        })
-        .and_then(|name| package.read(&name))
+fn palette(package: &Package, pal: Option<&str>) -> Result<Palette> {
+    let settings_name = pal.map(|p| {
+        p.strip_suffix(".png")
+            .map_or(p.to_owned(), |base| format!("{base}.settings.vmaxpsb"))
+    });
+    let settings = match settings_name {
+        Some(name) => package.read(&name)?,
+        None => None,
+    };
+    let settings = settings
         .and_then(|b| plist::parse(&b).ok())
         .filter(settings_counts);
+    let png = match pal {
+        Some(p) => package.read(p)?,
+        None => None,
+    };
     let strip = png.as_deref().and_then(png_strip);
     let Some(settings) = settings else {
         let (source, colors) = match (strip, png) {
@@ -457,12 +531,12 @@ fn palette(package: &Package, pal: Option<&str>) -> Palette {
             (None, Some(_)) => (PaletteSource::Picture, Vec::new()),
             (None, None) => (PaletteSource::Default, Vec::new()),
         };
-        return Palette {
+        return Ok(Palette {
             source,
             colors: colors.into_iter().take(255).collect(),
             materials: Vec::new(),
             settings: None,
-        };
+        });
     };
     let (source, colors) = match settings.get("colors").and_then(Value::as_data) {
         Some(c) if !c.starts_with(plist::MAGIC) && c.len() % 4 == 0 => {
@@ -481,12 +555,12 @@ fn palette(package: &Package, pal: Option<&str>) -> Palette {
         .filter(|m| m.as_dict().is_some())
         .map(material)
         .collect();
-    Palette {
+    Ok(Palette {
         source,
         colors: colors.into_iter().take(255).collect(),
         materials,
         settings: Some(settings),
-    }
+    })
 }
 
 fn voxel_scndata(bytes: &[u8]) -> bool {
@@ -498,20 +572,22 @@ fn voxel_scndata(bytes: &[u8]) -> bool {
             .is_ok_and(|(inflated, _)| !inflated.windows(15).any(|w| w == b"NSKeyedArchiver"))
 }
 
-fn contents(package: &Package, data: Option<&str>) -> ObjectContents {
+fn contents(package: &Package, data: Option<&str>) -> Result<ObjectContents> {
     let Some(name) = data else {
-        return ObjectContents::Error("the data file name names no file in the package".into());
+        return Ok(ObjectContents::Error(
+            "the data file name names no file in the package".into(),
+        ));
     };
-    let Some(bytes) = package.read(name) else {
-        return ObjectContents::Missing;
+    let Some(bytes) = package.read(name)? else {
+        return Ok(ObjectContents::Missing);
     };
     if name.ends_with(".scndata") && !voxel_scndata(&bytes) {
-        return ObjectContents::Mesh;
+        return Ok(ObjectContents::Mesh);
     }
-    match object::read_contents(&bytes) {
+    Ok(match object::read_contents(&bytes) {
         Ok(c) => ObjectContents::Voxels(Box::new(c)),
         Err(e) => ObjectContents::Error(e.to_string()),
-    }
+    })
 }
 
 fn string(v: Option<&Json>) -> Option<String> {
@@ -623,42 +699,65 @@ impl Scene {
 
     /// Reads a zipped scene held in memory.
     pub fn from_zip(bytes: Vec<u8>) -> Result<Scene> {
-        Scene::read(&Package::Files(unzip(&bytes)?))
+        Scene::read(&Package::zip(bytes)?)
     }
 
     fn read(package: &Package) -> Result<Scene> {
         let text = package
-            .read("scene.json")
+            .read("scene.json")?
             .ok_or_else(|| bad("missing scene.json"))?;
         let json: Json =
             serde_json::from_slice(&text).map_err(|e| bad(format!("scene.json: {e}")))?;
-        let version = json.get("v").and_then(Json::as_i64);
-        let groups = array(&json, "groups")
-            .iter()
-            .map(|g| Group {
-                id: string(g.get("id")),
-                name: string(g.get("name")),
-                parent: string(g.get("pid")),
-                group_type: string(g.get("groupType")),
-                hidden: g.get("h") == Some(&Json::Bool(true)),
-            })
-            .collect();
-        let raw = array(&json, "objects");
-        let nodes: Vec<(Option<&Json>, &Json)> =
-            if version == Some(2) && raw.first().is_some_and(Json::is_string) {
+        if too_deep(&json) {
+            return Err(bad("scene.json is nested too deeply"));
+        }
+        let shape = || bad("scene.json needs an object with an integer v and an objects array");
+        let version = json.get("v").and_then(Json::as_i64).ok_or_else(shape)?;
+        let raw = json
+            .get("objects")
+            .and_then(Json::as_array)
+            .ok_or_else(shape)?;
+        let id = |node: &Json| {
+            string(node.get("id")).ok_or_else(|| bad("scene node without a string id"))
+        };
+        let nodes: Vec<(String, &Json)> =
+            if version == 2 && raw.first().is_some_and(Json::is_string) {
                 raw.chunks(2)
-                    .map(|p| (p.first(), p.get(1).unwrap_or(&Json::Null)))
-                    .collect()
+                    .map(|pair| match pair {
+                        [Json::String(id), node] if node.is_object() => Ok((id.clone(), node)),
+                        _ => Err(bad(
+                            "version 2 objects must alternate an ID string and an object",
+                        )),
+                    })
+                    .collect::<Result<_>>()?
             } else {
-                raw.iter().map(|o| (o.get("id"), o)).collect()
+                raw.iter().map(|o| Ok((id(o)?, o))).collect::<Result<_>>()?
             };
+        let groups = match json.get("groups") {
+            None => &[][..],
+            Some(g) => g
+                .as_array()
+                .ok_or_else(|| bad("scene.json groups is not an array"))?,
+        };
+        let groups = groups
+            .iter()
+            .map(|g| {
+                Ok(Group {
+                    id: id(g)?,
+                    name: string(g.get("name")),
+                    parent: string(g.get("pid")),
+                    group_type: string(g.get("groupType")),
+                    hidden: g.get("h") == Some(&Json::Bool(true)),
+                })
+            })
+            .collect::<Result<_>>()?;
         let objects = nodes
             .into_iter()
             .map(|(id, o)| {
                 let data = string(o.get("data"));
                 let pal = string(o.get("pal"));
-                Object {
-                    id: string(id),
+                Ok(Object {
+                    id,
                     name: string(o.get("n")),
                     parent: string(o.get("pid")),
                     hist: string(o.get("hist")),
@@ -671,16 +770,19 @@ impl Scene {
                         },
                         scale: vector(o.get("t_s")),
                     },
-                    contents: contents(package, plain(data.as_ref())),
-                    palette: palette(package, plain(pal.as_ref())),
+                    contents: contents(package, plain(data.as_ref()))?,
+                    palette: palette(package, plain(pal.as_ref()))?,
                     data,
                     pal,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let animation =
-            package.read("animations.vmaxa").map(|bytes| {
+            package.read("animations.vmaxa")?.map(|bytes| {
                 match serde_json::from_slice::<Json>(&bytes) {
+                    Ok(json) if too_deep(&json) => {
+                        Err("animations.vmaxa is nested too deeply".to_owned())
+                    }
                     Ok(json) if json.is_object() => Ok(animation(json)),
                     Ok(_) => Err("animations.vmaxa: the root is not an object".to_owned()),
                     Err(e) => Err(format!("animations.vmaxa: {e}")),
@@ -700,7 +802,7 @@ impl Scene {
         let _ = writeln!(
             out,
             "scene {} objects {} groups {}",
-            integer(self.version),
+            self.version,
             self.objects.len(),
             self.groups.len()
         );
@@ -713,7 +815,7 @@ impl Scene {
             let _ = writeln!(
                 out,
                 "group {i} id {} name {} parent {} type {kind}",
-                text(&g.id),
+                text(&Some(g.id.clone())),
                 text(&g.name),
                 text(&g.parent),
             );
@@ -740,10 +842,6 @@ fn number(v: Option<f64>) -> String {
     v.map_or("-".into(), g17)
 }
 
-fn integer(v: Option<i64>) -> String {
-    v.map_or("-".into(), |v| v.to_string())
-}
-
 /// The exact integer value: `{:.0}` expands an integral double in full.
 fn integral(v: &Option<Number>) -> String {
     let Some(n) = v else { return "-".into() };
@@ -764,7 +862,7 @@ fn object_lines(out: &mut String, i: usize, o: &Object) {
     let _ = writeln!(
         out,
         "object {i} id {} name {} parent {} data {} pal {} hist {} hidden {}",
-        text(&o.id),
+        text(&Some(o.id.clone())),
         text(&o.name),
         text(&o.parent),
         text(&o.data),
@@ -942,20 +1040,24 @@ mod tests {
         assert_eq!(png_strip(&damaged), None);
     }
 
-    fn zip64(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    /// A stored ZIP entry: name, bytes, declared size, CRC-32.
+    type Entry = (String, Vec<u8>, u64, u32);
+
+    /// A ZIP64 archive of stored entries.
+    fn zip64(files: &[Entry]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
-        for (name, data) in files {
+        for (name, data, size, crc) in files {
             let offset = out.len() as u64;
             out.extend_from_slice(b"PK\x03\x04\x2d\0\0\0\0\0\0\0\0\0");
-            out.extend_from_slice(&crc32(data).to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes().repeat(2));
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
             out.extend_from_slice(&[0, 0]);
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(data);
             central.extend_from_slice(b"PK\x01\x02\x2d\0\x2d\0\0\0\0\0\0\0\0\0");
-            central.extend_from_slice(&crc32(data).to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
             central.extend_from_slice(&[0xff; 8]);
             central.extend_from_slice(&(name.len() as u16).to_le_bytes());
             central.extend_from_slice(&28u16.to_le_bytes());
@@ -964,7 +1066,7 @@ mod tests {
             central.extend_from_slice(name.as_bytes());
             central.extend_from_slice(&1u16.to_le_bytes());
             central.extend_from_slice(&24u16.to_le_bytes());
-            for v in [data.len() as u64, data.len() as u64, offset] {
+            for v in [*size, data.len() as u64, offset] {
                 central.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -974,39 +1076,117 @@ mod tests {
         out.extend_from_slice(b"PK\x06\x06");
         out.extend_from_slice(&44u64.to_le_bytes());
         out.extend_from_slice(&[0x2d, 0, 0x2d, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        for v in [
-            files.len() as u64,
-            files.len() as u64,
-            central.len() as u64,
-            start,
-        ] {
+        let count = files.len() as u64;
+        for v in [count, count, central.len() as u64, start] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(b"PK\x06\x07\0\0\0\0");
         out.extend_from_slice(&record.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(
-            b"PK\x05\x06\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\0\0",
-        );
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&[0xff; 12]);
+        out.extend_from_slice(&[0, 0]);
         out
     }
 
-    #[test]
-    fn reads_zip64_archives() {
+    fn entry(name: &str, data: &[u8]) -> Entry {
+        (
+            name.to_owned(),
+            data.to_vec(),
+            data.len() as u64,
+            crc32(data),
+        )
+    }
+
+    fn beacon() -> (PathBuf, Vec<Entry>) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Samples/Beacon.vmax");
-        let names = [
+        let files = [
             "scene.json",
             "contents.vmaxb",
             "palette.png",
             "animations.vmaxa",
-        ];
-        let files: Vec<(String, Vec<u8>)> = names
-            .iter()
-            .map(|n| (format!("Beacon.vmax/{n}"), fs::read(dir.join(n)).unwrap()))
-            .collect();
-        let files: Vec<(&str, Vec<u8>)> =
-            files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        ]
+        .iter()
+        .map(|n| entry(&format!("Beacon.vmax/{n}"), &fs::read(dir.join(n)).unwrap()))
+        .collect();
+        (dir, files)
+    }
+
+    #[test]
+    fn reads_zip64_archives() {
+        let (dir, files) = beacon();
         let zipped = Scene::from_zip(zip64(&files)).unwrap().summary();
         assert_eq!(zipped, Scene::open(&dir).unwrap().summary());
+    }
+
+    #[test]
+    fn reads_only_the_files_the_scene_uses() {
+        let (dir, mut files) = beacon();
+        let expected = Scene::open(&dir).unwrap().summary();
+        files.push((
+            "Beacon.vmax/history.vmaxhb".into(),
+            vec![1, 2, 3],
+            1 << 31,
+            0,
+        ));
+        files.push(("Beacon.vmax/junk".into(), vec![1, 2, 3], 3, 0));
+        assert_eq!(Scene::from_zip(zip64(&files)).unwrap().summary(), expected);
+        let mut damaged = files.clone();
+        damaged[2].3 ^= 1;
+        assert!(Scene::from_zip(zip64(&damaged)).is_err());
+        let mut large = files.clone();
+        large[2].2 = 1 << 31;
+        let error = Scene::from_zip(zip64(&large)).unwrap_err().to_string();
+        assert!(error.contains("1 GiB"), "{error}");
+    }
+
+    fn scene(json: &str, animation: Option<&str>) -> Result<Scene> {
+        let mut files = vec![entry("scene.json", json.as_bytes())];
+        files.extend(animation.map(|a| entry("animations.vmaxa", a.as_bytes())));
+        Scene::from_zip(zip64(&files))
+    }
+
+    #[test]
+    fn json_nesting_stops_at_depth_100() {
+        let nested = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));
+        let with = |levels: usize| format!(r#"{{"v": 6, "objects": [], "x": {}}}"#, nested(levels));
+        assert!(scene(&with(99), None).is_ok());
+        assert!(scene(&with(100), None).is_err());
+        let keyed = format!(
+            r#"{{"v": 6, "objects": [], "x": {}{{}}{}}}"#,
+            "[".repeat(99),
+            "]".repeat(99)
+        );
+        assert!(scene(&keyed, None).is_ok());
+        let keyed = keyed.replace("{}", r#"{"k": 0}"#);
+        assert!(scene(&keyed, None).is_err());
+        let base = r#"{"v": 6, "objects": []}"#;
+        let animation = |levels: usize| {
+            let text = format!(r#"{{"format_version": 1, "x": {}}}"#, nested(levels));
+            scene(base, Some(&text)).unwrap().summary()
+        };
+        assert!(animation(99).ends_with("animation 1 clips 0 plays 0\n"));
+        assert!(animation(100).ends_with("animation error\n"));
+    }
+
+    #[test]
+    fn scene_structure_is_strict() {
+        for json in [
+            "[]",
+            r#"{"objects": []}"#,
+            r#"{"v": 6.0, "objects": []}"#,
+            r#"{"v": 6}"#,
+            r#"{"v": 6, "objects": [], "groups": null}"#,
+            r#"{"v": 6, "objects": [{"n": "no id"}]}"#,
+            r#"{"v": 6, "objects": [], "groups": [7]}"#,
+            r#"{"v": 2, "objects": ["A", {}, "B"]}"#,
+            r#"{"v": 2, "objects": ["A", "B"]}"#,
+        ] {
+            assert!(scene(json, None).is_err(), "{json}");
+        }
+        let lenient = r#"{"v": 2, "objects": ["A", {"id": "X", "n": 7, "data": 1}]}"#;
+        let summary = scene(lenient, None).unwrap().summary();
+        assert!(summary.contains("object 0 id A name - parent - data - pal - hist - hidden 0\n"));
+        assert!(summary.contains("object 0 contents error\n"));
     }
 }

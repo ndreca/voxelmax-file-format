@@ -47,7 +47,7 @@ fn hex(bytes: &[u8]) -> String {
 fn dump(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     match v {
         Value::Dict(pairs) => {
-            let mut sorted: Vec<&(String, Value)> = pairs.iter().collect();
+            let mut sorted: Vec<_> = pairs.iter().collect();
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             out.push(b'{');
             for (k, v) in sorted {
