@@ -566,10 +566,10 @@ const MAX_MATCH: usize = 100 * M_MAX;
 const GOOD_MATCH: usize = 40;
 const LITERAL_FLUSH: usize = 3 * L_MAX;
 
-pub fn encode(src: &[u8]) -> Vec<u8> {
+pub fn encode(src: &[u8], stream: bool) -> Vec<u8> {
     let n = src.len();
     if n >= 4096 {
-        return Encoder::new(src).encode();
+        return Encoder::new(src).encode(stream);
     }
     let mut out = Vec::with_capacity(n + 16);
     if n >= 8 {
@@ -587,6 +587,18 @@ pub fn encode(src: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(n as u32).to_le_bytes());
     out.extend_from_slice(src);
     out.extend_from_slice(b"bvx$");
+    out
+}
+
+fn passes(n: usize, stream: bool) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let (mut origin, mut fill) = (0, if stream { n.min(3 << 18) } else { n });
+    while fill < n {
+        out.push((origin, fill, fill - 400));
+        origin = fill - 400 - (1 << 18);
+        fill = n.min(origin + (3 << 18));
+    }
+    out.push((origin, n, n - 8));
     out
 }
 
@@ -950,7 +962,7 @@ impl<'a> Encoder<'a> {
         self.literals.clear();
     }
 
-    fn encode(mut self) -> Vec<u8> {
+    fn encode(mut self, stream: bool) -> Vec<u8> {
         let src = self.src;
         let end = src.len();
         let mut rows = vec![
@@ -961,79 +973,83 @@ impl<'a> Encoder<'a> {
             1 << 14
         ];
         let mut pending = Piece::default();
-        for pos in 0..end - 8 {
-            let x = codec::load32(src, pos);
-            let line = (x.wrapping_mul(2_654_435_761) >> 18) as usize;
-            let row = rows[line];
-            if pos >= self.literal {
-                let (mut best, mut best_ref) = (0, 0);
-                let limit = end - pos - 8;
-                for k in 0..4 {
-                    if row.value[k] != x || row.pos[k] + D_MAX < pos as i32 {
-                        continue;
-                    }
-                    let r = row.pos[k] as usize;
-                    let mut length = 4;
-                    while length < limit {
-                        let diff =
-                            codec::load64(src, r + length) ^ codec::load64(src, pos + length);
-                        if diff != 0 {
-                            length += (diff.trailing_zeros() / 8) as usize;
-                            break;
+        let mut begin = 0;
+        for (origin, fill, stop) in passes(end, stream) {
+            for pos in begin..stop {
+                let x = codec::load32(src, pos);
+                let line = (x.wrapping_mul(2_654_435_761) >> 18) as usize;
+                let row = rows[line];
+                if pos >= self.literal {
+                    let (mut best, mut best_ref) = (0, 0);
+                    let limit = fill - pos - 8;
+                    for k in 0..4 {
+                        if row.value[k] != x || row.pos[k] + D_MAX < pos as i32 {
+                            continue;
                         }
-                        length += 8;
-                    }
-                    if length > best {
-                        (best, best_ref) = (length, r);
-                    }
-                }
-                if best == 0 {
-                    if pos - self.literal > LITERAL_FLUSH {
-                        if pending.length > 0 {
-                            self.backend(pending);
-                            pending = Piece::default();
-                        } else {
-                            let p = self.literal + L_MAX;
-                            self.backend(Piece {
-                                pos: p,
-                                reference: p - 1,
-                                length: 0,
-                            });
+                        let r = row.pos[k] as usize;
+                        let mut length = 4;
+                        while length < limit {
+                            let diff =
+                                codec::load64(src, r + length) ^ codec::load64(src, pos + length);
+                            if diff != 0 {
+                                length += (diff.trailing_zeros() / 8) as usize;
+                                break;
+                            }
+                            length += 8;
+                        }
+                        if length > best {
+                            (best, best_ref) = (length, r);
                         }
                     }
-                } else {
-                    let (mut start, mut r) = (pos, best_ref);
-                    while start > self.literal && r > 0 && src[r - 1] == src[start - 1] {
-                        start -= 1;
-                        r -= 1;
-                    }
-                    let incoming = Piece {
-                        pos: start,
-                        reference: r,
-                        length: best.min(MAX_MATCH) + pos - start,
-                    };
-                    if incoming.length >= GOOD_MATCH {
-                        self.backend(incoming);
-                        pending = Piece::default();
-                    } else if pending.length == 0 {
-                        pending = incoming;
-                    } else if pending.pos + pending.length <= incoming.pos {
-                        self.backend(pending);
-                        pending = incoming;
+                    if best == 0 {
+                        if pos - self.literal > LITERAL_FLUSH {
+                            if pending.length > 0 {
+                                self.backend(pending);
+                                pending = Piece::default();
+                            } else {
+                                let p = self.literal + L_MAX;
+                                self.backend(Piece {
+                                    pos: p,
+                                    reference: p - 1,
+                                    length: 0,
+                                });
+                            }
+                        }
                     } else {
-                        self.backend(if incoming.length > pending.length {
-                            incoming
+                        let (mut start, mut r) = (pos, best_ref);
+                        while start > self.literal && r > origin && src[r - 1] == src[start - 1] {
+                            start -= 1;
+                            r -= 1;
+                        }
+                        let incoming = Piece {
+                            pos: start,
+                            reference: r,
+                            length: best.min(MAX_MATCH) + pos - start,
+                        };
+                        if incoming.length >= GOOD_MATCH {
+                            self.backend(incoming);
+                            pending = Piece::default();
+                        } else if pending.length == 0 {
+                            pending = incoming;
+                        } else if pending.pos + pending.length <= incoming.pos {
+                            self.backend(pending);
+                            pending = incoming;
                         } else {
-                            pending
-                        });
-                        pending = Piece::default();
+                            self.backend(if incoming.length > pending.length {
+                                incoming
+                            } else {
+                                pending
+                            });
+                            pending = Piece::default();
+                        }
                     }
                 }
+                rows[line] = Row {
+                    pos: [pos as i32, row.pos[0], row.pos[1], row.pos[2]],
+                    value: [x, row.value[0], row.value[1], row.value[2]],
+                };
             }
-            rows[line] = Row {
-                pos: [pos as i32, row.pos[0], row.pos[1], row.pos[2]],
-                value: [x, row.value[0], row.value[1], row.value[2]],
-            };
+            begin = stop;
         }
         if pending.length > 0 {
             self.backend(pending);
@@ -1243,7 +1259,7 @@ mod tests {
     #[test]
     fn encoded_streams_round_trip() {
         for src in codec::samples() {
-            let stream = encode(&src);
+            let stream = encode(&src, false);
             let block = &stream[..4];
             match src.len() {
                 0..8 => assert_eq!(block, b"bvx-"),

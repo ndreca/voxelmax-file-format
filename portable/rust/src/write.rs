@@ -31,53 +31,73 @@ struct Record {
     codec: u8,
     raw: usize,
     bytes: Vec<u8>,
+    stored: bool,
 }
 
-fn seal(code: u8, codec: u8, payload: Vec<u8>) -> Record {
-    if codec != 0 && !payload.is_empty() {
-        let stored = if codec == 1 {
-            codec::lz4_encode(&payload)
-        } else {
-            lzfse::encode(&payload)
-        };
-        if stored.len() < payload.len() {
-            return Record {
-                code,
-                codec,
-                raw: payload.len(),
-                bytes: stored,
-            };
-        }
-    }
+fn record(code: u8, codec: u8, payload: Vec<u8>) -> Record {
     Record {
         code,
-        codec: 0,
+        codec,
         raw: payload.len(),
         bytes: payload,
+        stored: false,
     }
 }
 
-fn seal_run(data: Vec<u8>) -> Record {
-    let codec = if data.len() < 256 { 1 } else { 2 };
-    seal(SDAT, codec, data)
+fn seal(r: Record, stream: bool) -> Record {
+    if r.stored || r.codec == 0 || r.bytes.is_empty() {
+        return Record {
+            codec: if r.stored { r.codec } else { 0 },
+            stored: true,
+            ..r
+        };
+    }
+    let stored = if r.codec == 1 {
+        codec::lz4_encode(&r.bytes)
+    } else {
+        lzfse::encode(&r.bytes, stream)
+    };
+    if stored.len() < r.bytes.len() {
+        return Record {
+            bytes: stored,
+            stored: true,
+            ..r
+        };
+    }
+    Record {
+        codec: 0,
+        stored: true,
+        ..r
+    }
+}
+
+fn run_record(data: Vec<u8>) -> Record {
+    record(SDAT, if data.len() < 256 { 1 } else { 2 }, data)
 }
 
 fn metadata_record(metadata: &[u8]) -> Record {
-    let stored = lzfse::encode(metadata);
+    let stored = lzfse::encode(metadata, true);
     if stored.len() <= metadata.len() {
         return Record {
             code: META,
             codec: 2,
             raw: metadata.len(),
             bytes: stored,
+            stored: true,
         };
     }
-    seal(META, 0, metadata.to_vec())
+    seal(record(META, 0, metadata.to_vec()), false)
 }
 
-fn frame(out: &mut Vec<u8>, kind: u8, r: &Record, more: bool) -> Result<()> {
-    if r.bytes.len() > LIMIT || r.raw > LIMIT {
+fn frame(out: &mut Vec<u8>, inflated: &mut usize, kind: u8, r: &Record, more: bool) -> Result<()> {
+    if r.bytes.len() > LIMIT {
         return Err(bad("record exceeds 1 GiB"));
+    }
+    if r.codec != 0 {
+        *inflated += r.raw;
+        if *inflated > LIMIT {
+            return Err(bad("records inflate past 1 GiB"));
+        }
     }
     let start = out.len();
     out.push(kind | r.code | r.codec << 3 | if more { 0x20 } else { 0 });
@@ -359,8 +379,8 @@ fn representation(
             return (5, count, None);
         }
         let standard = if mode == 4 { data } else { &s.packed };
-        let primary = seal_run(standard.to_vec());
-        let alternate = seal_run(s.runs.clone());
+        let primary = seal(run_record(standard.to_vec()), false);
+        let alternate = seal(run_record(s.runs.clone()), false);
         if primary.bytes.len() <= alternate.bytes.len() {
             return (mode, occupied, Some(primary));
         }
@@ -413,12 +433,7 @@ fn mask_record(snapshots: &[Snapshot]) -> Option<Record> {
         }
         previous = (&s.occupied, &s.deselected);
     }
-    Some(Record {
-        code: MASK,
-        codec: 1,
-        raw: 0,
-        bytes: out,
-    })
+    Some(record(MASK, 1, out))
 }
 
 #[derive(Clone, Copy)]
@@ -506,7 +521,7 @@ fn encode_runs(
                             _ => &scratch.packed,
                         };
                         if !data_bytes.is_empty() && data_bytes.len() + packed.len() > limit {
-                            emit(seal_run(std::mem::take(&mut data_bytes)))?;
+                            emit(run_record(std::mem::take(&mut data_bytes)))?;
                         }
                         if total + packed.len() > 0xffff_ffff {
                             return Err(bad("snapshot data exceeds 4 GiB"));
@@ -530,7 +545,7 @@ fn encode_runs(
         descriptor(&mut table, piece.mode, first, data.len() / 2, &piece);
     }
     if !data_bytes.is_empty() {
-        emit(single_run.unwrap_or_else(|| seal_run(data_bytes)))?;
+        emit(single_run.unwrap_or_else(|| run_record(data_bytes)))?;
     }
     for s in snapshots {
         write_stats(&mut table, &s.stats);
@@ -548,26 +563,16 @@ fn encode_runs(
         }
     }
     let codec = if extras.is_empty() { 1 } else { 2 };
-    Ok((
-        Record {
-            code: SIDX,
-            codec,
-            raw: 0,
-            bytes: table,
-        },
-        mask_record(snapshots),
-    ))
-}
-
-fn sealed(r: Record) -> Record {
-    seal(r.code, r.codec, r.bytes)
+    Ok((record(SIDX, codec, table), mask_record(snapshots)))
 }
 
 fn compact(kind: u8, metadata: Option<Record>, snapshots: &[Snapshot]) -> Result<Vec<u8>> {
     let mut out = MAGIC.to_vec();
+    let mut inflated = 0;
     if snapshots.len() > 8 {
+        let stream = metadata.as_ref().is_some_and(|m| m.raw >= 4096);
         if let Some(m) = &metadata {
-            frame(&mut out, kind, m, true)?;
+            frame(&mut out, &mut inflated, kind, m, true)?;
         }
         let voxels: usize = snapshots
             .iter()
@@ -579,42 +584,49 @@ fn compact(kind: u8, metadata: Option<Record>, snapshots: &[Snapshot]) -> Result
         } else {
             64 << 10
         };
-        let (index, mask) =
-            encode_runs(snapshots, limit, &mut |r| frame(&mut out, kind, &r, true))?;
+        let mut append = |r: Record, more: bool| {
+            let stream = stream && r.raw <= limit;
+            frame(&mut out, &mut inflated, kind, &seal(r, stream), more)
+        };
+        let (index, mask) = encode_runs(snapshots, limit, &mut |r| append(r, true))?;
         if let Some(m) = mask {
-            frame(&mut out, kind, &sealed(m), true)?;
+            append(m, true)?;
         }
-        frame(&mut out, kind, &sealed(index), false)?;
+        append(index, false)?;
         return Ok(out);
     }
     let mut records: Vec<Record> = metadata.into_iter().collect();
     if !snapshots.is_empty() {
         let mut runs = Vec::new();
         let (index, mask) = encode_runs(snapshots, RUN_LIMIT, &mut |r| {
-            runs.push(r);
+            runs.push(seal(r, false));
             Ok(())
         })?;
-        records.push(sealed(index));
+        records.push(seal(index, false));
         records.extend(runs);
-        records.extend(mask.map(sealed));
+        records.extend(mask.map(|m| seal(m, false)));
     }
     if records.is_empty() {
-        records.push(seal(NONE, 0, Vec::new()));
+        records.push(seal(record(NONE, 0, Vec::new()), false));
     }
     for (i, r) in records.iter().enumerate() {
-        frame(&mut out, kind, r, i + 1 < records.len())?;
+        frame(&mut out, &mut inflated, kind, r, i + 1 < records.len())?;
     }
     Ok(out)
 }
 
-fn check_metadata(metadata: &[u8]) -> Result<()> {
+fn check_metadata(metadata: &[u8]) -> Result<Value> {
     if !metadata.starts_with(plist::MAGIC) {
         return Err(bad("expected binary object metadata"));
     }
     if metadata.len() > LIMIT {
         return Err(bad("metadata size"));
     }
-    Ok(())
+    let root = plist::parse(metadata)?;
+    if root.as_dict().is_none() {
+        return Err(bad("object metadata is not a dictionary"));
+    }
+    Ok(root)
 }
 
 pub fn write_contents(metadata: &[u8], snapshots: &[Snapshot]) -> Result<Vec<u8>> {
@@ -873,12 +885,8 @@ pub fn history_plist(snapshots: &[Snapshot]) -> Result<Vec<u8>> {
 }
 
 pub fn contents_plist(metadata: &[u8], snapshots: &[Snapshot]) -> Result<Vec<u8>> {
-    check_metadata(metadata)?;
+    let root = check_metadata(metadata)?;
     check(snapshots)?;
-    let root = plist::parse(metadata)?;
-    if root.as_dict().is_none() {
-        return Err(bad("object metadata is not a dictionary"));
-    }
     if root.get("v").and_then(Value::int_value).unwrap_or(0) < 4 {
         let legacy = root.get("chunks").and_then(Value::as_data).is_some()
             && root
@@ -907,7 +915,7 @@ pub fn contents_plist(metadata: &[u8], snapshots: &[Snapshot]) -> Result<Vec<u8>
 
 fn encoded(plist: Vec<u8>, encoding: Encoding) -> Vec<u8> {
     match encoding {
-        Encoding::Original => lzfse::encode(&plist),
+        Encoding::Original => lzfse::encode(&plist, true),
         _ => plist,
     }
 }

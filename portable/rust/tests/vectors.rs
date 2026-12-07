@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use vmax_records::object::Voxels;
 use vmax_records::summary::{object_summary, scene_summary};
-use vmax_records::{convert, read_contents, read_history, Encoding, Kind, Scene, Snapshot};
+use vmax_records::{
+    convert, convert_scene, read_contents, read_history, Encoding, Kind, Scene, Snapshot,
+};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -143,4 +145,60 @@ fn conversions_keep_snapshots_and_round_trip() {
         }
     }
     assert_eq!(refused, 8);
+}
+
+fn files(directory: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut list: Vec<(String, Vec<u8>)> = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().into_string().unwrap(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    list.sort();
+    list
+}
+
+#[test]
+fn scenes_convert_both_ways_and_refuse_without_leaving_output() {
+    let work = std::env::temp_dir().join(format!("vmax-convert-scene-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir(&work).unwrap();
+    let source = repository().join("Samples/Beacon.vmax");
+    let (original, compact) = (work.join("original.vmax"), work.join("compact.vmax"));
+    convert_scene(&source, &original, Encoding::Original).unwrap();
+    convert_scene(&original, &compact, Encoding::Compact).unwrap();
+    let (before, after) = (files(&source), files(&compact));
+    assert_eq!(before.len(), after.len());
+    for ((name, a), (other, b)) in before.iter().zip(&after) {
+        assert_eq!(name, other);
+        if name == "scene.json" {
+            let text = String::from_utf8(a.clone()).unwrap();
+            let lowered = text.replacen("\"v\": 6", "\"v\": 5", 1);
+            assert_eq!(fs::read_to_string(original.join(name)).unwrap(), lowered);
+            assert_eq!(b, a);
+        } else if name.ends_with(".vmaxb") {
+            let kept = object_summary(a, Kind::Contents).unwrap();
+            assert_eq!(object_summary(b, Kind::Contents).unwrap(), kept);
+            assert!(!fs::read(original.join(name))
+                .unwrap()
+                .starts_with(b"VXC\x1a"));
+        } else {
+            assert_eq!(a, b, "{name}");
+        }
+    }
+    assert!(convert_scene(&source, &compact, Encoding::Compact).is_err());
+    let old = repository().join("interop/vectors/scenes/v2.vmax");
+    assert!(convert_scene(&old, &work.join("v2.vmax"), Encoding::Compact).is_err());
+    let mixed = repository().join("interop/vectors/scenes/features.vmax");
+    assert!(convert_scene(&mixed, &work.join("features.vmax"), Encoding::Original).is_err());
+    let left: Vec<_> = fs::read_dir(&work)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    fs::remove_dir_all(&work).unwrap();
 }
