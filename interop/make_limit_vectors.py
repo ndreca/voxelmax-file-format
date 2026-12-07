@@ -203,6 +203,7 @@ int16-max.plist.vmaxhvsb history int16-max.txt
 int16-high.plist.vmaxhvsb history int16-high.txt
 date-type.plist.vmaxhvsb history date-type.txt
 date-ecnt.plist.vmaxhvsb history error
+lzvn-empty-match.vmaxhvsb history error
 real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
 real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt
@@ -241,6 +242,7 @@ def main():
                                                     fmt=plistlib.FMT_BINARY),
         "date-type.plist.vmaxhvsb": date_history("t"),
         "date-ecnt.plist.vmaxhvsb": date_history("ecnt"),
+        "lzvn-empty-match.vmaxhvsb": b"bvxn" + struct.pack("<II", 0, 8) + b"\x00\x05\x06" + bytes(5) + b"bvx$",
         "real-session-1e19.plist.vmaxhvsb": history_plist({"c": 0, "s": 1e19, "t": 0}),
         "real-session-ninf.plist.vmaxhvsb": history_plist({"c": 0, "s": float("-inf"), "t": 0}),
         "real-session-nan.plist.vmaxhvsb": history_plist({"c": 0, "s": float("nan"), "t": 0}),

@@ -347,7 +347,7 @@ typedef struct { uint8_t *p; size_t n, cap; } vmax_buf;
 static int vmax_reserve(vmax_buf *b, size_t extra) {
     size_t cap;
     uint8_t *p;
-    if (extra <= b->cap - b->n) return 1;
+    if (b->p && extra <= b->cap - b->n) return 1;
     if (extra > (size_t)-1 / 2 - b->n) return 0;
     cap = b->cap ? b->cap : 256;
     while (cap - b->n < extra) cap *= 2;
