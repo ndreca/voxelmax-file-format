@@ -9,7 +9,7 @@ use crate::{bad, codec, lzfse};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Result};
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -87,39 +87,7 @@ pub struct Snapshot {
 }
 
 /// The bytes of [`Snapshot::extras`], sharing the SIDX record they were read from.
-#[derive(Clone)]
-pub struct Extras {
-    record: Arc<Vec<u8>>,
-    range: Range<usize>,
-}
-
-impl Deref for Extras {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.record[self.range.clone()]
-    }
-}
-
-impl From<Vec<u8>> for Extras {
-    fn from(bytes: Vec<u8>) -> Extras {
-        Extras {
-            range: 0..bytes.len(),
-            record: Arc::new(bytes),
-        }
-    }
-}
-
-impl PartialEq for Extras {
-    fn eq(&self, other: &Extras) -> bool {
-        **self == **other
-    }
-}
-
-impl std::fmt::Debug for Extras {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        (**self).fmt(f)
-    }
-}
+pub type Extras = plist::Bytes;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents {
@@ -1157,10 +1125,7 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
                 stats,
                 occupied,
                 deselected,
-                extras: extras.map(|r| Extras {
-                    record: sidx.clone(),
-                    range: tail + r.start..tail + r.end,
-                }),
+                extras: extras.map(|r| Extras::new(sidx.clone(), tail + r.start..tail + r.end)),
             }
         })
         .collect();
@@ -1221,16 +1186,15 @@ fn foundation_value(v: &Value) -> bool {
 
 fn v1_contents(bytes: &[u8], budget: &Budget) -> Result<Contents> {
     if bytes.starts_with(plist::MAGIC) {
-        return plist_contents(bytes);
+        return plist_contents(plist::parse(bytes)?);
     }
     let plist = budget.within(codec::LIMIT, |cap| inflate_plist(bytes, cap))?;
     budget.take(plist.len())?;
-    plist_contents(&plist)
+    plist_contents(plist::parse_shared(&Arc::new(plist))?)
 }
 
 /// Object contents from their binary property list.
-pub(crate) fn plist_contents(plist: &[u8]) -> Result<Contents> {
-    let mut root = plist::parse(plist)?;
+pub(crate) fn plist_contents(mut root: Value) -> Result<Contents> {
     if root.as_dict().is_none() {
         return Err(bad("object contents is not a dictionary"));
     }
@@ -1395,8 +1359,8 @@ fn v1_voxels(s: &Value, st: &Value, snapshot_type: i64) -> Option<Voxels> {
     } else {
         mx - mn + 1
     };
-    let ds = match s.get("ds") {
-        Some(Value::Data(d)) => d.clone(),
+    let ds: Arc<[u8]> = match s.get("ds") {
+        Some(Value::Data(d)) => Arc::from(&d[..]),
         _ => Arc::from([]),
     };
     if !ds.len().is_multiple_of(2) || (ds.len() / 2) as i64 != expected {

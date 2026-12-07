@@ -2,6 +2,7 @@
 use crate::bad;
 use std::collections::HashSet;
 use std::io::Result;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 pub const MAGIC: &[u8] = b"bplist00";
@@ -18,11 +19,53 @@ pub enum Value {
     Real64(f64),
     /// Seconds since 1 January 2001.
     Date(f64),
-    Data(Arc<[u8]>),
+    Data(Bytes),
     String(Arc<str>),
     Uid(u64),
     Array(Vec<Value>),
     Dict(Vec<(Arc<str>, Value)>),
+}
+
+/// Bytes that share the buffer they were read from.
+#[derive(Clone)]
+pub struct Bytes {
+    buffer: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Bytes {
+    pub(crate) fn new(buffer: Arc<Vec<u8>>, range: Range<usize>) -> Bytes {
+        assert!(range.start <= range.end && range.end <= buffer.len());
+        Bytes { buffer, range }
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buffer[self.range.clone()]
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Bytes {
+        Bytes {
+            range: 0..bytes.len(),
+            buffer: Arc::new(bytes),
+        }
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Bytes) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
 }
 
 impl Value {
@@ -122,6 +165,7 @@ impl Value {
 
 struct Parser<'a> {
     bytes: &'a [u8],
+    shared: Option<&'a Arc<Vec<u8>>>,
     offsets: Vec<u64>,
     ref_size: usize,
     active: Vec<bool>,
@@ -141,14 +185,20 @@ fn be(bytes: &[u8]) -> u64 {
 /// than 64 times its length plus 64 MiB, and no value may lie deeper than
 /// [`MAX_DEPTH`].
 pub fn parse(bytes: &[u8]) -> Result<Value> {
-    let (mut parser, top) = parser(bytes)?;
+    let (mut parser, top) = parser(bytes, None)?;
+    parser.object(top, 0)
+}
+
+/// [`parse`] whose data values share `bytes` instead of copying out of it.
+pub fn parse_shared(bytes: &Arc<Vec<u8>>) -> Result<Value> {
+    let (mut parser, top) = parser(bytes, Some(bytes))?;
     parser.object(top, 0)
 }
 
 /// [`parse`] for a property list whose top object must be an array, refused
 /// before anything is decoded when it is not.
 pub fn parse_array(bytes: &[u8]) -> Result<Value> {
-    let (mut parser, top) = parser(bytes)?;
+    let (mut parser, top) = parser(bytes, None)?;
     let at = parser.offsets[top];
     if usize::try_from(at)
         .ok()
@@ -161,7 +211,7 @@ pub fn parse_array(bytes: &[u8]) -> Result<Value> {
     parser.object(top, 0)
 }
 
-fn parser(bytes: &[u8]) -> Result<(Parser<'_>, usize)> {
+fn parser<'a>(bytes: &'a [u8], shared: Option<&'a Arc<Vec<u8>>>) -> Result<(Parser<'a>, usize)> {
     if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 32 {
         return Err(bad("not a binary property list"));
     }
@@ -189,6 +239,7 @@ fn parser(bytes: &[u8]) -> Result<(Parser<'_>, usize)> {
         .collect();
     let parser = Parser {
         bytes: &bytes[..table],
+        shared,
         active: vec![false; offsets.len()],
         scalars: vec![None; offsets.len()],
         offsets,
@@ -292,7 +343,12 @@ impl Parser<'_> {
             3 if marker == 0x33 => Value::Date(f64::from_bits(be(self.take(at, 8)?))),
             4 => {
                 let n = self.length(marker, &mut at)?;
-                return Ok((Value::Data(self.take(at, n)?.into()), n));
+                let data = self.take(at, n)?;
+                let data = match self.shared {
+                    Some(buffer) => Bytes::new(buffer.clone(), at..at + n),
+                    None => data.to_vec().into(),
+                };
+                return Ok((Value::Data(data), n));
             }
             5 => {
                 let n = self.length(marker, &mut at)?;
@@ -408,6 +464,20 @@ mod tests {
             parse_array(&plist(&[&[0xa1, 1], &[0x09]], 0)).unwrap(),
             Value::Array(vec![Value::Bool(true)])
         );
+    }
+
+    #[test]
+    fn shared_data_values_borrow_the_buffer() {
+        let buffer = Arc::new(plist(&[&[0xa1, 1], b"\x43abc"], 0));
+        let Value::Array(items) = parse_shared(&buffer).unwrap() else {
+            panic!("not an array");
+        };
+        let Value::Data(data) = &items[0] else {
+            panic!("not data");
+        };
+        assert_eq!(&data[..], b"abc");
+        assert!(buffer.as_ptr_range().contains(&data.as_ptr()));
+        assert_eq!(parse(&buffer).unwrap(), Value::Array(items.clone()));
     }
 
     fn objects(list: &[Vec<u8>]) -> Vec<u8> {
