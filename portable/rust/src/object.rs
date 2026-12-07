@@ -1392,8 +1392,10 @@ fn generated(s: &Snapshot) -> Cbor {
 /// A stored property list value as the reference converts it (`CBOR.from(plist:)`).
 fn from_plist(v: &Value) -> Result<Cbor> {
     Ok(match v {
-        Value::Int(i) if *i < 0 => Cbor::Negative((-1 - *i) as u64),
-        Value::Int(i) => Cbor::Unsigned(*i as u64),
+        Value::Int(i) => match *i as i64 {
+            w if w < 0 => Cbor::Negative((-1 - w) as u64),
+            w => Cbor::Unsigned(w as u64),
+        },
         Value::Real32(f) => Cbor::Float(f64::from(*f)),
         Value::Real64(d) => Cbor::Float(*d),
         Value::Bool(b) => Cbor::Bool(*b),
@@ -1652,6 +1654,29 @@ mod tests {
             assert!(!foundation_value(&root));
         }
         assert!(foundation_value(&dict(&[("v", Value::Int(4))])));
+    }
+
+    #[test]
+    fn extras_integers_wrap_to_signed_64_bits() {
+        let cases: [(i128, &[u8]); 5] = [
+            (5, &[0x05]),
+            (-3, &[0x22]),
+            (i128::from(u64::MAX), &[0x20]),
+            (
+                1 << 63,
+                &[0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+            (
+                (1 << 63) - 1,
+                &[0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                cbor::encoded(&from_plist(&Value::Int(value)).unwrap()),
+                expected
+            );
+        }
     }
 
     #[test]
