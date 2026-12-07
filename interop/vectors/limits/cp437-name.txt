@@ -1,0 +1,6 @@
+scene 3 objects 1 groups 0
+object 0 id A name - parent - data Café.vmaxb pal - hist - hidden 0
+object 0 transform - euler - -
+object 0 contents 5 c8351090530f9db1fa7a8305258aa24efb446ccf481bd3ce4f52ebaf8353ae6b
+object 0 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+animation none

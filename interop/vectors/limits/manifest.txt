@@ -9,6 +9,16 @@ chunk-4096.plist.vmaxhvsb history error
 chunk-missing.plist.vmaxhvsb history error
 literal-raw.vxc.vmaxhvsb history literal-raw.txt
 reencoded.plist.vmaxb contents reencoded.txt
+uid-metadata.plist.vmaxb contents error
+null-session.plist.vmaxhvsb history null-session.txt
+int16-max.plist.vmaxhvsb history int16-max.txt
+real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
+real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
+real-session-nan.plist.vmaxhvsb history real-session-nan.txt
+cp437-name.vmax.zip scene cp437-name.txt
+utf8-unflagged-name.vmax.zip scene utf8-unflagged-name.txt
+nonfinite.vmax scene error
+nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error

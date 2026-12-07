@@ -6,11 +6,13 @@ against the other readers:
     python3 -I portable/python/vmax.py history interop/vectors/limits/literal-raw.vxc.vmaxhvsb > \
         interop/vectors/limits/literal-raw.txt
 """
+import io
 import json
 from pathlib import Path
 import plistlib
 import shutil
 import struct
+import zipfile
 
 limits = Path(__file__).resolve().parent / "vectors" / "limits"
 
@@ -119,6 +121,34 @@ def reencoded_contents():
     return data
 
 
+def uid_contents():
+    """Original-encoding contents with no snapshots whose metadata holds a UID, which the dump has no form for."""
+    return plistlib.dumps({"snapshots": [], "v": 4, "x": plistlib.UID(1)}, fmt=plistlib.FMT_BINARY)
+
+
+def null_session_history():
+    """An original-encoding history entry whose id.s is null: extras keep the change as CBOR null."""
+    data = bytearray(history_plist({"c": 0, "s": True, "t": 0}))
+    size, count, table = data[-26], struct.unpack(">Q", data[-24:-16])[0], struct.unpack(">Q", data[-8:])[0]
+    for k in range(count):
+        at = int.from_bytes(data[table + k * size:table + (k + 1) * size], "big")
+        if data[at] == 0x09:
+            data[at] = 0x00
+    return bytes(data)
+
+
+def zip_scene(name, stored, data):
+    """A ZIP scene whose one object names "Café.vmaxb"; the entry name is the bytes `stored`, with flag bit 11 clear,
+    so readers decode it as CP437."""
+    placeholder = ("x" * len(stored)).encode()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as archive:
+        manifest = json.dumps({"v": 3, "objects": [{"id": "A", "data": "Café.vmaxb"}]})
+        archive.writestr(zipfile.ZipInfo("scene.json", (1980, 1, 1, 0, 0, 0)), manifest)
+        archive.writestr(zipfile.ZipInfo(placeholder.decode(), (1980, 1, 1, 0, 0, 0)), data)
+    (limits / name).write_bytes(out.getvalue().replace(placeholder, stored))
+
+
 def nested_json(depth):
     """{"x": [[...]]} with the deepest array at `depth`."""
     return '{"x": ' + "[" * depth + "]" * depth + "}"
@@ -145,6 +175,16 @@ chunk-4096.plist.vmaxhvsb history error
 chunk-missing.plist.vmaxhvsb history error
 literal-raw.vxc.vmaxhvsb history literal-raw.txt
 reencoded.plist.vmaxb contents reencoded.txt
+uid-metadata.plist.vmaxb contents error
+null-session.plist.vmaxhvsb history null-session.txt
+int16-max.plist.vmaxhvsb history int16-max.txt
+real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
+real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
+real-session-nan.plist.vmaxhvsb history real-session-nan.txt
+cp437-name.vmax.zip scene cp437-name.txt
+utf8-unflagged-name.vmax.zip scene utf8-unflagged-name.txt
+nonfinite.vmax scene error
+nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error
@@ -166,11 +206,23 @@ def main():
         "chunk-missing.plist.vmaxhvsb": history_plist({"s": 1, "t": 0}),
         "literal-raw.vxc.vmaxhvsb": literal_raw_vxc(),
         "reencoded.plist.vmaxb": reencoded_contents(),
+        "uid-metadata.plist.vmaxb": uid_contents(),
+        "null-session.plist.vmaxhvsb": null_session_history(),
+        "int16-max.plist.vmaxhvsb": plistlib.dumps([dict(entry({"c": 0, "s": 1, "t": 0}), x=(1 << 64) - 1)],
+                                                   fmt=plistlib.FMT_BINARY),
+        "real-session-1e19.plist.vmaxhvsb": history_plist({"c": 0, "s": 1e19, "t": 0}),
+        "real-session-ninf.plist.vmaxhvsb": history_plist({"c": 0, "s": float("-inf"), "t": 0}),
+        "real-session-nan.plist.vmaxhvsb": history_plist({"c": 0, "s": float("nan"), "t": 0}),
     }
     for name, data in files.items():
         (limits / name).write_bytes(data)
     scene("json-depth-100.vmax", '{"v": 6, "objects": []}', nested_json(100))
     scene("json-depth-101.vmax", '{"v": 6, "objects": []}', nested_json(101))
+    contents = (limits.parent / "contents-selection.compact.vmaxb").read_bytes()
+    zip_scene("cp437-name.vmax.zip", "Café.vmaxb".encode("cp437"), contents)
+    zip_scene("utf8-unflagged-name.vmax.zip", "Café.vmaxb".encode("utf-8"), contents)
+    scene("nonfinite.vmax", '{"v": 6, "objects": [{"id": "A", "t_p": [1e400, 0, 0]}]}')
+    scene("nonfinite-animation.vmax", '{"v": 6, "objects": []}', '{"x": 1e400}')
     scene("scene-depth-101.vmax", '{"v": 6, "objects": [], "x": ' + "[" * 101 + "]" * 101 + "}")
 
 

@@ -10,6 +10,7 @@ The rules below were checked against the source of Voxel Max 1.5.59. Where the a
 - `v` is the scene version, 0 to 6. Voxel Max 1.5.59 refuses any other value ([compatibility](compatibility.md#scene-versions)).
 - Vectors are JSON arrays: `[x, y, z]` for 3-vectors and `[x, y, z, w]` for 4-vectors. Integer vectors (`ind`) hold integers.
 - IDs are UUID strings.
+- Every number must be finite as a double. Swift's JSON decoders reject `1e400`, a 400-digit integer, `NaN` and `Infinity`, so the scene doesn't open. Readers treat such a `scene.json` as invalid, and such an `animations.vmaxa` as unreadable.
 - Colours are strings starting with `#`. The reader accepts 3, 4, 6 or 8 hex digits. With 8 digits the order is `RRGGBBAA`. The writer always writes 8 upper-case digits, for example `#151313FF`.
 - The writer rounds most root renderer settings to three decimals.
 - When the app saves, it rebuilds `scene.json` from its model. It writes only the keys listed below.
@@ -135,6 +136,8 @@ The app's own names: index 0 has no number (`contents.vmaxb`, `palette.png`, `hi
 | Compressed batches | `hist` with `.vmaxhb` replaced by `.vmaxhvsc`. |
 
 Keep these suffixes. A name without the suffix gives a derived name equal to the original.
+
+In a directory scene, a named file counts only if, after following symbolic links, it is a regular file. Readers treat a FIFO, a device or a folder as missing and never open it. In a ZIP scene, names match exactly after decoding ([zipped scenes](compatibility.md#zipped-scenes)).
 
 **`pal`.** Every code path that names a new object's palette uses `paletteFileName`, so `pal` always ends in `.png`. The PNG itself is a legacy file:
 
