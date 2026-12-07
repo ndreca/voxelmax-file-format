@@ -990,7 +990,6 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
         spans.push(total);
         total += r.size();
     }
-    let mut inflated: Vec<Option<Vec<u8>>> = vec![None; runs.len()];
     let mut blobs: Vec<Blob> = Vec::new();
     let mut references: HashMap<usize, usize> = HashMap::new();
     let mut entries = Vec::with_capacity(n);
@@ -1048,9 +1047,6 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
                 if !fits {
                     return Err(bad("snapshot slice outside one SDAT"));
                 }
-                if inflated[run].is_none() {
-                    inflated[run] = Some(runs[run].inflate()?);
-                }
                 next_offset += length;
                 references.insert(offset, blobs.len());
                 blob = Some(blobs.len());
@@ -1077,12 +1073,16 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
     if next_offset != total {
         return Err(bad("unreferenced snapshot payload"));
     }
+    let mut inflated: Option<(usize, Vec<u8>)> = None;
     let expanded = blobs
         .iter()
         .map(|b| {
-            let packed = inflated[b.run]
-                .as_deref()
-                .and_then(|run| run.get(b.start..b.start + b.length))
+            if inflated.as_ref().is_none_or(|(run, _)| *run != b.run) {
+                inflated = Some((b.run, runs[b.run].inflate()?));
+            }
+            let packed = inflated
+                .as_ref()
+                .and_then(|(_, run)| run.get(b.start..b.start + b.length))
                 .ok_or_else(|| bad("snapshot slice outside one SDAT"))?;
             let value = match b.mode {
                 4 => Some(packed.to_vec()),
