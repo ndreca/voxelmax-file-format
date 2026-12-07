@@ -23,8 +23,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, flags in (("vmax_summary", ["-O2"]), ("vmax_summary_sanitized", sanitize)):
         run(cc, *strict, *flags, "portable/c/vmax_summary.c", "-o", tmp / name)
         run(sys.executable, "-I", "interop/vectors.py", tmp / name)
+    run(cc, *strict, *sanitize, "portable/c/reader_test.c", "-o", tmp / "reader_test")
+    run(tmp / "reader_test")
     run(cc, *strict, *sanitize, "portable/c/fuzz.c", "-o", tmp / "fuzz")
     seeds = [p for p in sorted((root / "interop/vectors").rglob("*")) if p.suffix in (".vmaxb", ".vmaxhvsb")]
     seeds += sorted((root / "Samples").glob("*.zip")) + sorted((root / "Samples/Beacon.vmax").iterdir())
     run(tmp / "fuzz", 10, 1, tmp, *seeds)
-    print("C reader: header, vectors, scenes and a short fuzz run pass")
+    print("C reader: header, vectors, scenes, limits and a short fuzz run pass")

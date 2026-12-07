@@ -1,0 +1,394 @@
+/* Reader limits on hostile input: shared and nested values, run sizes, package reads, chunk ids, CBOR keys, scene
+ * structure and the re-encoded metadata of original objects. */
+#define VMAX_IMPLEMENTATION
+#include "vmax.h"
+
+static int failures;
+#define CHECK(x) ((x) ? (void)0 : (void)(++failures, fprintf(stderr, "reader_test.c:%d: %s\n", __LINE__, #x)))
+
+static int same(const char *error, const char *expected) { return error && !strcmp(error, expected); }
+
+static void put_le(uint8_t *p, uint64_t v, unsigned n) {
+    unsigned i;
+    for (i = 0; i < n; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Binary property lists with one-byte references and two-byte offsets; object 0 is the top. */
+typedef struct { uint8_t b[16384]; size_t n, count, off[256]; } plist;
+
+static void add(plist *p, const void *bytes, size_t n) {
+    if (!p->n) memcpy(p->b, "bplist00", p->n = 8);
+    p->off[p->count++] = p->n;
+    memcpy(p->b + p->n, bytes, n);
+    p->n += n;
+}
+
+static void add_text(plist *p, const char *s) {
+    uint8_t b[16];
+    b[0] = (uint8_t)(0x50 | strlen(s));
+    memcpy(b + 1, s, strlen(s));
+    add(p, b, 1 + strlen(s));
+}
+
+static void add_real(plist *p, uint64_t bits, int width) {
+    uint8_t b[9];
+    int i;
+    b[0] = width == 4 ? 0x22 : 0x23;
+    for (i = 0; i < width; ++i) b[1 + i] = (uint8_t)(bits >> (8 * (width - 1 - i)));
+    add(p, b, 1 + (size_t)width);
+}
+
+static void finish(plist *p) {
+    size_t i, table = p->n;
+    for (i = 0; i < p->count; ++i) {
+        p->b[p->n++] = (uint8_t)(p->off[i] >> 8);
+        p->b[p->n++] = (uint8_t)p->off[i];
+    }
+    memset(p->b + p->n, 0, 32);
+    p->b[p->n + 6] = 2;
+    p->b[p->n + 7] = 1;
+    p->b[p->n + 15] = (uint8_t)p->count;
+    p->b[p->n + 30] = (uint8_t)(table >> 8);
+    p->b[p->n + 31] = (uint8_t)table;
+    p->n += 32;
+}
+
+static const char *parse(plist *p) {
+    vmax_arena *a = vmax_arena_new();
+    vmax_value *root;
+    const char *error;
+    finish(p);
+    error = vmax_bplist_parse(p->b, p->n, a, &root);
+    vmax_owner_free(a);
+    return error;
+}
+
+/* Objects 1..head-1 chain down to an integer at head. With wrappers, the top also holds a chain of that many arrays
+ * that ends at object 1, so object 1 is reached again, already decoded, deeper down. */
+static const char *plist_chain(size_t head, size_t wrappers) {
+    static plist p;
+    uint8_t top[3] = {0xA2, 1, 0}, link[2] = {0xA1, 0};
+    size_t k;
+    p.n = p.count = 0;
+    top[0] = wrappers ? 0xA2 : 0xA1;
+    top[2] = (uint8_t)(head + 1);
+    add(&p, top, wrappers ? 3 : 2);
+    for (k = 1; k < head; ++k) add(&p, (link[1] = (uint8_t)(k + 1), link), 2);
+    add(&p, "\x10\x07", 2);
+    for (k = 0; k < wrappers; ++k) add(&p, (link[1] = (uint8_t)(k + 1 < wrappers ? head + 2 + k : 1), link), 2);
+    return parse(&p);
+}
+
+static void test_plist(void) {
+    static plist p;
+    size_t k;
+    for (k = 0; k < 30; ++k) {
+        uint8_t b[3] = {0xA2, 0, 0};
+        b[1] = b[2] = (uint8_t)(k + 1);
+        add(&p, b, 3);
+    }
+    add(&p, "\x10\x07", 2);
+    CHECK(same(parse(&p), "property list expands to more values than it has bytes"));
+    p.n = p.count = 0;
+    add(&p, "\xA2\x01\x01", 3);
+    add(&p, "\x10\x07", 2);
+    CHECK(!parse(&p));
+    CHECK(!plist_chain(100, 0));
+    CHECK(same(plist_chain(101, 0), "property list nested too deeply"));
+    CHECK(!plist_chain(50, 50));
+    CHECK(same(plist_chain(50, 51), "property list nested too deeply"));
+}
+
+static char *repeat(char *out, const char *s, size_t times, const char *end) {
+    size_t i, n = strlen(s);
+    for (i = 0; i < times; ++i) memcpy(out + i * n, s, n);
+    strcpy(out + times * n, end);
+    return out;
+}
+
+static const char *cbor(const char *s, size_t times, const char *end) {
+    char b[1024];
+    vmax_arena *a = vmax_arena_new();
+    vmax_value v;
+    const char *error;
+    repeat(b, s, times, end);
+    error = vmax_cbor_decode((const uint8_t *)b, strlen(b), a, &v);
+    vmax_owner_free(a);
+    return error;
+}
+
+static void test_cbor(void) {
+    vmax_ctx c;
+    vmax_snapshot snaps[2];
+    vmax_rec smsk;
+    CHECK(!cbor("\x81", 100, "\x01"));
+    CHECK(cbor("\x81", 101, "\x01"));
+    CHECK(!cbor("\xC1", 100, "\x01"));
+    CHECK(cbor("\xC1", 101, "\x01"));
+    CHECK(!cbor("\x81", 99, "\x5F\x41\x61\xFF"));
+    CHECK(cbor("\x81", 100, "\x5F\x41\x61\xFF"));
+    CHECK(!cbor("\xA2\x81\x01\x01\xA1\x01\x01", 1, "\x02"));
+    c.a = vmax_arena_new();
+    c.budget = VMAX_BUDGET;
+    memset(snaps, 0, sizeof snaps);
+    CHECK(!vmax_read_extensions(&c, (const uint8_t *)"\xA1\xF9\x3C\x00\xA0", 5, snaps, 2) && snaps[1].extras);
+    memset(snaps, 0, sizeof snaps);
+    CHECK(vmax_read_extensions(&c, (const uint8_t *)"\xA1\xF9\x3E\x00\xA0", 5, snaps, 2));
+    CHECK(vmax_read_extensions(&c, (const uint8_t *)"\xA1\x61\x61\xA0", 4, snaps, 2));
+    CHECK(vmax_read_extensions(&c, (const uint8_t *)"\xA1\x81\x00\xA0", 4, snaps, 2));
+    CHECK(vmax_read_extensions(&c, (const uint8_t *)"\xA1\xF5\xA0", 3, snaps, 2));
+    memset(&smsk, 0, sizeof smsk);
+    smsk.p = (const uint8_t *)"\xA1\x01\x82\x40\xF6";
+    smsk.n = 5;
+    CHECK(!vmax_read_masks(&c, &smsk, 0, snaps, 2) && snaps[1].mask[0] == VMAX_MASK_EMPTY);
+    smsk.p = (const uint8_t *)"\xA1\xF9\x3C\x00\x82\x40\xF6";
+    smsk.n = 7;
+    CHECK(vmax_read_masks(&c, &smsk, 0, snaps, 2));
+    smsk.p = (const uint8_t *)"\xA1\xA0\x82\x40\xF6";
+    smsk.n = 5;
+    CHECK(vmax_read_masks(&c, &smsk, 0, snaps, 2));
+    vmax_owner_free(c.a);
+}
+
+static size_t compact_record(uint8_t *out, unsigned type, unsigned codec, unsigned more, uint32_t raw, const char *s,
+                             size_t n) {
+    vmax_record r;
+    r.kind = VMAX_HISTORY;
+    r.type = type;
+    r.codec = codec;
+    r.more = more;
+    r.decoded_size = raw;
+    r.stored = (const uint8_t *)s;
+    r.size = n;
+    return vmax_write_record(out, 64, &r);
+}
+
+static size_t vxc_record(uint8_t *out, const char *type, uint32_t flags, uint64_t raw, const char *s, size_t n) {
+    size_t pad = (8 - n % 8) % 8;
+    memcpy(out, type, 4);
+    put_le(out + 4, flags, 4);
+    put_le(out + 8, n, 8);
+    put_le(out + 16, raw, 8);
+    put_le(out + 24, vmax_crc32c((const uint8_t *)s, n, 0), 4);
+    put_le(out + 28, 0, 4);
+    memcpy(out + 32, s, n);
+    memset(out + 32 + n, 0, pad);
+    return 32 + n + pad;
+}
+
+static const char *history(const uint8_t *b, size_t n) {
+    vmax_object o;
+    const char *error = vmax_object_read(b, n, VMAX_HISTORY, &o);
+    vmax_object_free(&o);
+    return error;
+}
+
+/* An index with no snapshots and one SDAT run whose stored bytes are not a valid stream. */
+static void test_runs(void) {
+    uint8_t b[256];
+    size_t n;
+    memcpy(b, "VXC\032", 4);
+    n = 4 + compact_record(b + 4, VMAX_SIDX, VMAX_RAW, 1, 4, "\0\0\0\0", 4);
+    CHECK(same(history(b, n + compact_record(b + n, VMAX_SDAT, VMAX_LZ4, 0, 2u << 20, "garbage!", 8)),
+               "invalid snapshot run length"));
+    CHECK(same(history(b, n + compact_record(b + n, VMAX_SDAT, VMAX_LZFSE, 0, 100, "garbage!", 8)),
+               "unreferenced snapshot payload"));
+    memset(b, 0, 32);
+    memcpy(b, "VXC\032", 4);
+    memcpy(b + 8, "OSNP", 4);
+    put_le(b + 24, 2, 4);
+    put_le(b + 28, vmax_crc32c(b, 28, 0), 4);
+    n = 32 + vxc_record(b + 32, "SIDX", 0, 4, "\0\0\0\0", 4);
+    CHECK(same(history(b, n + vxc_record(b + n, "SDAT", 2 | VMAX_LZ4 << 8, 2u << 20, "garbage!", 8)),
+               "invalid snapshot run length"));
+    CHECK(same(history(b, n + vxc_record(b + n, "SDAT", 2 | VMAX_LZFSE << 8, 100, "garbage!", 8)),
+               "unreferenced snapshot payload"));
+}
+
+/* Stored zip entries; size declares a different uncompressed size, crc_flip damages the checksum. */
+typedef struct { const char *name, *data; uint32_t size, crc_flip; unsigned method; } entry;
+
+static const char *scene(const entry *e, int count, vmax_scene *s) {
+    static uint8_t z[8192];
+    size_t at = 0, cd, offset[4];
+    int i;
+    for (i = 0; i < count; ++i) {
+        size_t name = strlen(e[i].name), n = strlen(e[i].data);
+        offset[i] = at;
+        memset(z + at, 0, 30);
+        put_le(z + at, 0x04034b50, 4);
+        put_le(z + at + 4, 20, 2);
+        put_le(z + at + 8, e[i].method, 2);
+        put_le(z + at + 14, vmax_crc32((const uint8_t *)e[i].data, n, 0) ^ e[i].crc_flip, 4);
+        put_le(z + at + 18, n, 4);
+        put_le(z + at + 22, e[i].size ? e[i].size : n, 4);
+        put_le(z + at + 26, name, 2);
+        memcpy(z + at + 30, e[i].name, name);
+        memcpy(z + at + 30 + name, e[i].data, n);
+        at += 30 + name + n;
+    }
+    cd = at;
+    for (i = 0; i < count; ++i) {
+        size_t name = strlen(e[i].name);
+        memset(z + at, 0, 46);
+        put_le(z + at, 0x02014b50, 4);
+        put_le(z + at + 4, 20, 2);
+        put_le(z + at + 6, 20, 2);
+        memcpy(z + at + 10, z + offset[i] + 8, 22);
+        put_le(z + at + 42, offset[i], 4);
+        memcpy(z + at + 46, e[i].name, name);
+        at += 46 + name;
+    }
+    memset(z + at, 0, 22);
+    put_le(z + at, 0x06054b50, 4);
+    put_le(z + at + 8, (uint64_t)count, 2);
+    put_le(z + at + 10, (uint64_t)count, 2);
+    put_le(z + at + 12, at - cd, 4);
+    put_le(z + at + 16, cd, 4);
+    return vmax_scene_read_zip(z, at + 22, s);
+}
+
+static int scene_ok(const char *json) {
+    entry e[1] = {{"scene.json", NULL, 0, 0, 0}};
+    vmax_scene s;
+    const char *error;
+    e[0].data = json;
+    error = scene(e, 1, &s);
+    vmax_scene_free(&s);
+    return !error;
+}
+
+static char *deep(char *out, const char *head, size_t depth, const char *tail) {
+    char open[256], close[256];
+    snprintf(out, 1024, "%s%s%s%s", head, repeat(open, "[", depth, ""), repeat(close, "]", depth, ""), tail);
+    return out;
+}
+
+static void test_scenes(void) {
+    char json[1024];
+    entry e[3] = {{"scene.json", "{\"v\":1,\"objects\":[]}", 0, 0, 0}, {"junk.bin", "junk", 0, 1, 0}, {"a.vmaxb", "x", 0, 0, 0}};
+    vmax_scene s;
+    CHECK(!scene(e, 2, &s));
+    vmax_scene_free(&s);
+    e[0].data = "{\"v\":1,\"objects\":[{\"id\":\"a\",\"data\":\"a.vmaxb\"}]}";
+    CHECK(!scene(e, 3, &s) && s.objects[0].contents_state == VMAX_CONTENTS_ERROR);
+    vmax_scene_free(&s);
+    e[2].crc_flip = 1;
+    CHECK(scene(e, 3, &s));
+    e[2].crc_flip = 0;
+    e[2].method = 8;
+    e[2].size = 0x7fffffff;
+    CHECK(scene(e, 3, &s) == vmax_too_large);
+
+    CHECK(scene_ok(deep(json, "{\"v\":1,\"objects\":[],\"x\":", 100, "}")));
+    CHECK(!scene_ok(deep(json, "{\"v\":1,\"objects\":[],\"x\":", 101, "}")));
+    e[0].data = "{\"v\":1,\"objects\":[]}";
+    e[1].name = "animations.vmaxa";
+    e[1].crc_flip = 0;
+    e[1].data = deep(json, "{\"x\":", 101, "}");
+    CHECK(!scene(e, 2, &s) && s.animation_error);
+    vmax_scene_free(&s);
+    e[1].data = deep(json, "{\"x\":", 100, "}");
+    CHECK(!scene(e, 2, &s) && !s.animation_error && s.animation);
+    vmax_scene_free(&s);
+
+    CHECK(scene_ok("{\"v\":2,\"objects\":[\"a\",{}]}"));
+    CHECK(!scene_ok("{\"v\":2,\"objects\":[\"a\",{},\"b\"]}"));
+    CHECK(!scene_ok("{\"v\":2,\"objects\":[\"a\",{},{}]}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[{}]}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[3]}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":{}}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":[{\"id\":1}]}"));
+    CHECK(!scene_ok("{\"v\":\"1\",\"objects\":[]}"));
+    CHECK(!scene_ok("[]"));
+    CHECK(scene_ok("{\"v\":1,\"objects\":[{\"id\":\"a\",\"materials\":5,\"data\":7}]}"));
+}
+
+/* An original object whose one snapshot entry has an empty st and the id {c: chunk}, no c when chunk < 0. The
+ * contents root also holds a: 0.0, b: -0.0, c: -0.0 (4 bytes), d: 0.0 (4 bytes) and e: NaN. */
+static const char *original(int chunk, int contents, vmax_object *o) {
+    static const char *const stats[] = {"count", "scount", "min", "max", "smin", "smax", "extent"};
+    static plist p;
+    uint8_t b[16];
+    size_t e, i;
+    p.n = p.count = 0;
+    if (contents) {
+        add(&p, "\xD7\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E", 15);
+        add_text(&p, "v");
+        add_text(&p, "snapshots");
+        add_text(&p, "a");
+        add_text(&p, "b");
+        add_text(&p, "c");
+        add_text(&p, "d");
+        add_text(&p, "e");
+        add(&p, "\x10\x04", 2);
+        add(&p, "\xA1\x0F", 2);
+        add_real(&p, 0, 8);
+        add_real(&p, UINT64_C(1) << 63, 8);
+        add_real(&p, UINT64_C(1) << 31, 4);
+        add_real(&p, 0, 4);
+        add_real(&p, UINT64_C(0x7ff8000000000000), 8);
+    } else add(&p, "\xA1\x01", 2);
+    e = p.count;
+    b[0] = 0xD1, b[1] = (uint8_t)(e + 1), b[2] = (uint8_t)(e + 2);
+    add(&p, b, 3);
+    add_text(&p, "s");
+    b[0] = 0xD2, b[1] = (uint8_t)(e + 3), b[2] = (uint8_t)(e + 4), b[3] = (uint8_t)(e + 5), b[4] = (uint8_t)(e + 6);
+    add(&p, b, 5);
+    add_text(&p, "id");
+    add_text(&p, "st");
+    b[0] = chunk < 0 ? 0xD0 : 0xD1, b[1] = (uint8_t)(e + 7), b[2] = (uint8_t)(e + 8);
+    add(&p, b, chunk < 0 ? 1 : 3);
+    b[0] = 0xD7;
+    for (i = 0; i < 7; ++i) b[1 + i] = (uint8_t)(e + 9 + i);
+    for (i = 0; i < 7; ++i) b[8 + i] = (uint8_t)(e + (i < 2 ? 16 : i < 6 ? 17 : 18));
+    add(&p, b, 15);
+    add_text(&p, "c");
+    b[0] = 0x11, b[1] = (uint8_t)(chunk >> 8), b[2] = (uint8_t)chunk;
+    add(&p, b, 3);
+    for (i = 0; i < 7; ++i) add_text(&p, stats[i]);
+    add(&p, "\x10\x00", 2);
+    b[0] = 0xA4, b[1] = b[2] = b[3] = b[4] = (uint8_t)(e + 16);
+    add(&p, b, 5);
+    b[0] = 0xD1, b[1] = (uint8_t)(e + 19), b[2] = (uint8_t)(e + 16);
+    add(&p, b, 3);
+    add_text(&p, "o");
+    finish(&p);
+    return vmax_object_read(p.b, p.n, contents ? VMAX_CONTENTS : VMAX_HISTORY, o);
+}
+
+static int negative(const vmax_value *v) {
+    uint64_t bits;
+    memcpy(&bits, &v->d, 8);
+    return (int)(bits >> 63);
+}
+
+static void test_original(void) {
+    vmax_object o;
+    const vmax_value *m;
+    CHECK(!original(4095, 0, &o) && o.snapshot_count == 1 && o.snapshots[0].chunk == 4095);
+    vmax_object_free(&o);
+    CHECK(same(original(4096, 0, &o), "snapshot chunk out of range"));
+    vmax_object_free(&o);
+    CHECK(same(original(-1, 0, &o), "snapshot chunk out of range"));
+    vmax_object_free(&o);
+    CHECK(!original(0, 1, &o) && (m = o.metadata) != NULL);
+    if (o.metadata) {
+        CHECK(!negative(vmax_dict_get(m, "a")) && !negative(vmax_dict_get(m, "b")));
+        CHECK(negative(vmax_dict_get(m, "c")) && negative(vmax_dict_get(m, "d")));
+        CHECK(vmax_dict_get(m, "e")->d != vmax_dict_get(m, "e")->d);
+        CHECK(vmax_is(vmax_dict_get(m, "snapshots"), VMAX_ARRAY) && !vmax_dict_get(m, "snapshots")->n);
+    }
+    vmax_object_free(&o);
+}
+
+int main(void) {
+    test_plist();
+    test_cbor();
+    test_runs();
+    test_scenes();
+    test_original();
+    if (failures) return 1;
+    printf("reader_test: all checks pass\n");
+    return 0;
+}

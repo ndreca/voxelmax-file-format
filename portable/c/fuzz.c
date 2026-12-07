@@ -51,7 +51,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (vmax_reserve(&b, raw + 1)) vmax_lz4(d + 2, n - 2, b.p, raw);
         }
         break;
-    case FUZZ_INFLATE: vmax_inflate(d, n, &b, 1u << 22, NULL); break;
+    case FUZZ_INFLATE: {
+        size_t used;
+        int ended;
+        vmax_inflate(d, n, &b, 1u << 22, &used, &ended);
+        break;
+    }
     case FUZZ_PNG: {
         uint8_t colors[255 * 4];
         size_t count;
@@ -59,8 +64,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         break;
     }
     case FUZZ_JSON: {
-        vmax_animation animation;
-        vmax_read_animation(&c, d, n, &animation);
+        vmax_value *root;
+        vmax_json_parse(d, n, c.a, &root);
         break;
     }
     case FUZZ_ZIP: {
@@ -194,13 +199,14 @@ static void fuzz_sniff(const uint8_t *p, size_t n) {
         size_t i;
         fuzz_add(FUZZ_ZIP, p, n);
         memset(&src, 0, sizeof src);
+        c.budget = VMAX_BUDGET;
         if ((c.a = vmax_arena_new()) && !vmax_zip_index(&c, p, n, &src))
             for (i = 0; i < src.entry_count; ++i) {
                 const vmax_zip_entry *e = &src.entries[i];
-                size_t data = e->offset + 30;
-                if (e->method != 8 || data > n) continue;
-                data += vmax_le16(p + e->offset + 26) + vmax_le16(p + e->offset + 28);
-                if (data <= n && e->compressed <= n - data) fuzz_add(FUZZ_INFLATE, p + data, e->compressed);
+                size_t data;
+                if (e->method != 8 || n < 30 || e->offset > n - 30) continue;
+                data = (size_t)e->offset + 30 + vmax_le16(p + e->offset + 26) + vmax_le16(p + e->offset + 28);
+                if (data <= n && e->compressed <= n - data) fuzz_add(FUZZ_INFLATE, p + data, (size_t)e->compressed);
             }
         vmax_owner_free(c.a);
     } else if (n >= 8 && !memcmp(p, "\x89PNG", 4)) {
