@@ -1732,11 +1732,16 @@ class ObjectContents:
             return
         xs, ys, zs, _ = _morton_tables()
         for s in _latest_voxels(self.snapshots):
-            data, first = s.voxels, s.first
-            x0, y0, z0 = 32 * xs[s.chunk], 32 * ys[s.chunk], 32 * zs[s.chunk]
-            for m, colour in enumerate(memoryview(data)[1::2], first):
-                if colour:
-                    yield x0 + xs[m], y0 + ys[m], z0 + zs[m], data[2 * (m - first)], colour
+            yield from _snapshot_voxels(s, xs, ys, zs)
+
+
+def _snapshot_voxels(s, xs, ys, zs):
+    """One snapshot's voxels as (x, y, z, layer byte, colour byte), from its packed bytes and the Morton tables."""
+    data, first = s.voxels, s.first
+    x0, y0, z0 = 32 * xs[s.chunk], 32 * ys[s.chunk], 32 * zs[s.chunk]
+    for m, colour in enumerate(memoryview(data)[1::2], first):
+        if colour:
+            yield x0 + xs[m], y0 + ys[m], z0 + zs[m], data[2 * (m - first)], colour
 
 
 def _latest_voxels(snapshots):
@@ -2423,9 +2428,18 @@ def scene_summary(scene):
 
 
 def _read_line(snapshots):
-    """The `read` mode's one line, as vmax-object prints it: the snapshots and the voxels they decode to."""
-    snapshots = list(snapshots)
-    return "snapshots %d voxels %d\n" % (len(snapshots), sum(len(s.voxels or b"") // 2 for s in snapshots))
+    """The `read` mode's line, as vmax-object prints it: the snapshots, the voxel pairs they decode to, and a walk of
+    every pair with a colour, summing x << 36 | y << 26 | z << 16 | layer << 8 | colour modulo 2 ** 64."""
+    xs, ys, zs, _ = _morton_tables()
+    count = pairs = occupied = total = 0
+    for s in snapshots:
+        count += 1
+        if s.voxels:
+            pairs += len(s.voxels) // 2
+            for x, y, z, layer, colour in _snapshot_voxels(s, xs, ys, zs):
+                occupied += 1
+                total += x << 36 | y << 26 | z << 16 | layer << 8 | colour
+    return "snapshots %d voxels %d occupied %d sum %d\n" % (count, pairs, occupied, total % (1 << 64))
 
 
 def main(argv):
