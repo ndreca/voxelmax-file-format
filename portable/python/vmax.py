@@ -1408,13 +1408,18 @@ def _object_records(data, expected):
 # MARK: Original encoding (SPEC §9)
 
 def _int_value(v, default):
-    """NSNumber.intValue: integers as they are, reals truncated, Booleans 0 or 1."""
+    """NSNumber.intValue: integers wrap to 64 bits, Booleans are 0 or 1, and reals truncate toward zero and clamp to
+    the 64-bit range (infinities included), with NaN as 0."""
     if isinstance(v, bool):
         return int(v)
     if isinstance(v, int):
         return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
-    if isinstance(v, float) and math.isfinite(v):
-        return int(v)
+    if isinstance(v, float):
+        if v != v:
+            return 0
+        if math.isinf(v):
+            return (1 << 63) - 1 if v > 0 else -(1 << 63)
+        return max(-(1 << 63), min((1 << 63) - 1, int(v)))
     return default
 
 
@@ -2011,9 +2016,23 @@ def _plain(name):
     return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name
 
 
+def _finite_number(convert):
+    """A json.loads number hook: a number must be finite as a double, so 1e400 is invalid as it is in Swift."""
+    def parse(text):
+        if not math.isfinite(float(text)):
+            raise ValueError("number %s is out of range" % text[:24])
+        return convert(text)
+    return parse
+
+
+def _no_constant(text):
+    raise ValueError("%s is not JSON" % text)
+
+
 def _json(data, name):
     try:
-        value = json.loads(data.decode("utf-8"))
+        value = json.loads(data.decode("utf-8"), parse_float=_finite_number(float), parse_int=_finite_number(int),
+                           parse_constant=_no_constant)
     except (ValueError, RecursionError) as error:
         _fail("%s is not valid JSON: %s" % (name, error))
     stack = [(value, 0)]
@@ -2026,6 +2045,21 @@ def _json(data, name):
         elif isinstance(v, list):
             stack.extend((x, depth + 1) for x in v)
     return value
+
+
+def _object_contents(files, name):
+    """(contents, status) for an object's data file. Objects that name the same file share one result."""
+    if not _plain(name):
+        return None, "error"
+    data = files.get(name)
+    if data is None:
+        return None, "missing"
+    if name.endswith(".scndata") and not _voxel_scndata(data):
+        return None, "mesh"
+    try:
+        return read_contents(data), "ok"
+    except FormatError:
+        return None, "error"
 
 
 def read_scene(path):
@@ -2048,24 +2082,17 @@ def read_scene(path):
     if not isinstance(raw_groups, list):
         _fail("scene.json groups is not an array")
     groups = [_node(g, False) for g in raw_groups]
+    contents, palettes = {}, {}
     for obj in objects:
         name = obj.file("data")
-        data = files.get(name) if _plain(name) else None
-        if not _plain(name):
-            obj.contents_status = "error"
-        elif data is None:
-            obj.contents_status = "missing"
-        elif name.endswith(".scndata") and not _voxel_scndata(data):
-            obj.contents_status = "mesh"
-        else:
-            try:
-                obj.contents = read_contents(data)
-                obj.contents_status = "ok"
-            except FormatError:
-                obj.contents_status = "error"
+        if name not in contents:
+            contents[name] = _object_contents(files, name)
+        obj.contents, obj.contents_status = contents[name]
         pal = obj.file("pal") if _plain(obj.file("pal")) else None
         settings = pal[:-4] + ".settings.vmaxpsb" if pal and pal.endswith(".png") else pal
-        obj.palette = read_palette(files.get(settings), files.get(pal))
+        if (settings, pal) not in palettes:
+            palettes[settings, pal] = read_palette(files.get(settings), files.get(pal))
+        obj.palette = palettes[settings, pal]
     animation, broken = None, False
     if "animations.vmaxa" in files:
         try:
@@ -2101,6 +2128,7 @@ def _int_text(v):
 
 def scene_summary(scene):
     lines = ["scene %d objects %d groups %d" % (scene.version, len(scene.objects), len(scene.groups))]
+    geometry = {}
     for i, g in enumerate(scene.groups):
         kind = g.fields.get("groupType")
         lines.append("group %d id %s name %s parent %s type %s" % (
@@ -2114,10 +2142,12 @@ def scene_summary(scene):
         lines.append("object %d transform %s %s %s" % (i, _nums(f.get("t_p"), 3), rotation, _nums(f.get("t_s"), 3)))
         contents = o.contents_status
         if contents == "ok":
-            try:
-                contents = _geometry(o.contents)
-            except FormatError:
-                contents = "error"
+            if id(o.contents) not in geometry:
+                try:
+                    geometry[id(o.contents)] = _geometry(o.contents)
+                except FormatError:
+                    geometry[id(o.contents)] = "error"
+            contents = geometry[id(o.contents)]
         lines.append("object %d contents %s" % (i, contents))
         p = o.palette
         rgba = b"".join(bytes(c) for c in p.colors)

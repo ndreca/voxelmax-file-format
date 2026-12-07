@@ -3,10 +3,12 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, duplicate and unknown records, shared strings and deeply nested values. Every run must finish within
-20 seconds and 256 MiB, and give the expected result: an error (non-zero exit, nothing on standard output) or, for a
-scene, a summary.
+compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, and scene
+files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
+expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
 """
+import json
+import os
 import plistlib
 import struct
 import subprocess
@@ -38,6 +40,43 @@ def lz4_records(kind, code, count, size, final):
     code, body = final
     header = bytes([kind | code])
     return bytes(out + header + body + struct.pack("<I", crc32c(header, crc32c(body))))
+
+
+def lz4_extra(n):
+    return b"" if n < 15 else b"\xFF" * ((n - 15) // 255) + bytes([(n - 15) % 255])
+
+
+def lz4_copies(sequences):
+    """An LZ4 block of (literal, distance, length) sequences, each copying `length` bytes from `distance` back."""
+    out = bytearray()
+    for literal, distance, length in sequences:
+        out.append(min(len(literal), 15) << 4 | min(length - 4, 15))
+        out += lz4_extra(len(literal)) + literal + struct.pack("<H", distance) + lz4_extra(length - 4)
+    return bytes(out + b"\x00")
+
+
+def record(kind, code, payload, raw=None, final=False):
+    """One compact record, LZ4 when `raw` (the inflated size) is given."""
+    header = bytes([kind | (0 if final else 0x20) | (0 if raw is None else 1 << 3) | code])
+    header += (b"" if final else varint(len(payload))) + (b"" if raw is None else varint(raw))
+    return header + payload + struct.pack("<I", crc32c(header, crc32c(payload)))
+
+
+def shared_runs(kind, descriptors, blobs, voxels=32768):
+    """Contents (kind 0x80) or history (0xC0) whose SDAT holds `blobs` runs of `voxels` zero pairs, and whose SIDX
+    has `descriptors` snapshots, snapshot k using run k % blobs. With one run the SIDX is LZ4, so it stays small."""
+    size = 2 * voxels
+    check = crc32c(bytes(size))
+    entry = lambda k: struct.pack("<iHBBHHHIII", 0, k % 4096, 0, 4, 0, voxels, voxels, (k % blobs) * size, size, check)
+    count = struct.pack("<I", descriptors)
+    sidx = count + b"".join(entry(k) for k in range(descriptors)) + bytes(9 * descriptors)
+    if blobs == 1:
+        copies = [(count + entry(0), 26, 26 * (descriptors - 1)), (b"\x00", 1, 9 * descriptors - 1)]
+        index = record(kind, 2, lz4_copies(copies), len(sidx), final=True)
+    else:
+        index = record(kind, 2, sidx, final=True)
+    meta = record(kind, 1, plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY)) if kind == 0x80 else b""
+    return b"VXC\x1a" + meta + record(kind, 3, lz4_copies([(b"\x00", 1, blobs * size - 1)]), blobs * size) + index
 
 
 def sdat_bomb(runs, size):
@@ -100,6 +139,20 @@ def cases(directory):
     scene.mkdir()
     (scene / "scene.json").write_text('{"v": 6, "objects": [' + "[" * 100000 + "]" * 100000 + "]}")
     yield "scene", scene.name, None, "error"
+    yield "history", "sdat-shared-16000.vmaxhvsb", shared_runs(0xC0, 16000, 1), "summary"
+    scene = directory / "Fanout-1000.vmax"
+    scene.mkdir()
+    (scene / "c.vmaxb").write_bytes(shared_runs(0x80, 16, 16))
+    objects = [{"id": "o%d" % k, "data": "c.vmaxb"} for k in range(1000)]
+    (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
+    yield "scene", scene.name, None, "summary"
+    if hasattr(os, "mkfifo"):
+        for name, make in (("Fifo.vmax", os.mkfifo), ("Zero.vmax", lambda path: os.symlink("/dev/zero", path))):
+            scene = directory / name
+            scene.mkdir()
+            make(scene / "c.vmaxb")
+            (scene / "scene.json").write_text('{"v": 3, "objects": [{"id": "A", "data": "c.vmaxb"}]}')
+            yield "scene", name, None, "summary"
     zip_bomb(directory / "Unused.vmax.zip")
     yield "scene", "Unused.vmax.zip", None, "summary"
 

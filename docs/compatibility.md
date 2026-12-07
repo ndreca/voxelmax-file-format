@@ -38,6 +38,8 @@ A scene package can also arrive as a ZIP archive, in two forms:
 | `Name.vmax.zip` | The file name ends in `.vmax.zip`. |
 | `Name.vmax` as a single file | A `.vmax` that is a file, not a folder, and starts with the ZIP local header bytes `50 4B 03 04`. |
 
+Entry names are UTF-8 when general-purpose flag bit 11 is set, and IBM code page 437 otherwise, as the ZIP specification says and as ZIPFoundation, the library Voxel Max uses, reads them. Readers decode each name before matching it against the names in `scene.json`, so `Caf\x82.vmaxb` without the flag is `Café.vmaxb`, while the UTF-8 bytes of `Café.vmaxb` without the flag are a different name ([vectors](../interop/vectors/limits)).
+
 Both layouts open: entries at the archive root (`scene.json`, `contents.vmaxb`, …) or a single top-level folder ending in `.vmax`. If an archive holds several `.vmax` folders, which one opens is not defined; put one scene in each archive.
 
 When opening a zipped scene, the app unzips it, copies the scene into the gallery as a new document and opens the copy. The archive itself is never changed. Opening the copy in the editor converts it as described above.
