@@ -8,6 +8,7 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "portable/python"), str(ROOT / "examples")]
+import vmax
 import vmax_records as v
 from make_beacon import make
 
@@ -70,6 +71,35 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(action["clip_id"], clip["id"])
         self.assertEqual([(k["time"]*clip["frameRate"], k["value"]["vector3"]["z"])
                           for k in track["keyframes"]], [(0, 0), (12, 3), (24, 0)])
+
+
+class WriterTests(unittest.TestCase):
+    def test_writes_what_it_reads(self):
+        data = (ROOT / "interop/vectors/converted/contents-modes.original.to-compact.vmaxb").read_bytes()
+        contents = vmax.read_contents(data)
+        self.assertEqual(vmax.write_contents(contents.metadata_bytes, contents.snapshots), data)
+        self.assertEqual(vmax.convert(data, "contents", "compact"), data)
+        history = vmax.read_history((ROOT / "interop/vectors/one-voxel.vmaxhvsb").read_bytes())
+        self.assertEqual(vmax.read_history(vmax.write_history(history.snapshots)).snapshots, history.snapshots)
+        for size in (0, 7, 100, 5000, 70000):
+            sample = bytes(range(256)) * (size // 512) + bytes(size - size // 512 * 256)
+            self.assertEqual(vmax.lzfse_decode(vmax.lzfse_encode(sample))[0], sample)
+            self.assertEqual(vmax.lz4_decode(vmax.lz4_encode(sample), size), sample)
+
+    def test_refuses_what_the_reader_refuses(self):
+        from dataclasses import replace
+        snapshot, = vmax.read_history((ROOT / "interop/vectors/one-voxel.vmaxhvsb").read_bytes()).snapshots
+        bad = [dict(voxels=b"\x03"), dict(first=32767, voxels=b"\x03\x07" * 2), dict(chunk=4096), dict(type=256), dict(session=1 << 31),
+               dict(session=-(1 << 31) - 1), dict(occupied=bytes(255)), dict(extras=b"\x01"), dict(extras=b"\xa0\x00"),
+               dict(stats=replace(snapshot.stats, count=1 << 63))]
+        for change in bad:
+            with self.subTest(change=change), self.assertRaises(vmax.FormatError):
+                vmax.write_history([replace(snapshot, **change)])
+        metadata = plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY)
+        for bad_metadata in (b"<plist/>", plistlib.dumps([4], fmt=plistlib.FMT_BINARY), metadata[:-1]):
+            with self.assertRaises(vmax.FormatError):
+                vmax.write_contents(bad_metadata)
+        self.assertEqual(vmax.read_contents(vmax.write_contents(metadata, [snapshot])).snapshots, [snapshot])
 
 
 if __name__ == "__main__":
