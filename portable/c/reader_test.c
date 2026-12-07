@@ -1,5 +1,6 @@
 /* Reader limits on hostile input: shared and nested values, run sizes, package reads, chunk ids, CBOR keys, scene
  * structure and the re-encoded metadata of original objects. */
+#define _POSIX_C_SOURCE 200809L
 #define VMAX_IMPLEMENTATION
 #include "vmax.h"
 
@@ -273,17 +274,84 @@ static void test_runs(void) {
                "invalid snapshot run length"));
     CHECK(same(history(b, n + vxc_record(b + n, "SDAT", 2 | VMAX_LZFSE << 8, 100, "garbage!", 8)),
                "unreferenced snapshot payload"));
+    memcpy(b, "VXC\032", 4);
+    CHECK(same(history(b, 4 + compact_record(b + 4, VMAX_SIDX, VMAX_RAW, 0, 0, "\1\0\0\0" "0123456789012345678901234\0", 30)),
+               "malformed snapshot descriptor count"));
 }
 
-/* Stored zip entries; size declares a different uncompressed size, crc_flip damages the checksum. */
-typedef struct { const char *name, *data; uint32_t size, crc_flip; unsigned method; } entry;
+/* An LZ4 SIDX whose count needs more snapshot memory than the budget, though it has the 35 bytes each needs. */
+static void test_snapshot_budget(void) {
+    size_t count = VMAX_BUDGET / sizeof(vmax_snapshot) + 1, raw = 4 + 35 * count, extra = raw - 24, n = 0;
+    uint8_t *lz4 = (uint8_t *)malloc(extra / 255 + 16), *b = (uint8_t *)malloc(extra / 255 + 64);
+    vmax_record r;
+    lz4[n++] = 0x5F;
+    put_le(lz4 + n, count, 4);
+    n += 4;
+    lz4[n++] = 0;
+    lz4[n++] = 1;
+    lz4[n++] = 0;
+    memset(lz4 + n, 0xFF, extra / 255);
+    n += extra / 255;
+    lz4[n++] = (uint8_t)(extra % 255);
+    lz4[n++] = 0;
+    memset(&r, 0, sizeof r);
+    r.kind = VMAX_HISTORY;
+    r.type = VMAX_SIDX;
+    r.codec = VMAX_LZ4;
+    r.decoded_size = (uint32_t)raw;
+    r.stored = lz4;
+    r.size = n;
+    memcpy(b, "VXC\032", 4);
+    CHECK(same(history(b, 4 + vmax_write_record(b + 4, extra / 255 + 60, &r)), "decoded size exceeds the reader's budget"));
+    free(lz4);
+    free(b);
+}
+
+/* Plist integers of 16 bytes are their low 64 bits, unsigned; 8-byte integers are signed. */
+static void test_wide_integers(void) {
+    static plist p;
+    static const char *const ints[3] = {"\x14\0\0\0\0\0\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+                                        "\x14\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+                                        "\x13\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"};
+    vmax_arena *a = vmax_arena_new();
+    vmax_value *root, out;
+    int i;
+    for (i = 0; i < 3; ++i) {
+        p.n = p.count = 0;
+        add(&p, ints[i], i < 2 ? 17 : 9);
+        finish(&p);
+        CHECK(!vmax_bplist_parse(p.b, p.n, a, &root) && !vmax_plist_cbor(a, root, &out, 0));
+        CHECK(out.type == (i < 2 ? VMAX_UNSIGNED : VMAX_NEGATIVE) && out.u == (i < 2 ? UINT64_MAX : 0));
+    }
+    vmax_owner_free(a);
+}
+
+/* NSNumber.intValue for a real: truncate toward zero, saturate, NaN is 0. */
+static void test_int_value(void) {
+    double inf = 1e308, in[7];
+    int64_t expected[7] = {INT64_MAX, INT64_MIN, INT64_MAX, INT64_MIN, 2, -2, 0}, out;
+    vmax_value v;
+    int i;
+    inf *= 10;
+    in[0] = 1e19, in[1] = -1e19, in[2] = inf, in[3] = -inf, in[4] = 2.9, in[5] = -2.9, in[6] = inf - inf;
+    memset(&v, 0, sizeof v);
+    v.type = VMAX_REAL;
+    for (i = 0; i < 7; ++i) {
+        v.d = in[i];
+        CHECK(vmax_int_value(&v, &out) && out == expected[i]);
+    }
+}
+
+/* Stored zip entries without the UTF-8 name flag; size declares a different uncompressed size, crc_flip damages the
+ * checksum, length gives the data's length when it holds zero bytes. */
+typedef struct { const char *name, *data; uint32_t size, crc_flip; unsigned method; size_t length; } entry;
 
 static const char *scene(const entry *e, int count, vmax_scene *s) {
     static uint8_t z[8192];
     size_t at = 0, cd, offset[4];
     int i;
     for (i = 0; i < count; ++i) {
-        size_t name = strlen(e[i].name), n = strlen(e[i].data);
+        size_t name = strlen(e[i].name), n = e[i].length ? e[i].length : strlen(e[i].data);
         offset[i] = at;
         memset(z + at, 0, 30);
         put_le(z + at, 0x04034b50, 4);
@@ -319,7 +387,7 @@ static const char *scene(const entry *e, int count, vmax_scene *s) {
 }
 
 static int scene_ok(const char *json) {
-    entry e[1] = {{"scene.json", NULL, 0, 0, 0}};
+    entry e[1] = {{"scene.json", NULL, 0, 0, 0, 0}};
     vmax_scene s;
     const char *error;
     e[0].data = json;
@@ -336,7 +404,8 @@ static char *deep(char *out, const char *head, size_t depth, const char *tail) {
 
 static void test_scenes(void) {
     char json[1024];
-    entry e[3] = {{"scene.json", "{\"v\":1,\"objects\":[]}", 0, 0, 0}, {"junk.bin", "junk", 0, 1, 0}, {"a.vmaxb", "x", 0, 0, 0}};
+    entry e[3] = {{"scene.json", "{\"v\":1,\"objects\":[]}", 0, 0, 0, 0}, {"junk.bin", "junk", 0, 1, 0, 0},
+                  {"a.vmaxb", "x", 0, 0, 0, 0}};
     vmax_scene s;
     CHECK(!scene(e, 2, &s));
     vmax_scene_free(&s);
@@ -364,6 +433,13 @@ static void test_scenes(void) {
     e[1].crc_flip = 1;
     CHECK(!scene(e, 2, &s) && s.animation_error);
     vmax_scene_free(&s);
+    e[1].crc_flip = 0;
+    e[1].data = "{\"x\":1e400}";
+    CHECK(!scene(e, 2, &s) && s.animation_error);
+    vmax_scene_free(&s);
+    e[1].data = "{\"x\":1e308}";
+    CHECK(!scene(e, 2, &s) && !s.animation_error);
+    vmax_scene_free(&s);
 
     CHECK(scene_ok("{\"v\":2,\"objects\":[\"a\",{}]}"));
     CHECK(!scene_ok("{\"v\":2,\"objects\":[\"a\",{},\"b\"]}"));
@@ -377,6 +453,99 @@ static void test_scenes(void) {
     CHECK(scene_ok("{\"v\":-9223372036854775808,\"objects\":[]}"));
     CHECK(!scene_ok("[]"));
     CHECK(scene_ok("{\"v\":1,\"objects\":[{\"id\":\"a\",\"materials\":5,\"data\":7}]}"));
+
+    CHECK(scene_ok("{\"v\":1,\"objects\":[],\"x\":[1e308,-1e308,1e-400]}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"x\":1e400}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"x\":-1e400}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"x\":NaN}"));
+    CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"x\":-Infinity}"));
+    strcpy(json, "{\"v\":1,\"objects\":[],\"x\":");
+    repeat(json + strlen(json), "1", 300, "}");
+    CHECK(scene_ok(json));
+    strcpy(json, "{\"v\":1,\"objects\":[],\"x\":");
+    repeat(json + strlen(json), "1", 400, "}");
+    CHECK(!scene_ok(json));
+}
+
+/* Objects naming one file share its decode; entry names without the UTF-8 flag are CP437. */
+static void test_shared_files(void) {
+    static plist p;
+    static uint8_t contents[256];
+    entry e[4] = {{"scene.json",
+                   "{\"v\":1,\"objects\":[{\"id\":\"a\",\"data\":\"c.vmaxb\"},{\"id\":\"b\",\"data\":\"c.vmaxb\"},"
+                   "{\"id\":\"c\",\"data\":\"Caf\xC3\xA9.vmaxb\"},{\"id\":\"d\",\"data\":\"Bad\xC3\xA9.vmaxb\"},"
+                   "{\"id\":\"e\",\"data\":\"Bad\xE2\x94\x9C\xE2\x8C\x90.vmaxb\"}]}",
+                   0, 0, 0, 0},
+                  {"c.vmaxb", NULL, 0, 0, 0, 0},
+                  {"Caf\x82.vmaxb", "x", 0, 0, 0, 0},
+                  {"Bad\xC3\xA9.vmaxb", "x", 0, 0, 0, 0}};
+    static const char empty[] = "contents 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    vmax_record r;
+    vmax_scene s;
+    char *text = NULL, line[128];
+    p.n = p.count = 0;
+    add(&p, "\xD1\x01\x02", 3);
+    add_text(&p, "v");
+    add(&p, "\x10\x04", 2);
+    finish(&p);
+    memset(&r, 0, sizeof r);
+    r.kind = VMAX_CONTENTS;
+    r.type = VMAX_META;
+    r.stored = p.b;
+    r.size = p.n;
+    memcpy(contents, "VXC\032", 4);
+    e[1].data = (const char *)contents;
+    e[1].length = 4 + vmax_write_record(contents + 4, sizeof contents - 4, &r);
+    CHECK(!scene(e, 4, &s) && s.object_count == 5);
+    if (s.object_count == 5) {
+        CHECK(s.objects[0].contents_state == VMAX_CONTENTS_VOXELS && s.objects[1].contents_state == VMAX_CONTENTS_VOXELS);
+        CHECK(s.objects[0].contents.metadata && s.objects[1].contents.metadata == s.objects[0].contents.metadata);
+        CHECK(s.objects[2].contents_state == VMAX_CONTENTS_ERROR);
+        CHECK(s.objects[3].contents_state == VMAX_CONTENTS_MISSING);
+        CHECK(s.objects[4].contents_state == VMAX_CONTENTS_ERROR);
+        CHECK(!vmax_scene_summary(&s, &text, NULL));
+        snprintf(line, sizeof line, "object 0 %s\n", empty);
+        CHECK(text && strstr(text, line));
+        snprintf(line, sizeof line, "object 1 %s\n", empty);
+        CHECK(text && strstr(text, line));
+        free(text);
+    }
+    vmax_scene_free(&s);
+}
+
+/* In a directory scene a FIFO or a link to a device is not a regular file, so it is missing. */
+static void test_special_files(void) {
+#if defined(__unix__) || defined(__APPLE__)
+    static const char *const names[3] = {"scene.json", "pipe", "zero"};
+    const char *tmp = getenv("TMPDIR");
+    char dir[512], path[600];
+    FILE *f;
+    vmax_scene s;
+    int i;
+    snprintf(dir, sizeof dir, "%s/vmax-reader-%ld", tmp && *tmp ? tmp : "/tmp", (long)getpid());
+    if (mkdir(dir, 0700)) {
+        CHECK(!"mkdir");
+        return;
+    }
+    snprintf(path, sizeof path, "%s/scene.json", dir);
+    if ((f = fopen(path, "w"))) {
+        fputs("{\"v\":1,\"objects\":[{\"id\":\"a\",\"data\":\"pipe\"},{\"id\":\"b\",\"data\":\"zero\"}]}", f);
+        fclose(f);
+    }
+    snprintf(path, sizeof path, "%s/pipe", dir);
+    CHECK(!mkfifo(path, 0600));
+    snprintf(path, sizeof path, "%s/zero", dir);
+    CHECK(!symlink("/dev/zero", path));
+    CHECK(!vmax_scene_open(dir, &s) && s.object_count == 2);
+    if (s.object_count == 2)
+        CHECK(s.objects[0].contents_state == VMAX_CONTENTS_MISSING && s.objects[1].contents_state == VMAX_CONTENTS_MISSING);
+    vmax_scene_free(&s);
+    for (i = 0; i < 3; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+#endif
 }
 
 /* An original object whose one snapshot entry has an empty st and the id {c: chunk}, no c when chunk < 0. The
@@ -461,8 +630,13 @@ int main(void) {
     test_plist();
     test_cbor();
     test_runs();
+    test_snapshot_budget();
+    test_wide_integers();
+    test_int_value();
     test_metadata_stream();
     test_scenes();
+    test_shared_files();
+    test_special_files();
     test_original();
     if (failures) return 1;
     printf("reader_test: all checks pass\n");
