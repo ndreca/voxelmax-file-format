@@ -607,7 +607,9 @@ fn scndata_plist(bytes: &[u8], budget: &object::Budget) -> Option<Result<Vec<u8>
     if !bytes.starts_with(b"bvx") {
         return None;
     }
-    let (plist, _) = lzfse::decode(bytes, codec::LIMIT).ok()?;
+    let (plist, _) = budget
+        .within(codec::LIMIT, |cap| lzfse::decode(bytes, cap))
+        .ok()?;
     if let Err(e) = budget.take(plist.len()) {
         return Some(Err(e));
     }

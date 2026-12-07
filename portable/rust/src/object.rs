@@ -8,7 +8,7 @@ use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::Result;
+use std::io::{ErrorKind, Result};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -280,6 +280,21 @@ impl Budget {
     pub(crate) fn spent(&self) -> bool {
         self.0.get() > codec::LIMIT
     }
+
+    /// Runs `inflate` with `limit` lowered to what the scene has left. If it
+    /// stops at that lower limit, the budget is spent and the scene refused.
+    pub(crate) fn within<T>(
+        &self,
+        limit: usize,
+        inflate: impl FnOnce(usize) -> Result<T>,
+    ) -> Result<T> {
+        let cap = limit.min(codec::LIMIT.saturating_sub(self.0.get()));
+        inflate(cap).inspect_err(|e| {
+            if cap < limit && e.kind() == ErrorKind::OutOfMemory {
+                self.0.set(codec::LIMIT + 1);
+            }
+        })
+    }
 }
 
 /// The checks every record passes as it is framed, before anything inflates.
@@ -409,7 +424,9 @@ fn compact<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'
         } else if kind == Kind::History && code == META {
             return Err(bad("META in a snapshot history file"));
         } else if raw.is_none() && codec != 0 {
-            let payload = codec::stream(codec, payload, gate.remaining())?;
+            let payload = gate
+                .budget
+                .within(gate.remaining(), |cap| codec::stream(codec, payload, cap))?;
             gate.check(code, payload.len(), true)?;
             records.push(Record { code, payload });
         } else {
@@ -1083,8 +1100,13 @@ pub fn v1_plist(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.starts_with(plist::MAGIC) {
         return Ok(bytes.to_vec());
     }
-    match lzfse::decode(bytes, codec::LIMIT) {
+    inflate_plist(bytes, codec::LIMIT)
+}
+
+fn inflate_plist(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+    match lzfse::decode(bytes, limit) {
         Ok((out, _)) if out.starts_with(plist::MAGIC) => Ok(out),
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => Err(e),
         _ => Err(bad("expected an LZFSE-compressed binary property list")),
     }
 }
@@ -1125,10 +1147,11 @@ fn foundation_value(v: &Value) -> bool {
 }
 
 fn v1_contents(bytes: &[u8], budget: &Budget) -> Result<Contents> {
-    let plist = v1_plist(bytes)?;
-    if !bytes.starts_with(plist::MAGIC) {
-        budget.take(plist.len())?;
+    if bytes.starts_with(plist::MAGIC) {
+        return plist_contents(bytes);
     }
+    let plist = budget.within(codec::LIMIT, |cap| inflate_plist(bytes, cap))?;
+    budget.take(plist.len())?;
     plist_contents(&plist)
 }
 
@@ -1485,6 +1508,17 @@ fn changes(base: &Cbor, value: &Cbor) -> Option<Cbor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_stop_at_what_the_scene_has_left() {
+        let stream = include_bytes!("../../../interop/vectors/contents-many.original.vmaxb");
+        let fresh = Budget::default();
+        assert!(read_contents_in(stream, &fresh).is_ok() && !fresh.spent());
+        let nearly = Budget::default();
+        nearly.0.set(codec::LIMIT - 16);
+        assert!(read_contents_in(stream, &nearly).is_err());
+        assert!(nearly.spent() && nearly.0.get() == codec::LIMIT + 1);
+    }
 
     #[test]
     fn worked_record_stream() {

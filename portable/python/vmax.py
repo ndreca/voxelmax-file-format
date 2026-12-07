@@ -62,6 +62,10 @@ def _fail(message):
     raise FormatError(message)
 
 
+class _OverLimit(FormatError):
+    """Inflating would pass the limit the caller set."""
+
+
 # MARK: CRC-32C (SPEC §4)
 
 def _crc_table():
@@ -303,10 +307,10 @@ def _lzfse_block(src, i, out, limit):
             cursor += length
             if match:
                 if len(out) + match > limit:
-                    _fail("LZFSE output exceeds its limit")
+                    raise _OverLimit("LZFSE output exceeds its limit")
                 _copy_match(out, distance, match)
             if len(out) > limit:
-                _fail("LZFSE output exceeds its limit")
+                raise _OverLimit("LZFSE output exceeds its limit")
     except (TypeError, IndexError):
         _fail("invalid LZFSE state")
     if len(out) - block_start != raw:
@@ -408,8 +412,10 @@ def lzfse_decode(src, limit=LIMIT):
                 _fail("truncated LZFSE block header")
             raw, = struct.unpack_from("<I", src, i + 4)
             i += 8
-            if i + raw > n or len(out) + raw > limit:
+            if i + raw > n:
                 _fail("LZFSE raw block out of range")
+            if len(out) + raw > limit:
+                raise _OverLimit("LZFSE output exceeds its limit")
             out += src[i:i + raw]
             i += raw
         elif magic == b"bvxn":
@@ -417,8 +423,10 @@ def lzfse_decode(src, limit=LIMIT):
                 _fail("truncated LZFSE block header")
             raw, payload = struct.unpack_from("<II", src, i + 4)
             i += 12
-            if i + payload > n or len(out) + raw > limit:
+            if i + payload > n:
                 _fail("LZVN block out of range")
+            if len(out) + raw > limit:
+                raise _OverLimit("LZFSE output exceeds its limit")
             _lzvn_block(src, i, i + payload, out, raw)
             i += payload
         elif magic in (b"bvx1", b"bvx2"):
@@ -1287,6 +1295,17 @@ class _Budget:
         if self.used > LIMIT:
             _fail("scene data inflates past 1 GiB")
 
+    def inflate(self, src, limit=LIMIT):
+        """lzfse_decode within `limit` and what the scene has left. A stream that needs more than the scene has left
+        spends the budget, so the scene is refused."""
+        left = LIMIT - self.used
+        try:
+            return lzfse_decode(src, min(limit, left))
+        except _OverLimit:
+            if left < limit:
+                self.take(left + 1)
+            raise
+
 
 class _Gate:
     """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
@@ -1356,7 +1375,7 @@ def _compact_records(data, expected, budget=None):
             elif codec == 0:
                 records.append((name, bytes(payload)))
             else:
-                inflated, end = lzfse_decode(payload, LIMIT - gate.total)
+                inflated, end = gate.budget.inflate(payload, LIMIT - gate.total)
                 if end != len(payload):
                     _fail("metadata stream length")
                 gate.check(name, len(inflated), True)
@@ -1595,11 +1614,11 @@ def _v1_snapshot(entry):
 def _inflate_v1(data, budget=None):
     if data.startswith(PLIST):
         return bytes(data)
-    plist, _ = lzfse_decode(data, LIMIT)
+    budget = budget or _Budget()
+    plist, _ = budget.inflate(data)
     if not plist.startswith(PLIST):
         _fail("expected binary plist")
-    if budget:
-        budget.take(len(plist))
+    budget.take(len(plist))
     return plist
 
 
@@ -2053,7 +2072,7 @@ def _scndata_plist(data, budget):
     if not data.startswith(b"bvx"):
         return None
     try:
-        plist, _ = lzfse_decode(data, LIMIT)
+        plist, _ = budget.inflate(data)
     except FormatError:
         return None
     budget.take(len(plist))
