@@ -33,6 +33,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "VXLZFSE.c loads little-endian words with memcpy"
+#endif
+
 enum {
     L_SYMBOLS = 20, M_SYMBOLS = 20, D_SYMBOLS = 64, LITERAL_SYMBOLS = 256,
     FREQ_COUNT = L_SYMBOLS + M_SYMBOLS + D_SYMBOLS + LITERAL_SYMBOLS,
@@ -273,7 +277,7 @@ static inline __attribute__((always_inline)) void copy_match(uint8_t *p, size_t 
     } else if (D >= 8) {
         copy8(p, D, M);
     } else {
-        for (i = 0; i < M && i < (size_t)steps[D] - D; ++i) p[i] = p[i - D];
+        for (i = 0; i < M && i < (size_t)steps[D] - D; ++i) p[i] = (p - D)[i];
         if (i < M) copy8(p + i, steps[D], M - i);
     }
 }
