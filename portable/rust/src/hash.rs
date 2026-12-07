@@ -20,7 +20,22 @@ const fn table(polynomial: u32) -> [u32; 256] {
     t
 }
 
-static CASTAGNOLI: [u32; 256] = table(0x82f6_3b78);
+/// Slicing-by-8: `t[k][b]` is the CRC of byte `b` followed by `k` zero bytes.
+const fn tables(polynomial: u32) -> [[u32; 256]; 8] {
+    let mut t = [table(polynomial); 8];
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            t[k][i] = (t[k - 1][i] >> 8) ^ t[0][(t[k - 1][i] & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+static CASTAGNOLI: [[u32; 256]; 8] = tables(0x82f6_3b78);
 static IEEE: [u32; 256] = table(0xedb8_8320);
 
 fn update(t: &[u32; 256], seed: u32, bytes: &[u8]) -> u32 {
@@ -29,9 +44,68 @@ fn update(t: &[u32; 256], seed: u32, bytes: &[u8]) -> u32 {
     })
 }
 
+fn slicing(seed: u32, bytes: &[u8]) -> u32 {
+    let t = &CASTAGNOLI;
+    let (words, rest) = bytes.as_chunks::<8>();
+    let c = words.iter().fold(!seed, |c, w| {
+        let v = c ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        t[7][(v & 0xff) as usize]
+            ^ t[6][(v >> 8 & 0xff) as usize]
+            ^ t[5][(v >> 16 & 0xff) as usize]
+            ^ t[4][(v >> 24) as usize]
+            ^ t[3][usize::from(w[4])]
+            ^ t[2][usize::from(w[5])]
+            ^ t[1][usize::from(w[6])]
+            ^ t[0][usize::from(w[7])]
+    });
+    update(&t[0], !c, rest)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+fn hardware(seed: u32, bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut c = !seed;
+    for w in words {
+        c = __crc32cd(c, u64::from_le_bytes(*w));
+    }
+    for &b in rest {
+        c = __crc32cb(c, b);
+    }
+    !c
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+fn hardware(seed: u32, bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut c = u64::from(!seed);
+    for w in words {
+        c = _mm_crc32_u64(c, u64::from_le_bytes(*w));
+    }
+    let mut c = c as u32;
+    for &b in rest {
+        c = _mm_crc32_u8(c, b);
+    }
+    !c
+}
+
 /// CRC-32C with the seed convention of SPEC §4: `crc32c(header, crc32c(payload, 0))`.
+/// Uses the CPU's CRC32C instructions when it has them.
 pub fn crc32c(bytes: &[u8], seed: u32) -> u32 {
-    update(&CASTAGNOLI, seed, bytes)
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // The feature was detected at run time.
+        return unsafe { hardware(seed, bytes) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // The feature was detected at run time.
+        return unsafe { hardware(seed, bytes) };
+    }
+    slicing(seed, bytes)
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
@@ -164,5 +238,34 @@ mod tests {
             sha.update(piece);
         }
         assert_eq!(sha.hex(), sha256_hex(&[b'a'; 1000]));
+    }
+
+    fn bitwise(bytes: &[u8], seed: u32) -> u32 {
+        !bytes.iter().fold(!seed, |mut c, &b| {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0u32.wrapping_sub(c & 1) & 0x82f6_3b78);
+            }
+            c
+        })
+    }
+
+    #[test]
+    fn crc32c_instructions_and_slicing_agree() {
+        let mut x = 1u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            x
+        };
+        let bytes: Vec<u8> = (0..1108).map(|_| (next() >> 24) as u8).collect();
+        assert_eq!(slicing(0, b"123456789"), 0xe306_9283);
+        for n in 0..=1100 {
+            for k in 0..8 {
+                let (seed, b) = (next() | 1, &bytes[k..k + n]);
+                let want = bitwise(b, seed);
+                assert_eq!(crc32c(b, seed), want);
+                assert_eq!(slicing(seed, b), want);
+            }
+        }
     }
 }

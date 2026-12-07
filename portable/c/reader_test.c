@@ -361,6 +361,32 @@ static void test_int_value(void) {
     }
 }
 
+static uint32_t crc32c_bitwise(const uint8_t *p, size_t n, uint32_t seed) {
+    uint32_t v = ~seed;
+    unsigned i;
+    while (n--)
+        for (v ^= *p++, i = 0; i < 8; ++i) v = (v >> 1) ^ ((0u - (v & 1u)) & UINT32_C(0x82f63b78));
+    return ~v;
+}
+
+/* vmax_crc32c, with or without CRC instructions, and the slicing-by-8 fallback agree with a bitwise CRC-32C at every
+ * length and alignment. */
+static void test_crc32c(void) {
+    static uint8_t b[1108];
+    uint32_t x = 1, seed, want;
+    size_t n, k, wrong = 0;
+    for (n = 0; n < sizeof b; ++n) b[n] = (uint8_t)((x = x * 1103515245u + 12345u) >> 24);
+    CHECK(vmax_crc32c((const uint8_t *)"123456789", 9, 0) == UINT32_C(0xe3069283));
+    CHECK(vmax_crc32c_portable((const uint8_t *)"123456789", 9, 0) == UINT32_C(0xe3069283));
+    for (n = 0; n <= 1100; ++n)
+        for (k = 0; k < 8; ++k) {
+            seed = (x = x * 1103515245u + 12345u) | 1u;
+            want = crc32c_bitwise(b + k, n, seed);
+            wrong += vmax_crc32c(b + k, n, seed) != want || vmax_crc32c_portable(b + k, n, seed) != want;
+        }
+    CHECK(!wrong);
+}
+
 /* A bvx2 block must decode to exactly the raw size in its header. Run from the repository root. */
 static void test_lzfse_block_size(void) {
     uint8_t *data;
@@ -776,6 +802,7 @@ int main(void) {
     test_dates();
     test_metadata_stream();
     test_lzfse_block_size();
+    test_crc32c();
     test_scenes();
     test_central_directory();
     test_scene_budget();
