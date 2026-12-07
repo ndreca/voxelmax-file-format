@@ -33,6 +33,7 @@ fn vectors_match_their_summaries() {
     for (directory, expected_directory) in [
         ("interop/vectors", "interop/vectors/expected"),
         ("interop/vectors/scenes", "interop/vectors/scenes"),
+        ("interop/vectors/limits", "interop/vectors/limits"),
     ] {
         for (path, kind, expected) in manifest(directory) {
             let got = summary(&path, &kind);
