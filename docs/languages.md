@@ -38,6 +38,13 @@ cc -std=c99 -O2 portable/c/inspect.c -o inspect
 ./inspect Samples/Beacon.vmax/contents.vmaxb
 ```
 
+To read whole scenes and object files, define `VMAX_IMPLEMENTATION` in one source file before including vmax.h. `vmax_scene_open` reads a scene directory or zip with its palettes and animations. `vmax_object_read` decodes contents or history in the compact, fixed or original encoding, and `vmax_object_voxels` visits the voxels in order. Free each result with its `_free` function.
+
+```sh
+cc -std=c99 -O2 portable/c/vmax_summary.c -o vmax_summary
+./vmax_summary scene Samples/Beacon.vmax
+```
+
 For the full codec on macOS, build once and link the same header to the SwiftPM dynamic library:
 
 ```sh
