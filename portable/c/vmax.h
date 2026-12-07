@@ -2403,8 +2403,9 @@ static const char *vmax_inflate_lzfse(vmax_ctx *c, const uint8_t *src, size_t n,
 }
 
 /* Codec.decompress */
-static const char *vmax_decompress(vmax_ctx *c, const uint8_t *src, size_t n, uint64_t raw, unsigned codec,
-                                   const uint8_t **out, size_t *out_n) {
+/* own, when not NULL, receives a decoded buffer from malloc for the caller to free instead of the object keeping it. */
+static const char *vmax_decode_record(vmax_ctx *c, const uint8_t *src, size_t n, uint64_t raw, unsigned codec,
+                                      const uint8_t **out, size_t *out_n, vmax_buf *own) {
     const char *error;
     if (raw > VMAX_LIMIT) return "declared raw length exceeds 1 GiB";
     if (codec == VMAX_RAW) {
@@ -2418,22 +2419,30 @@ static const char *vmax_decompress(vmax_ctx *c, const uint8_t *src, size_t n, ui
     *out_n = 0;
     if (!raw) return NULL;
     if ((error = vmax_spend(c, (size_t)raw, 1))) return error;
-    if (codec == VMAX_LZ4) {
-        uint8_t *p = (uint8_t *)vmax_alloc(c->a, (size_t)raw);
-        if (!p) return "out of memory";
-        *out = p;
-        *out_n = (size_t)raw;
-        return vmax_lz4(src, n, p, (size_t)raw);
-    } else {
+    {
         vmax_buf b = {0, 0, 0};
         if (!(b.p = (uint8_t *)malloc((size_t)raw + 1))) return "out of memory";
         b.cap = (size_t)raw + 1;
-        if ((error = vmax_lzfse(src, n, &b, (size_t)raw)) || (b.n != raw && (error = "LZFSE stream shorter than declared"))) {
+        if (codec == VMAX_LZ4) {
+            b.n = (size_t)raw;
+            error = vmax_lz4(src, n, b.p, (size_t)raw);
+        } else if (!(error = vmax_lzfse(src, n, &b, (size_t)raw)) && b.n != raw)
+            error = "LZFSE stream shorter than declared";
+        if (error) {
             free(b.p);
             return error;
         }
-        return vmax_keep(c, &b, out, out_n);
+        if (!own) return vmax_keep(c, &b, out, out_n);
+        *own = b;
+        *out = b.p;
+        *out_n = b.n;
+        return NULL;
     }
+}
+
+static const char *vmax_decompress(vmax_ctx *c, const uint8_t *src, size_t n, uint64_t raw, unsigned codec,
+                                   const uint8_t **out, size_t *out_n) {
+    return vmax_decode_record(c, src, n, raw, codec, out, out_n, NULL);
 }
 
 typedef struct { vmax_rec *r; size_t n, cap; } vmax_recs;
@@ -2869,15 +2878,16 @@ typedef struct {
     const uint8_t *bytes;
 } vmax_blob;
 
-static const char *vmax_expand(vmax_ctx *c, vmax_rec *run, vmax_blob *b) {
-    const uint8_t *packed;
+/* transient: run->p is freed after its last snapshot, so stored pairs are copied rather than pointed to. */
+static const char *vmax_expand(vmax_ctx *c, const vmax_rec *run, vmax_blob *b, int transient) {
+    const uint8_t *packed = run->p + b->start;
     uint8_t *out;
-    size_t size;
     const char *error;
-    if (!run->p && (error = vmax_decompress(c, run->stored, run->stored_n, run->n, run->codec, &run->p, &size))) return error;
-    packed = run->p + b->start;
-    if (b->mode == 4) out = (uint8_t *)packed;
-    else {
+    if (b->mode == 4 && !transient) out = (uint8_t *)packed;
+    else if (b->mode == 4) {
+        if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
+        memcpy(out, packed, 2 * (size_t)b->count);
+    } else {
         if ((error = vmax_spend(c, b->count, 2))) return error;
         if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
         error = b->mode == 5 ? vmax_pair_runs(packed, b->length, out, b->count)
@@ -3009,7 +3019,22 @@ static const char *vmax_runs(vmax_ctx *c, const vmax_recs *recs, vmax_object *o)
         s->bytes = (const uint8_t *)b;
     }
     if (!error && next != total) error = "unreferenced snapshot payload";
-    for (i = 0; i < n_blobs && !error; ++i) error = vmax_expand(c, &runs[blobs[i].block], &blobs[i]);
+    {
+        vmax_buf held = {0, 0, 0};
+        size_t block = n_runs, size;
+        for (i = 0; i < n_blobs && !error; ++i) {
+            vmax_rec *run = &runs[blobs[i].block];
+            if (blobs[i].block != block) {
+                free(held.p);
+                memset(&held, 0, sizeof held);
+                block = blobs[i].block;
+                if (!run->p)
+                    error = vmax_decode_record(c, run->stored, run->stored_n, run->n, run->codec, &run->p, &size, &held);
+            }
+            if (!error) error = vmax_expand(c, run, &blobs[i], held.p != NULL);
+        }
+        free(held.p);
+    }
     for (i = 0; i < count && !error; ++i)
         if (o->snapshots[i].voxels == VMAX_VOXELS_SPAN)
             o->snapshots[i].bytes = ((const vmax_blob *)o->snapshots[i].bytes)->bytes;
