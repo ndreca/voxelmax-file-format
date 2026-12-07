@@ -1845,6 +1845,8 @@ def _package_files(path):
     files = {}
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if any(info.file_size > LIMIT for info in archive.infolist()):
+                _fail("ZIP entry larger than 1 GiB")
             names = [n for n in archive.namelist() if not n.endswith("/")]
             roots = {n.split("/", 1)[0] for n in names if "/" in n and n.split("/", 1)[0].endswith(".vmax")}
             prefix = ""
