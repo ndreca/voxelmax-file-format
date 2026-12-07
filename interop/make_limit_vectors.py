@@ -119,6 +119,22 @@ def reencoded_contents():
     return data
 
 
+def uid_contents():
+    """Original-encoding contents with no snapshots whose metadata holds a UID, which the dump has no form for."""
+    return plistlib.dumps({"snapshots": [], "v": 4, "x": plistlib.UID(1)}, fmt=plistlib.FMT_BINARY)
+
+
+def null_session_history():
+    """An original-encoding history entry whose id.s is null: extras keep the change as CBOR null."""
+    data = bytearray(history_plist({"c": 0, "s": True, "t": 0}))
+    size, count, table = data[-26], struct.unpack(">Q", data[-24:-16])[0], struct.unpack(">Q", data[-8:])[0]
+    for k in range(count):
+        at = int.from_bytes(data[table + k * size:table + (k + 1) * size], "big")
+        if data[at] == 0x09:
+            data[at] = 0x00
+    return bytes(data)
+
+
 def nested_json(depth):
     """{"x": [[...]]} with the deepest array at `depth`."""
     return '{"x": ' + "[" * depth + "]" * depth + "}"
@@ -145,6 +161,8 @@ chunk-4096.plist.vmaxhvsb history error
 chunk-missing.plist.vmaxhvsb history error
 literal-raw.vxc.vmaxhvsb history literal-raw.txt
 reencoded.plist.vmaxb contents reencoded.txt
+uid-metadata.plist.vmaxb contents error
+null-session.plist.vmaxhvsb history null-session.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error
@@ -166,6 +184,8 @@ def main():
         "chunk-missing.plist.vmaxhvsb": history_plist({"s": 1, "t": 0}),
         "literal-raw.vxc.vmaxhvsb": literal_raw_vxc(),
         "reencoded.plist.vmaxb": reencoded_contents(),
+        "uid-metadata.plist.vmaxb": uid_contents(),
+        "null-session.plist.vmaxhvsb": null_session_history(),
     }
     for name, data in files.items():
         (limits / name).write_bytes(data)

@@ -586,6 +586,8 @@ def plist_dump(value, out=None):
     write = buffer.extend if out is None else out.update
 
     def put(v):
+        if isinstance(v, UID):
+            _fail("unsupported property list value")
         if isinstance(v, bool):
             write(b"T" if v else b"F")
         elif isinstance(v, int):
@@ -1474,16 +1476,20 @@ def _same(a, b):
     return cbor_encode(a) == cbor_encode(b)
 
 
+_SAME = object()
+
+
 def _changes(base, value):
+    """SnapshotFileFields.changes: _SAME when nothing changed, so a change to null stays a change."""
     if _same(base, value):
-        return None
+        return _SAME
     if not isinstance(base, dict) or not isinstance(value, dict):
         return value
     fields = {}
     for key, v in value.items():
         if key in base:
             change = _changes(base[key], v)
-            if change is not None:
+            if change is not _SAME:
                 fields[key] = change
         else:
             fields[key] = v
@@ -1557,7 +1563,7 @@ def _v1_snapshot(entry):
             first, voxels = (slo if selection else lo), ds
     snapshot = Snapshot(session, chunk, kind, stats, first, voxels, masks[0], masks[1])
     change = _changes(_from_plist(_generated(snapshot)), _from_plist(entry))
-    snapshot.extras = None if change is None else cbor_encode(change)
+    snapshot.extras = None if change is _SAME else cbor_encode(change)
     return snapshot
 
 
