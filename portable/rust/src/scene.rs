@@ -973,9 +973,7 @@ fn object_lines(out: &mut String, i: usize, o: &Object, geometries: &mut Geometr
     let contents = geometries
         .entry(Arc::as_ptr(&o.contents))
         .or_insert_with(|| match &*o.contents {
-            ObjectContents::Voxels(c) => {
-                c.voxels().map_or("error".into(), |mut v| geometry(&mut v))
-            }
+            ObjectContents::Voxels(c) => geometry(c).unwrap_or_else(|_| "error".into()),
             ObjectContents::Mesh => "mesh".into(),
             ObjectContents::Missing => "missing".into(),
             ObjectContents::Error(_) => "error".into(),

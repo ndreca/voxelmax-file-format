@@ -9,6 +9,7 @@ use crate::{bad, codec, lzfse};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Result};
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -82,7 +83,42 @@ pub struct Snapshot {
     pub deselected: Mask,
     /// The snapshot's CBOR map from the SIDX extension tail; for the original
     /// encoding, the difference between the generated and the stored entry.
-    pub extras: Option<Vec<u8>>,
+    pub extras: Option<Extras>,
+}
+
+/// The bytes of [`Snapshot::extras`], sharing the SIDX record they were read from.
+#[derive(Clone)]
+pub struct Extras {
+    record: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Deref for Extras {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.record[self.range.clone()]
+    }
+}
+
+impl From<Vec<u8>> for Extras {
+    fn from(bytes: Vec<u8>) -> Extras {
+        Extras {
+            range: 0..bytes.len(),
+            record: Arc::new(bytes),
+        }
+    }
+}
+
+impl PartialEq for Extras {
+    fn eq(&self, other: &Extras) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for Extras {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,14 +161,14 @@ pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents
     }
     Ok(Contents {
         metadata,
-        snapshots: snapshots(&records, &runs)?,
+        snapshots: snapshots(records, &runs)?,
     })
 }
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
         let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
-        return snapshots(&records, &runs);
+        return snapshots(records, &runs);
     }
     let root = plist::parse(&v1_plist(bytes)?)?;
     let entries = root
@@ -150,14 +186,24 @@ impl Contents {
             .unwrap_or(0)
     }
 
-    /// Voxels with a nonzero colour: from the legacy chunk arrays below
-    /// version 4, otherwise from the last snapshot of each chunk.
+    /// Voxels with a nonzero colour, in x, y, z order: from the legacy chunk
+    /// arrays below version 4, otherwise from the last snapshot of each chunk.
     pub fn voxels(&self) -> Result<Vec<Voxel>> {
+        let mut cells = Vec::new();
+        self.each_voxel(|v| cells.push(v))?;
+        Ok(cells)
+    }
+
+    /// The voxels of [`Contents::voxels`], one at a time.
+    pub fn each_voxel(&self, each: impl FnMut(Voxel)) -> Result<()> {
         if self.version() < 4 {
-            legacy_voxels(&self.metadata)
+            let mut cells = legacy_voxels(&self.metadata)?;
+            cells.sort_unstable();
+            cells.into_iter().for_each(each);
         } else {
-            Ok(snapshot_voxels(&self.snapshots))
+            snapshot_voxels(&self.snapshots, each);
         }
+        Ok(())
     }
 }
 
@@ -171,31 +217,53 @@ fn unmorton(index: i64, bits: u32) -> [i64; 3] {
     p
 }
 
-pub fn snapshot_voxels(snapshots: &[Snapshot]) -> Vec<Voxel> {
+/// The voxels of the last snapshot of each chunk, in x, y, z order: the
+/// chunks that share an x origin one x plane at a time, row by row.
+pub fn snapshot_voxels(snapshots: &[Snapshot], mut each: impl FnMut(Voxel)) {
     let mut latest: HashMap<i64, &Snapshot> = HashMap::new();
     for s in snapshots {
         latest.insert(s.chunk, s);
     }
-    let mut cells = Vec::new();
-    for s in latest.values() {
-        let Voxels::Span { first, bytes } = &s.voxels else {
-            continue;
-        };
-        let origin = unmorton(s.chunk, 4).map(|v| v * 32);
-        for (j, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            if pair[1] != 0 {
-                let p = unmorton(i64::from(*first) + j as i64, 5);
-                cells.push(Voxel {
-                    x: origin[0] + p[0],
-                    y: origin[1] + p[1],
-                    z: origin[2] + p[2],
-                    layer: pair[0],
-                    colour: pair[1],
-                });
+    let mut chunks: Vec<_> = latest
+        .values()
+        .filter_map(|s| match &s.voxels {
+            Voxels::Span { first, bytes } => Some((
+                unmorton(s.chunk, 4).map(|v| v * 32),
+                usize::from(*first),
+                &bytes[..],
+            )),
+            _ => None,
+        })
+        .filter(|c| c.2.as_chunks::<2>().0.iter().any(|p| p[1] != 0))
+        .collect();
+    chunks.sort_unstable_by_key(|c| c.0);
+    let spread: [usize; 32] =
+        std::array::from_fn(|v| (0..5).map(|b| (v >> b & 1) << (3 * b)).sum());
+    for slab in chunks.chunk_by(|a, b| a.0[0] == b.0[0]) {
+        for x in 0..32 {
+            for row in slab.chunk_by(|a, b| a.0[1] == b.0[1]) {
+                for y in 0..32 {
+                    for &(origin, first, bytes) in row {
+                        for z in 0..32 {
+                            let local = spread[x] | spread[y] << 1 | spread[z] << 2;
+                            let pair = local
+                                .checked_sub(first)
+                                .and_then(|j| bytes.get(2 * j..2 * j + 2));
+                            if let Some(&[layer, colour]) = pair.filter(|p| p[1] != 0) {
+                                each(Voxel {
+                                    x: origin[0] + x as i64,
+                                    y: origin[1] + y as i64,
+                                    z: origin[2] + z as i64,
+                                    layer,
+                                    colour,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    cells
 }
 
 fn legacy_voxels(root: &Value) -> Result<Vec<Voxel>> {
@@ -683,7 +751,7 @@ fn int_value(c: &Cbor) -> Option<i64> {
     }
 }
 
-fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>> {
+fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Range<usize>>>> {
     let mut fields = vec![None; count];
     if tail.is_empty() {
         return Ok(fields);
@@ -702,7 +770,7 @@ fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>> {
         };
         let start = r.at;
         skip(r, 1)?;
-        fields[key] = Some(r.bytes[start..r.at].to_vec());
+        fields[key] = Some(start..r.at);
         Ok(())
     })?;
     if r.remaining() != 0 {
@@ -919,16 +987,17 @@ struct Blob {
     mode: u8,
 }
 
-fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
+fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
     let mask = runs.iter().find(|r| r.code != SDAT);
     let runs: Vec<&Run> = runs.iter().filter(|r| r.code == SDAT).collect();
-    let Some(index) = records.iter().find(|r| r.code == SIDX) else {
+    let Some(index) = records.into_iter().find(|r| r.code == SIDX) else {
         if runs.is_empty() && mask.is_none() {
             return Ok(Vec::new());
         }
         return Err(bad("snapshot data needs exactly one SIDX"));
     };
-    let p = &index.payload;
+    let sidx = Arc::new(index.payload);
+    let p = &sidx;
     if p.len() < 4 {
         return Err(bad("truncated SIDX"));
     }
@@ -944,7 +1013,8 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
     let stats = (0..n)
         .map(|_| read_stats(&mut c))
         .collect::<Result<Vec<_>>>()?;
-    let extras = read_extensions(&c.bytes[c.at..], n)?;
+    let tail = 4 + n * DESCRIPTOR + c.at;
+    let extras = read_extensions(&p[tail..], n)?;
     let masks = match mask {
         Some(m) if m.size() > 1024 * (n + 1) => {
             return Err(bad("layer mask record larger than its snapshots need"))
@@ -958,7 +1028,6 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
         spans.push(total);
         total += r.size();
     }
-    let mut inflated: Vec<Option<Vec<u8>>> = vec![None; runs.len()];
     let mut blobs: Vec<Blob> = Vec::new();
     let mut references: HashMap<usize, usize> = HashMap::new();
     let mut entries = Vec::with_capacity(n);
@@ -1016,9 +1085,6 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
                 if !fits {
                     return Err(bad("snapshot slice outside one SDAT"));
                 }
-                if inflated[run].is_none() {
-                    inflated[run] = Some(runs[run].inflate()?);
-                }
                 next_offset += length;
                 references.insert(offset, blobs.len());
                 blob = Some(blobs.len());
@@ -1045,12 +1111,16 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
     if next_offset != total {
         return Err(bad("unreferenced snapshot payload"));
     }
+    let mut inflated: Option<(usize, Vec<u8>)> = None;
     let expanded = blobs
         .iter()
         .map(|b| {
-            let packed = inflated[b.run]
-                .as_deref()
-                .and_then(|run| run.get(b.start..b.start + b.length))
+            if inflated.as_ref().is_none_or(|(run, _)| *run != b.run) {
+                inflated = Some((b.run, runs[b.run].inflate()?));
+            }
+            let packed = inflated
+                .as_ref()
+                .and_then(|(_, run)| run.get(b.start..b.start + b.length))
                 .ok_or_else(|| bad("snapshot slice outside one SDAT"))?;
             let value = match b.mode {
                 4 => Some(packed.to_vec()),
@@ -1087,7 +1157,10 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
                 stats,
                 occupied,
                 deselected,
-                extras,
+                extras: extras.map(|r| Extras {
+                    record: sidx.clone(),
+                    range: tail + r.start..tail + r.end,
+                }),
             }
         })
         .collect();
@@ -1370,7 +1443,7 @@ fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
         extras: None,
     };
     snapshot.extras =
-        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c));
+        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c).into());
     Ok(snapshot)
 }
 
@@ -1786,7 +1859,7 @@ mod tests {
     #[test]
     fn extension_and_mask_keys_are_integers() {
         let fields = read_extensions(&[0xa1, 0xf9, 0x3c, 0x00, 0xa0], 2).unwrap();
-        assert_eq!(fields, vec![None, Some(vec![0xa0])]);
+        assert_eq!(fields, vec![None, Some(4..5)]);
         for tail in [
             &[0xa1, 0xf9, 0x3e, 0x00, 0xa0][..],
             &[0xa1, 0x80, 0xa0],
