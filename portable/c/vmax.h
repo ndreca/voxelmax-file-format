@@ -1210,7 +1210,7 @@ static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vma
         if (in.bits < 0) return "invalid LZFSE literal stream";
     }
 
-    if (!vmax_reserve(out, h->n_raw)) return "out of memory";
+    if (!vmax_reserve(out, (size_t)h->n_raw + 16)) return "out of memory";
     lmd_pos = lmd_start + h->n_lmd_payload;
     if (!vmax_fse_init(&in, h->lmd_bits, src, &lmd_pos, lmd_start)) return "invalid LZFSE match stream";
     l_state = h->l_state;
@@ -1229,6 +1229,13 @@ static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vma
         produced = out->n;
         if (D < 0 || (size_t)D > produced + (size_t)L) return "LZFSE match distance outside the output";
         if ((size_t)L + (size_t)M > (size_t)h->n_raw - (produced - start)) return "LZFSE block larger than declared";
+        if (L <= 16 && M <= 16 && D >= 16) {
+            memcpy(out->p + out->n, s->literals + used, 16);
+            memcpy(out->p + out->n + L, out->p + out->n + L - D, 16);
+            used += (size_t)L;
+            out->n += (size_t)(L + M);
+            continue;
+        }
         memcpy(out->p + out->n, s->literals + used, (size_t)L);
         used += (size_t)L;
         out->n += (size_t)L;
@@ -1973,10 +1980,48 @@ static int vmax_identity(const vmax_value *v, vmax_buf *out, int *nan, int depth
     }
 }
 
+/* 1 when a and b are equal as vmax_identity compares them, -1 when vmax_identity has to decide. */
+static int vmax_equal(const vmax_value *a, const vmax_value *b, int depth) {
+    size_t i, j;
+    if (depth > 2 * VMAX_MAX_DEPTH || a->type != b->type) return -1;
+    switch (a->type) {
+    case VMAX_DATA:
+    case VMAX_STRING: return a->n == b->n && (!a->n || !memcmp(a->s, b->s, a->n)) ? 1 : -1;
+    case VMAX_UNSIGNED:
+    case VMAX_NEGATIVE:
+    case VMAX_SIMPLE:
+    case VMAX_BOOL: return a->u == b->u ? 1 : -1;
+    case VMAX_NULL:
+    case VMAX_UNDEFINED: return 1;
+    case VMAX_REAL: return a->d == b->d ? 1 : -1;
+    case VMAX_TAG: return a->u == b->u ? vmax_equal(a->items, b->items, depth + 1) : -1;
+    case VMAX_ARRAY:
+        if (a->n != b->n) return -1;
+        for (i = 0; i < a->n; ++i)
+            if (vmax_equal(&a->items[i], &b->items[i], depth + 1) != 1) return -1;
+        return 1;
+    case VMAX_DICT: {
+        uint64_t used = 0;
+        if (a->n != b->n || a->n > 64) return -1;
+        for (i = 0; i < a->n; ++i) {
+            for (j = 0; j < b->n; ++j)
+                if (!(used >> j & 1) && vmax_equal(&a->items[2 * i], &b->items[2 * j], depth + 1) == 1 &&
+                    vmax_equal(&a->items[2 * i + 1], &b->items[2 * j + 1], depth + 1) == 1)
+                    break;
+            if (j == b->n) return -1;
+            used |= (uint64_t)1 << j;
+        }
+        return 1;
+    }
+    default: return -1;
+    }
+}
+
 /* -1 out of memory, 0 different, 1 equal */
 static int vmax_same(const vmax_value *a, const vmax_value *b) {
     vmax_buf x = {0, 0, 0}, y = {0, 0, 0};
     int nan = 0, result;
+    if (vmax_equal(a, b, 0) == 1) return 1;
     if (!vmax_identity(a, &x, &nan, 0) || !vmax_identity(b, &y, &nan, 0)) result = -1;
     else result = !nan && x.n == y.n && !memcmp(x.p, y.p, x.n);
     free(x.p);
@@ -6129,20 +6174,25 @@ static int vmax_pack(const uint8_t *data, size_t count, vmax_buf *out, vmax_buf 
     out->n = 0;
     planes->n = 0;
     if (!vmax_reserve(planes, 2 * count)) return 0;
-    for (i = 0; i < count; ++i)
-        if (data[2 * i] | data[2 * i + 1]) ++occupied;
+    for (i = 0; i < count; ++i) occupied += (data[2 * i] | data[2 * i + 1]) != 0;
     if (bitmap + 2 * occupied < 2 * count) {
-        uint8_t *layers = planes->p, *colours = planes->p + occupied;
+        uint8_t *layers = planes->p, *colours = planes->p + count, *map;
         size_t k = 0;
         if (!vmax_reserve(out, bitmap)) return 0;
-        memset(out->p, 0, bitmap);
+        map = out->p;
         out->n = bitmap;
-        for (i = 0; i < count; ++i)
-            if (data[2 * i] | data[2 * i + 1]) {
-                out->p[i >> 3] |= (uint8_t)(1u << (i & 7));
-                layers[k] = data[2 * i];
-                colours[k++] = data[2 * i + 1];
+        for (i = 0; i < bitmap; ++i) {
+            unsigned bits = 0, j;
+            for (j = 0; j < 8 && 8 * i + j < count; ++j) {
+                const uint8_t *v = data + 16 * i + 2 * j;
+                unsigned on = (v[0] | v[1]) != 0;
+                bits |= on << j;
+                layers[k] = v[0];
+                colours[k] = v[1];
+                k += on;
             }
+            map[i] = (uint8_t)bits;
+        }
         if (!vmax_packed_plane(out, layers, occupied, 1) || !vmax_packed_plane(out, colours, occupied, 1)) return 0;
         *samples = occupied;
     } else {
