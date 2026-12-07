@@ -544,7 +544,8 @@ class UID(int):
 
 def plist_loads(data):
     """Parse an Apple binary property list (bplist00). Keeps 4-byte and 8-byte reals apart."""
-    data = bytes(data)
+    if not isinstance(data, (bytes, bytearray)):
+        data = bytes(data)
     if len(data) < 40 or not data.startswith(PLIST):
         _fail("not a binary property list")
     offset_size, ref_size, count, top, table = struct.unpack_from(">6xBBQQQ", data, len(data) - 32)
@@ -617,8 +618,8 @@ def plist_loads(data):
             n, start = length(at, low)
             size = n * 2 if kind == 6 else n
             need(start, size)
-            raw = data[start:start + size]
             payloads[ref] = size
+            raw = memoryview(data)[start:start + size] if kind == 4 else data[start:start + size]
             if kind == 4:
                 result = bytes(raw)
             elif kind == 5:
@@ -684,7 +685,8 @@ def plist_dump(value, out=None):
             b = v.encode("utf-8", "surrogatepass")
             write(b"s%d:" % len(b) + b)
         elif isinstance(v, bytes):
-            write(b"d%d:" % len(v) + v)
+            write(b"d%d:" % len(v))
+            write(v)
         elif isinstance(v, list):
             write(b"[")
             for item in v:
