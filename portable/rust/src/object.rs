@@ -899,15 +899,14 @@ fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<u
     (usize::from(top) < k).then_some(1 + k + encoded)
 }
 
-fn unpack(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
+fn unpack(data: &[u8], occupied: usize, out: &mut [[u8; 2]]) -> Option<()> {
+    let count = out.len();
     let sparse = occupied != count;
     let bitmap_len = if sparse { count.div_ceil(8) } else { 0 };
     if data.len() < bitmap_len + 2 || data.len() > bitmap_len + 2 * occupied + 2 {
         return None;
     }
     let (bitmap, planes) = data.split_at(bitmap_len);
-    let mut pairs = vec![0u8; 2 * count];
-    let out = pairs.as_chunks_mut::<2>().0;
     let mut values = vec![[0; 2]; if sparse { occupied } else { 0 }];
     let target = if sparse {
         &mut values[..]
@@ -942,11 +941,11 @@ fn unpack(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
             rest &= rest - 1;
         }
     }
-    (!sparse || next == occupied).then_some(pairs)
+    (!sparse || next == occupied).then_some(())
 }
 
-fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(2 * count);
+fn pair_runs(input: &[u8], out: &mut [[u8; 2]]) -> Option<()> {
+    let mut used = 0;
     let mut i = 0;
     while i < input.len() {
         let mut token = 0usize;
@@ -964,7 +963,7 @@ fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
             shift += 7;
         }
         let run = 1 + (token >> 1);
-        if run > count - out.len() / 2 {
+        if run > out.len() - used {
             return None;
         }
         let pair = if token & 1 != 0 {
@@ -974,11 +973,23 @@ fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
         } else {
             [0, 0]
         };
-        for _ in 0..run {
-            out.extend_from_slice(&pair);
-        }
+        out[used..used + run].fill(pair);
+        used += run;
     }
-    (out.len() == 2 * count).then_some(out)
+    (used == out.len()).then_some(())
+}
+
+fn voxel_pairs(mode: u8, packed: &[u8], count: usize, occupied: usize) -> Option<Arc<[u8]>> {
+    if mode == 4 {
+        return Some(Arc::from(packed));
+    }
+    let mut pairs: Arc<[u8]> = std::iter::repeat_n(0, 2 * count).collect();
+    let out = Arc::make_mut(&mut pairs).as_chunks_mut::<2>().0;
+    match mode {
+        5 => pair_runs(packed, out),
+        _ => unpack(packed, occupied, out),
+    }
+    .map(|()| pairs)
 }
 
 struct Blob {
@@ -1126,16 +1137,12 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
                 .as_ref()
                 .and_then(|(_, run)| run.get(b.start..b.start + b.length))
                 .ok_or_else(|| bad("snapshot slice outside one SDAT"))?;
-            let value = match b.mode {
-                4 => Some(packed.to_vec()),
-                5 => pair_runs(packed, b.count),
-                _ => unpack(packed, b.count, b.occupied),
-            }
-            .ok_or_else(|| bad("invalid packed voxels"))?;
+            let value = voxel_pairs(b.mode, packed, b.count, b.occupied)
+                .ok_or_else(|| bad("invalid packed voxels"))?;
             if crc32c(&value, 0) != b.crc {
                 return Err(bad("voxel checksum mismatch"));
             }
-            Ok(Arc::<[u8]>::from(value))
+            Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;
     let snapshots = entries
@@ -1624,18 +1631,21 @@ mod tests {
 
     #[test]
     fn plane_and_run_expansion() {
-        assert_eq!(unpack(&[1, 2, 1, 9], 2, 2), Some(vec![2, 9, 2, 9]));
+        let pairs = |mode, packed: &[u8], count, occupied| {
+            voxel_pairs(mode, packed, count, occupied).map(|p| p.to_vec())
+        };
+        assert_eq!(pairs(1, &[1, 2, 1, 9], 2, 2), Some(vec![2, 9, 2, 9]));
         assert_eq!(
-            unpack(&[0b101, 1, 2, 1, 9], 3, 2),
+            pairs(2, &[0b101, 1, 2, 1, 9], 3, 2),
             Some(vec![2, 9, 0, 0, 2, 9])
         );
-        assert_eq!(unpack(&[0b111, 1, 2, 1, 9], 3, 2), None);
-        assert_eq!(unpack(&[1, 2, 0b10, 1, 9], 2, 2), None);
+        assert_eq!(pairs(2, &[0b111, 1, 2, 1, 9], 3, 2), None);
+        assert_eq!(pairs(2, &[1, 2, 0b10, 1, 9], 2, 2), None);
         assert_eq!(
-            pair_runs(&[2, 3, 4, 9], 4),
+            pairs(5, &[2, 3, 4, 9], 4, 4),
             Some(vec![0, 0, 0, 0, 4, 9, 4, 9])
         );
-        assert_eq!(pair_runs(&[8], 4), None);
+        assert_eq!(pairs(5, &[8], 4, 4), None);
     }
 
     /// SPEC §8 decoded one voxel at a time.
@@ -1745,8 +1755,8 @@ mod tests {
             }
             let expected = unpack_each(&data, count, occupied);
             assert_eq!(
-                unpack(&data, count, occupied),
-                expected,
+                voxel_pairs(1, &data, count, occupied).as_deref(),
+                expected.as_deref(),
                 "{data:?} {count} {occupied}"
             );
             if full && expected.is_some() {
