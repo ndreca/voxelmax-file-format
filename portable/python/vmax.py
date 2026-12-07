@@ -2283,16 +2283,35 @@ def scene_summary(scene):
     return "\n".join(lines) + "\n"
 
 
+def _read_line(snapshots):
+    """The `read` mode's one line, as vmax-object prints it: the snapshots and the voxels they decode to."""
+    snapshots = list(snapshots)
+    return "snapshots %d voxels %d\n" % (len(snapshots), sum(len(s.voxels or b"") // 2 for s in snapshots))
+
+
 def main(argv):
+    read = argv[:1] == ["read"]
+    if read:
+        argv = argv[1:]
     if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
-        sys.stderr.write("usage: vmax.py (contents|history) FILE | vmax.py scene PATH\n")
+        sys.stderr.write("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] scene PATH\n")
         return 2
     try:
         if argv[0] == "scene":
-            text = scene_summary(read_scene(argv[1]))
+            scene = read_scene(argv[1])
+            if read:
+                files = {id(o.contents): o.contents for o in scene.objects if o.contents is not None}
+                text = _read_line(s for c in files.values() for s in c.snapshots)
+            else:
+                text = scene_summary(scene)
         else:
             data = Path(argv[1]).read_bytes()
-            text = contents_summary(read_contents(data)) if argv[0] == "contents" else history_summary(read_history(data))
+            if argv[0] == "contents":
+                contents = read_contents(data)
+                text = _read_line(contents.snapshots) if read else contents_summary(contents)
+            else:
+                history = read_history(data)
+                text = _read_line(history.snapshots) if read else history_summary(history)
     except (FormatError, OSError, ValueError, zipfile.BadZipFile) as error:
         sys.stderr.write("%s: %s\n" % (argv[1], error))
         return 1
