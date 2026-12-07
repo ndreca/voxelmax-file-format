@@ -141,6 +141,27 @@ fn be(bytes: &[u8]) -> u64 {
 /// than 64 times its length plus 64 MiB, and no value may lie deeper than
 /// [`MAX_DEPTH`].
 pub fn parse(bytes: &[u8]) -> Result<Value> {
+    let (mut parser, top) = parser(bytes)?;
+    parser.object(top, 0)
+}
+
+/// [`parse`] for a property list whose top object must be an array, refused
+/// before anything is decoded when it is not.
+pub fn parse_array(bytes: &[u8]) -> Result<Value> {
+    let (mut parser, top) = parser(bytes)?;
+    let at = parser.offsets[top];
+    if usize::try_from(at)
+        .ok()
+        .and_then(|at| parser.bytes.get(at))
+        .map(|m| m >> 4)
+        != Some(0xA)
+    {
+        return Err(bad("property list top object is not an array"));
+    }
+    parser.object(top, 0)
+}
+
+fn parser(bytes: &[u8]) -> Result<(Parser<'_>, usize)> {
     if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 32 {
         return Err(bad("not a binary property list"));
     }
@@ -166,7 +187,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
         .chunks_exact(offset_size)
         .map(be)
         .collect();
-    let mut parser = Parser {
+    let parser = Parser {
         bytes: &bytes[..table],
         active: vec![false; offsets.len()],
         scalars: vec![None; offsets.len()],
@@ -175,7 +196,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
         values: bytes.len(),
         payload: bytes.len().saturating_mul(64).saturating_add(64 << 20),
     };
-    parser.object(top as usize, 0)
+    Ok((parser, top as usize))
 }
 
 impl Parser<'_> {
@@ -382,6 +403,11 @@ mod tests {
         for n in 0..bytes.len() {
             let _ = parse(&bytes[..n]);
         }
+        assert!(parse_array(&bytes).is_err());
+        assert_eq!(
+            parse_array(&plist(&[&[0xa1, 1], &[0x09]], 0)).unwrap(),
+            Value::Array(vec![Value::Bool(true)])
+        );
     }
 
     fn objects(list: &[Vec<u8>]) -> Vec<u8> {
