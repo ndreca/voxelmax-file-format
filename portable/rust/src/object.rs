@@ -116,22 +116,34 @@ pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents
     if !bytes.starts_with(MAGIC) {
         return v1_contents(bytes, budget);
     }
-    let (records, runs) = container(bytes, Kind::Contents, budget)?;
-    let metas: Vec<&Record> = records.iter().filter(|r| r.code == META).collect();
-    let [meta] = metas[..] else {
+    compact_contents(bytes, budget).map(|(_, contents)| contents)
+}
+
+pub(crate) fn compact_contents(bytes: &[u8], budget: &Budget) -> Result<(Vec<u8>, Contents)> {
+    let (mut records, runs) = container(bytes, Kind::Contents, budget)?;
+    if records.iter().filter(|r| r.code == META).count() != 1 {
         return Err(bad("object metadata must be one META record"));
-    };
-    if !meta.payload.starts_with(plist::MAGIC) {
+    }
+    let at = records
+        .iter()
+        .position(|r| r.code == META)
+        .unwrap_or_default();
+    let meta = records.remove(at).payload;
+    if !meta.starts_with(plist::MAGIC) {
         return Err(bad("object metadata is not a binary property list"));
     }
-    let metadata = plist::parse(&meta.payload)?;
+    let metadata = plist::parse(&meta)?;
     if metadata.as_dict().is_none() {
         return Err(bad("object metadata is not a dictionary"));
     }
-    Ok(Contents {
-        metadata,
-        snapshots: snapshots(records, &runs)?,
-    })
+    let snapshots = snapshots(records, &runs)?;
+    Ok((
+        meta,
+        Contents {
+            metadata,
+            snapshots,
+        },
+    ))
 }
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
@@ -609,7 +621,7 @@ impl Cursor<'_> {
     }
 }
 
-fn split(w: i64) -> [i64; 4] {
+pub(crate) fn split(w: i64) -> [i64; 4] {
     [w & 4681, w & 9362, w & 18724, w]
 }
 
@@ -1420,6 +1432,13 @@ fn v1_voxels(s: &Value, st: &Value, snapshot_type: i64) -> Option<Voxels> {
 }
 
 fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
+    let mut snapshot = v1_entry(entry)?;
+    snapshot.extras =
+        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c).into());
+    Ok(snapshot)
+}
+
+pub(crate) fn v1_entry(entry: &Value) -> Result<Snapshot> {
     let s = entry
         .get("s")
         .filter(|s| s.as_dict().is_some())
@@ -1439,7 +1458,7 @@ fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
     let deselected = plist_mask(s, "dlc")?;
     let stats = plist_stats(st)?;
     let voxels = voxels.ok_or_else(|| bad("inconsistent snapshot entry"))?;
-    let mut snapshot = Snapshot {
+    Ok(Snapshot {
         session,
         chunk,
         snapshot_type,
@@ -1448,10 +1467,7 @@ fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
         occupied,
         deselected,
         extras: None,
-    };
-    snapshot.extras =
-        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c).into());
-    Ok(snapshot)
+    })
 }
 
 fn int(v: i64) -> Cbor {

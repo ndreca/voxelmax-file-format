@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use vmax_records::object::Voxels;
 use vmax_records::summary::{object_summary, scene_summary};
-use vmax_records::{Kind, Scene};
+use vmax_records::{convert, read_contents, read_history, Encoding, Kind, Scene, Snapshot};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -89,4 +90,57 @@ fn damaged_scene_archives_never_panic() {
             },
         );
     }
+}
+
+fn snapshots(bytes: &[u8], kind: Kind) -> Vec<Snapshot> {
+    let mut list = match kind {
+        Kind::Contents => read_contents(bytes).unwrap().snapshots,
+        Kind::History => read_history(bytes).unwrap(),
+    };
+    for s in &mut list {
+        s.extras = None;
+        if let Voxels::Empty { .. } = s.voxels {
+            s.voxels = Voxels::Absent;
+        }
+    }
+    list
+}
+
+#[test]
+fn conversions_keep_snapshots_and_round_trip() {
+    let encodings = [Encoding::Compact, Encoding::Original, Encoding::Plist];
+    let mut refused = 0;
+    for (path, kind, expected) in manifest("interop/vectors") {
+        let kind = match kind.as_str() {
+            "contents" => Kind::Contents,
+            "history" => Kind::History,
+            _ => continue,
+        };
+        if expected == "error" {
+            continue;
+        }
+        let source = fs::read(&path).unwrap();
+        let before = snapshots(&source, kind);
+        for a in encodings {
+            let Ok(first) = convert(&source, kind, a) else {
+                refused += 1;
+                continue;
+            };
+            assert_eq!(snapshots(&first, kind), before, "{} {a:?}", path.display());
+            let input_kept = a == Encoding::Compact && source.starts_with(b"VXC\x1a");
+            for b in encodings {
+                let Ok(there) = convert(&first, kind, b) else {
+                    assert!(input_kept, "{} {a:?} {b:?}", path.display());
+                    continue;
+                };
+                let back = convert(&there, kind, a).unwrap();
+                let again = convert(&convert(&back, kind, b).unwrap(), kind, a).unwrap();
+                assert_eq!(again, back, "{} {a:?} {b:?}", path.display());
+                if !input_kept {
+                    assert_eq!(back, first, "{} {a:?} {b:?}", path.display());
+                }
+            }
+        }
+    }
+    assert_eq!(refused, 8);
 }

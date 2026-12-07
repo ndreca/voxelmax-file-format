@@ -33,7 +33,7 @@
 //! IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
 //! OF SUCH DAMAGE.
 
-use crate::bad;
+use crate::{bad, codec};
 use std::io::{Error, ErrorKind, Result};
 
 const END_OF_STREAM: u32 = 0x2478_7662;
@@ -559,9 +559,700 @@ fn lzvn(src: &[u8], raw: usize, out: &mut Vec<u8>) -> Result<()> {
     }
 }
 
+const L_MAX: usize = 315;
+const M_MAX: usize = 2359;
+const D_MAX: i32 = 262_139;
+const MAX_MATCH: usize = 100 * M_MAX;
+const GOOD_MATCH: usize = 40;
+const LITERAL_FLUSH: usize = 3 * L_MAX;
+
+pub fn encode(src: &[u8]) -> Vec<u8> {
+    let n = src.len();
+    if n >= 4096 {
+        return Encoder::new(src).encode();
+    }
+    let mut out = Vec::with_capacity(n + 16);
+    if n >= 8 {
+        let payload = lzvn_encode(src);
+        if payload.len() < n {
+            out.extend_from_slice(b"bvxn");
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(b"bvx$");
+            return out;
+        }
+    }
+    out.extend_from_slice(b"bvx-");
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(src);
+    out.extend_from_slice(b"bvx$");
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+struct Piece {
+    pos: usize,
+    reference: usize,
+    length: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    pos: [i32; 4],
+    value: [u32; 4],
+}
+
+#[derive(Clone, Copy, Default)]
+struct EncoderEntry {
+    s0: i32,
+    k: u32,
+    delta0: i32,
+    delta1: i32,
+}
+
+#[derive(Default)]
+struct Bits {
+    accum: u64,
+    count: u32,
+}
+
+impl Bits {
+    fn push(&mut self, n: u32, bits: u64) {
+        self.accum |= bits << self.count;
+        self.count += n;
+    }
+
+    fn encode(&mut self, state: i32, e: &EncoderEntry) -> i32 {
+        let (n, delta) = if state >= e.s0 {
+            (e.k, e.delta0)
+        } else {
+            (e.k - 1, e.delta1)
+        };
+        self.push(n, (state & ((1 << n) - 1)) as u64);
+        delta + (state >> n)
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        let n = self.count >> 3;
+        out.extend_from_slice(&self.accum.to_le_bytes()[..n as usize]);
+        self.accum = if n == 8 { 0 } else { self.accum >> (8 * n) };
+        self.count -= 8 * n;
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) -> i32 {
+        let n = (self.count + 7) >> 3;
+        out.extend_from_slice(&self.accum.to_le_bytes()[..n as usize]);
+        self.accum = 0;
+        self.count as i32 - 8 * n as i32
+    }
+}
+
+fn symbol(base: &[i32], v: u32) -> usize {
+    base.partition_point(|&b| b as u32 <= v) - 1
+}
+
+fn normalize(nstates: u32, counts: &[u32], freq: &mut [u16]) {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    let step = (1u64 << 31).checked_div(total).unwrap_or(0);
+    let shift = 31 - (32 - nstates.leading_zeros());
+    let mut remaining = i64::from(nstates);
+    let (mut top, mut top_symbol) = (0, 0);
+    for (i, &t) in counts.iter().enumerate() {
+        let mut f = (((u64::from(t) * step) >> shift) + 1) >> 1;
+        if f == 0 && t > 0 {
+            f = 1;
+        }
+        freq[i] = f as u16;
+        remaining -= f as i64;
+        if f > top {
+            (top, top_symbol) = (f, i);
+        }
+    }
+    if -remaining < (top >> 2) as i64 {
+        freq[top_symbol] = (i64::from(freq[top_symbol]) + remaining) as u16;
+        return;
+    }
+    let mut overrun = -remaining;
+    let mut shift = 3;
+    while overrun > 0 {
+        for f in freq.iter_mut() {
+            if *f > 1 {
+                let n = ((i64::from(*f) - 1) >> shift.max(0)).min(overrun);
+                *f -= n as u16;
+                overrun -= n;
+                if overrun == 0 {
+                    break;
+                }
+            }
+        }
+        shift -= 1;
+    }
+}
+
+fn encoder_table(nstates: i32, freq: &[u16]) -> Vec<EncoderEntry> {
+    let width = 32 - nstates.leading_zeros();
+    let mut offset = 0;
+    freq.iter()
+        .map(|&f| {
+            if f == 0 {
+                return EncoderEntry::default();
+            }
+            let f = i32::from(f);
+            let k = width - (32 - f.leading_zeros());
+            let entry = EncoderEntry {
+                s0: (f << k) - nstates,
+                k,
+                delta0: offset - f + (nstates >> k),
+                delta1: if k > 0 {
+                    offset - f + (nstates >> (k - 1))
+                } else {
+                    0
+                },
+            };
+            offset += f;
+            entry
+        })
+        .collect()
+}
+
+fn freq_bits(value: u16) -> (u32, u32) {
+    const SMALL: [(u32, u32); 8] = [
+        (2, 0),
+        (2, 2),
+        (3, 1),
+        (3, 5),
+        (5, 3),
+        (5, 11),
+        (5, 19),
+        (5, 27),
+    ];
+    let v = u32::from(value);
+    match v {
+        0..8 => SMALL[v as usize],
+        8..24 => (8, 7 + ((v - 8) << 4)),
+        _ => (14, ((v - 24) << 4) + 15),
+    }
+}
+
+struct Encoder<'a> {
+    src: &'a [u8],
+    out: Vec<u8>,
+    literal: usize,
+    l: Vec<u16>,
+    m: Vec<u16>,
+    d: Vec<u32>,
+    literals: Vec<u8>,
+}
+
+impl<'a> Encoder<'a> {
+    fn new(src: &'a [u8]) -> Encoder<'a> {
+        Encoder {
+            src,
+            out: Vec::with_capacity(src.len() / 4 + 64),
+            literal: 0,
+            l: Vec::with_capacity(MATCHES_PER_BLOCK as usize),
+            m: Vec::with_capacity(MATCHES_PER_BLOCK as usize),
+            d: Vec::with_capacity(MATCHES_PER_BLOCK as usize),
+            literals: Vec::with_capacity(LITERALS_PER_BLOCK),
+        }
+    }
+
+    fn push_lmd(&mut self, l: usize, m: usize, d: usize) -> bool {
+        if self.l.len() + 9 > MATCHES_PER_BLOCK as usize
+            || self.literals.len() + l + 16 > LITERALS_PER_BLOCK
+        {
+            return false;
+        }
+        self.l.push(l as u16);
+        self.m.push(m as u16);
+        self.d.push(d as u32);
+        self.literals
+            .extend_from_slice(&self.src[self.literal..self.literal + l]);
+        self.literal += l + m;
+        true
+    }
+
+    fn push_match(&mut self, p: Piece) -> bool {
+        let saved = (self.l.len(), self.literals.len(), self.literal);
+        let mut l = p.pos - self.literal;
+        let mut m = p.length;
+        let d = p.pos - p.reference;
+        let mut ok = true;
+        while ok && l > L_MAX {
+            ok = self.push_lmd(L_MAX, 0, 1);
+            l -= L_MAX;
+        }
+        while ok && m > M_MAX {
+            ok = self.push_lmd(l, M_MAX, d);
+            l = 0;
+            m -= M_MAX;
+        }
+        if ok && (l > 0 || m > 0) {
+            ok = self.push_lmd(l, m, d);
+        }
+        if !ok {
+            self.l.truncate(saved.0);
+            self.m.truncate(saved.0);
+            self.d.truncate(saved.0);
+            self.literals.truncate(saved.1);
+            self.literal = saved.2;
+        }
+        ok
+    }
+
+    fn backend(&mut self, p: Piece) {
+        if !self.push_match(p) {
+            self.block();
+            self.push_match(p);
+        }
+    }
+
+    fn block(&mut self) {
+        if self.literals.is_empty() && self.l.is_empty() {
+            return;
+        }
+        let raw: u32 = self
+            .l
+            .iter()
+            .zip(&self.m)
+            .map(|(&l, &m)| u32::from(l) + u32::from(m))
+            .sum();
+        while !self.literals.len().is_multiple_of(4) {
+            self.literals.push(0);
+        }
+        let mut previous = 0;
+        for v in self.d.iter_mut() {
+            if *v == previous {
+                *v = 0;
+            } else {
+                previous = *v;
+            }
+        }
+        let l_sym: Vec<u8> = self
+            .l
+            .iter()
+            .map(|&v| symbol(&L_BASE_VALUE, u32::from(v)) as u8)
+            .collect();
+        let m_sym: Vec<u8> = self
+            .m
+            .iter()
+            .map(|&v| symbol(&M_BASE_VALUE, u32::from(v)) as u8)
+            .collect();
+        let d_sym: Vec<u8> = self
+            .d
+            .iter()
+            .map(|&v| symbol(&D_BASE_VALUE, v) as u8)
+            .collect();
+        let mut counts = [0u32; L_SYMBOLS + M_SYMBOLS + D_SYMBOLS + LITERAL_SYMBOLS];
+        let (lc, rest) = counts.split_at_mut(L_SYMBOLS);
+        let (mc, rest) = rest.split_at_mut(M_SYMBOLS);
+        let (dc, literal_counts) = rest.split_at_mut(D_SYMBOLS);
+        l_sym.iter().for_each(|&s| lc[usize::from(s)] += 1);
+        m_sym.iter().for_each(|&s| mc[usize::from(s)] += 1);
+        d_sym.iter().for_each(|&s| dc[usize::from(s)] += 1);
+        self.literals
+            .iter()
+            .for_each(|&b| literal_counts[usize::from(b)] += 1);
+        let mut freq = [0u16; L_SYMBOLS + M_SYMBOLS + D_SYMBOLS + LITERAL_SYMBOLS];
+        let (lf, rest) = freq.split_at_mut(L_SYMBOLS);
+        let (mf, rest) = rest.split_at_mut(M_SYMBOLS);
+        let (df, literal_freq) = rest.split_at_mut(D_SYMBOLS);
+        normalize(L_STATES as u32, lc, lf);
+        normalize(M_STATES as u32, mc, mf);
+        normalize(D_STATES as u32, dc, df);
+        normalize(LITERAL_STATES as u32, literal_counts, literal_freq);
+        let header_at = self.out.len();
+        self.out.extend_from_slice(&[0; V2_FIXED_SIZE]);
+        let (mut accum, mut count) = (0u64, 0u32);
+        for &f in &freq {
+            let (n, bits) = freq_bits(f);
+            accum |= u64::from(bits) << count;
+            count += n;
+            while count >= 8 {
+                self.out.push(accum as u8);
+                accum >>= 8;
+                count -= 8;
+            }
+        }
+        if count > 0 {
+            self.out.push(accum as u8);
+        }
+        let header_size = self.out.len() - header_at;
+        let l_table = encoder_table(L_STATES as i32, &freq[..L_SYMBOLS]);
+        let m_table = encoder_table(M_STATES as i32, &freq[L_SYMBOLS..L_SYMBOLS + M_SYMBOLS]);
+        let d_table = encoder_table(
+            D_STATES as i32,
+            &freq[L_SYMBOLS + M_SYMBOLS..L_SYMBOLS + M_SYMBOLS + D_SYMBOLS],
+        );
+        let literal_table = encoder_table(
+            LITERAL_STATES as i32,
+            &freq[L_SYMBOLS + M_SYMBOLS + D_SYMBOLS..],
+        );
+        let literal_start = self.out.len();
+        let mut bits = Bits::default();
+        let mut states = [0i32; 4];
+        for chunk in self.literals.as_chunks::<4>().0.iter().rev() {
+            for k in (0..4).rev() {
+                states[k] = bits.encode(states[k], &literal_table[usize::from(chunk[k])]);
+            }
+            bits.flush(&mut self.out);
+        }
+        let literal_bits = bits.finish(&mut self.out);
+        let literal_len = self.out.len() - literal_start;
+        let lmd_start = self.out.len();
+        self.out.extend_from_slice(&[0; 8]);
+        let mut bits = Bits::default();
+        let (mut ls, mut ms, mut ds) = (0, 0, 0);
+        for i in (0..self.l.len()).rev() {
+            let s = usize::from(d_sym[i]);
+            bits.push(
+                u32::from(D_EXTRA_BITS[s]),
+                u64::from(self.d[i] - D_BASE_VALUE[s] as u32),
+            );
+            ds = bits.encode(ds, &d_table[s]);
+            let s = usize::from(m_sym[i]);
+            bits.push(
+                u32::from(M_EXTRA_BITS[s]),
+                u64::from(u32::from(self.m[i]) - M_BASE_VALUE[s] as u32),
+            );
+            ms = bits.encode(ms, &m_table[s]);
+            let s = usize::from(l_sym[i]);
+            bits.push(
+                u32::from(L_EXTRA_BITS[s]),
+                u64::from(u32::from(self.l[i]) - L_BASE_VALUE[s] as u32),
+            );
+            ls = bits.encode(ls, &l_table[s]);
+            bits.flush(&mut self.out);
+        }
+        let lmd_bits = bits.finish(&mut self.out);
+        let lmd_len = self.out.len() - lmd_start;
+        let v0 = self.literals.len() as u64
+            | (literal_len as u64) << 20
+            | (self.l.len() as u64) << 40
+            | ((7 + literal_bits) as u64) << 60;
+        let v1 = states[0] as u64
+            | (states[1] as u64) << 10
+            | (states[2] as u64) << 20
+            | (states[3] as u64) << 30
+            | (lmd_len as u64) << 40
+            | ((7 + lmd_bits) as u64) << 60;
+        let v2 = header_size as u64 | (ls as u64) << 32 | (ms as u64) << 42 | (ds as u64) << 52;
+        let header = &mut self.out[header_at..header_at + V2_FIXED_SIZE];
+        header[..4].copy_from_slice(b"bvx2");
+        header[4..8].copy_from_slice(&raw.to_le_bytes());
+        header[8..16].copy_from_slice(&v0.to_le_bytes());
+        header[16..24].copy_from_slice(&v1.to_le_bytes());
+        header[24..32].copy_from_slice(&v2.to_le_bytes());
+        self.l.clear();
+        self.m.clear();
+        self.d.clear();
+        self.literals.clear();
+    }
+
+    fn encode(mut self) -> Vec<u8> {
+        let src = self.src;
+        let end = src.len();
+        let mut rows = vec![
+            Row {
+                pos: [-4 * D_MAX; 4],
+                value: [0; 4],
+            };
+            1 << 14
+        ];
+        let mut pending = Piece::default();
+        for pos in 0..end - 8 {
+            let x = codec::load32(src, pos);
+            let line = (x.wrapping_mul(2_654_435_761) >> 18) as usize;
+            let row = rows[line];
+            if pos >= self.literal {
+                let (mut best, mut best_ref) = (0, 0);
+                let limit = end - pos - 8;
+                for k in 0..4 {
+                    if row.value[k] != x || row.pos[k] + D_MAX < pos as i32 {
+                        continue;
+                    }
+                    let r = row.pos[k] as usize;
+                    let mut length = 4;
+                    while length < limit {
+                        let diff =
+                            codec::load64(src, r + length) ^ codec::load64(src, pos + length);
+                        if diff != 0 {
+                            length += (diff.trailing_zeros() / 8) as usize;
+                            break;
+                        }
+                        length += 8;
+                    }
+                    if length > best {
+                        (best, best_ref) = (length, r);
+                    }
+                }
+                if best == 0 {
+                    if pos - self.literal > LITERAL_FLUSH {
+                        if pending.length > 0 {
+                            self.backend(pending);
+                            pending = Piece::default();
+                        } else {
+                            let p = self.literal + L_MAX;
+                            self.backend(Piece {
+                                pos: p,
+                                reference: p - 1,
+                                length: 0,
+                            });
+                        }
+                    }
+                } else {
+                    let (mut start, mut r) = (pos, best_ref);
+                    while start > self.literal && r > 0 && src[r - 1] == src[start - 1] {
+                        start -= 1;
+                        r -= 1;
+                    }
+                    let incoming = Piece {
+                        pos: start,
+                        reference: r,
+                        length: best.min(MAX_MATCH) + pos - start,
+                    };
+                    if incoming.length >= GOOD_MATCH {
+                        self.backend(incoming);
+                        pending = Piece::default();
+                    } else if pending.length == 0 {
+                        pending = incoming;
+                    } else if pending.pos + pending.length <= incoming.pos {
+                        self.backend(pending);
+                        pending = incoming;
+                    } else {
+                        self.backend(if incoming.length > pending.length {
+                            incoming
+                        } else {
+                            pending
+                        });
+                        pending = Piece::default();
+                    }
+                }
+            }
+            rows[line] = Row {
+                pos: [pos as i32, row.pos[0], row.pos[1], row.pos[2]],
+                value: [x, row.value[0], row.value[1], row.value[2]],
+            };
+        }
+        if pending.length > 0 {
+            self.backend(pending);
+        }
+        if end > self.literal {
+            self.backend(Piece {
+                pos: end,
+                reference: end - 1,
+                length: 0,
+            });
+        }
+        self.block();
+        self.out.extend_from_slice(b"bvx$");
+        self.out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    m: usize,
+    m_end: usize,
+    length: usize,
+    d: usize,
+    k: usize,
+}
+
+fn same4(src: &[u8], i: usize, j: usize) -> usize {
+    match codec::load32(src, i) ^ codec::load32(src, j) {
+        0 => 4,
+        x => (x.trailing_zeros() / 8) as usize,
+    }
+}
+
+fn candidate(src: &[u8], l_begin: usize, m0: usize, m: usize, mut n: usize) -> Option<Candidate> {
+    if n < 3 || m0 >= m || m - m0 > 0xffff {
+        return None;
+    }
+    let d = m - m0;
+    let mut m_end = m + n;
+    while n == 4 && m_end + 4 < src.len() {
+        n = same4(src, m_end, m_end - d);
+        m_end += n;
+    }
+    let (mut m0, mut m) = (m0, m);
+    while m0 > 0 && m > l_begin && src[m - 1] == src[m0 - 1] {
+        m0 -= 1;
+        m -= 1;
+    }
+    let length = m_end - m;
+    Some(Candidate {
+        m,
+        m_end,
+        length,
+        d,
+        k: length - if d < 0x600 { 2 } else { 3 },
+    })
+}
+
+fn better(best: &Option<Candidate>, c: &Candidate) -> bool {
+    best.is_none_or(|b| c.k > b.k || (c.k == b.k && c.m_end > b.m_end + 1))
+}
+
+fn lzvn_long_literals(out: &mut Vec<u8>, src: &[u8], mut p: usize, mut l: usize) -> (usize, usize) {
+    while l > 15 {
+        let x = l.min(271);
+        out.extend_from_slice(&[0xe0, (x - 16) as u8]);
+        out.extend_from_slice(&src[p..p + x]);
+        p += x;
+        l -= x;
+    }
+    (p, l)
+}
+
+fn lzvn_literals(out: &mut Vec<u8>, src: &[u8], p: usize, l: usize) {
+    let (p, l) = lzvn_long_literals(out, src, p, l);
+    if l > 0 {
+        out.push(0xe0 + l as u8);
+        out.extend_from_slice(&src[p..p + l]);
+    }
+}
+
+fn lzvn_emit(out: &mut Vec<u8>, src: &[u8], literal: usize, c: &Candidate, previous: usize) {
+    let (mut p, mut l) = lzvn_long_literals(out, src, literal, c.m - literal);
+    if l > 3 {
+        out.push(0xe0 + l as u8);
+        out.extend_from_slice(&src[p..p + l]);
+        p += l;
+        l = 0;
+    }
+    let (mut m, d) = (c.length, c.d);
+    let mut x = m.min(10 - 2 * l);
+    m -= x;
+    x -= 3;
+    if d == previous {
+        out.push(if l == 0 {
+            (0xf0 + x + 3) as u8
+        } else {
+            ((l << 6) + (x << 3) + 6) as u8
+        });
+    } else if d < 1536 {
+        out.extend_from_slice(&[((d >> 8) + (l << 6) + (x << 3)) as u8, d as u8]);
+    } else if d >= 1 << 14 || m == 0 || x + 3 + m > 34 {
+        out.extend_from_slice(&[((l << 6) + (x << 3) + 7) as u8, d as u8, (d >> 8) as u8]);
+    } else {
+        x += m;
+        m = 0;
+        let word = d << 2 | (x & 3);
+        out.extend_from_slice(&[
+            (0xa0 + (x >> 2) + (l << 3)) as u8,
+            word as u8,
+            (word >> 8) as u8,
+        ]);
+    }
+    out.extend_from_slice(&src[p..p + l]);
+    while m > 15 {
+        let x = m.min(271);
+        out.extend_from_slice(&[0xf0, (x - 16) as u8]);
+        m -= x;
+    }
+    if m > 0 {
+        out.push(0xf0 + m as u8);
+    }
+}
+
+fn lzvn_encode(src: &[u8]) -> Vec<u8> {
+    let end = src.len();
+    let mut out = Vec::with_capacity(end + 16);
+    let mut literal = 0;
+    let mut previous = 0;
+    let mut pending: Option<Candidate> = None;
+    if end >= 8 {
+        let v = codec::load32(src, 0);
+        let mut rows = vec![([0u32; 4], [v; 4]); 1 << 16];
+        for cur in 0..end - 8 {
+            let vi = codec::load32(src, cur);
+            let h = ((vi & 0xff_ffff).wrapping_mul(4161) >> 10 & 0xffff) as usize;
+            let (indices, values) = rows[h];
+            if cur >= literal {
+                let mut incoming = None;
+                for k in 0..4 {
+                    let diff = values[k] ^ vi;
+                    let n = if diff == 0 {
+                        4
+                    } else {
+                        (diff.trailing_zeros() / 8) as usize
+                    };
+                    if let Some(c) = candidate(src, literal, indices[k] as usize, cur, n) {
+                        if better(&incoming, &c) {
+                            incoming = Some(c);
+                        }
+                    }
+                }
+                if previous > 0 {
+                    let n = same4(src, cur, cur - previous);
+                    if let Some(mut c) = candidate(src, literal, cur - previous, cur, n) {
+                        c.k = c.length - 1;
+                        if better(&incoming, &c) {
+                            incoming = Some(c);
+                        }
+                    }
+                }
+                let chosen = match (incoming, pending) {
+                    (None, Some(p)) if cur - literal >= 400 => {
+                        pending = None;
+                        Some(p)
+                    }
+                    (None, None) if cur - literal >= 400 => {
+                        lzvn_literals(&mut out, src, literal, 271);
+                        literal += 271;
+                        None
+                    }
+                    (None, _) => None,
+                    (Some(c), None) => {
+                        pending = Some(c);
+                        None
+                    }
+                    (Some(c), Some(p)) if p.m_end <= c.m => {
+                        pending = Some(c);
+                        Some(p)
+                    }
+                    (Some(c), Some(p)) => {
+                        pending = None;
+                        Some(if c.k > p.k { c } else { p })
+                    }
+                };
+                if let Some(c) = chosen {
+                    lzvn_emit(&mut out, src, literal, &c, previous);
+                    previous = c.d;
+                    literal = c.m_end;
+                }
+            }
+            rows[h] = (
+                [cur as u32, indices[0], indices[1], indices[2]],
+                [vi, values[0], values[1], values[2]],
+            );
+        }
+    }
+    lzvn_literals(&mut out, src, literal, end - literal);
+    out.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_streams_round_trip() {
+        for src in codec::samples() {
+            let stream = encode(&src);
+            let block = &stream[..4];
+            match src.len() {
+                0..8 => assert_eq!(block, b"bvx-"),
+                8..4096 => assert!(block == b"bvxn" || block == b"bvx-"),
+                _ => assert_eq!(block, b"bvx2"),
+            }
+            assert_eq!(decode(&stream, src.len()).unwrap(), (src, stream.len()));
+        }
+    }
 
     #[test]
     fn match_distance_zero_or_past_the_output_is_an_error() {
