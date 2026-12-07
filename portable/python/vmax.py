@@ -44,7 +44,7 @@ from operator import itemgetter
 from pathlib import Path
 import struct
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 import zipfile
 import zlib
 
@@ -1046,15 +1046,16 @@ class Stats:
 
 @dataclass
 class Snapshot:
-    """One chunk snapshot. `voxels` is None (absent), b"" (present, empty) or interleaved layer/colour pairs."""
+    """One chunk snapshot. `voxels` is None (absent), b"" (present, empty) or interleaved layer/colour pairs. In
+    original-encoding files `voxels`, `occupied` and `deselected` are views of the property list (see DATA)."""
     session: int
     chunk: int
     type: int
     stats: Stats
     first: int = 0
-    voxels: Optional[bytes] = None
-    occupied: Optional[bytes] = None
-    deselected: Optional[bytes] = None
+    voxels: Optional[Union[bytes, memoryview]] = None
+    occupied: Optional[Union[bytes, memoryview]] = None
+    deselected: Optional[Union[bytes, memoryview]] = None
     extras: Optional[bytes] = None
 
     @property
