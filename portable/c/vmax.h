@@ -942,7 +942,9 @@ static const char *vmax_lzvn(const uint8_t *src, size_t n, vmax_buf *out, size_t
     }
 }
 
-/* Decode an LZFSE stream to its end marker, which ends at *end. Output above limit is an error. */
+static const char vmax_over_limit[] = "LZFSE output exceeds its limit";
+
+/* Decode an LZFSE stream to its end marker, which ends at *end. Output above limit is vmax_over_limit. */
 static const char *vmax_lzfse_to(const uint8_t *src, size_t n, vmax_buf *out, size_t limit, size_t *end) {
     size_t at = 0;
     vmax_lzfse_state *s = NULL;
@@ -960,7 +962,7 @@ static const char *vmax_lzfse_to(const uint8_t *src, size_t n, vmax_buf *out, si
             if (n - at < 8) { error = "truncated LZFSE block header"; break; }
             raw = vmax_le32(src + at + 4);
             if (raw > n - at - 8) { error = "truncated LZFSE raw block"; break; }
-            if (raw > limit - out->n) { error = "LZFSE output exceeds its limit"; break; }
+            if (raw > limit - out->n) { error = vmax_over_limit; break; }
             if (!vmax_put(out, src + at + 8, raw)) { error = "out of memory"; break; }
             at += 8 + (size_t)raw;
         } else if (magic == UINT32_C(0x6e787662)) {
@@ -969,7 +971,7 @@ static const char *vmax_lzfse_to(const uint8_t *src, size_t n, vmax_buf *out, si
             raw = vmax_le32(src + at + 4);
             payload = vmax_le32(src + at + 8);
             if (payload > n - at - 12) { error = "truncated LZVN block"; break; }
-            if (raw > limit - out->n) { error = "LZFSE output exceeds its limit"; break; }
+            if (raw > limit - out->n) { error = vmax_over_limit; break; }
             if ((uint64_t)raw > (uint64_t)payload * 271) { error = "LZVN block larger than its payload allows"; break; }
             if ((error = vmax_lzvn(src + at + 12, payload, out, raw))) break;
             at += 12 + (size_t)payload;
@@ -979,7 +981,7 @@ static const char *vmax_lzfse_to(const uint8_t *src, size_t n, vmax_buf *out, si
             error = magic == UINT32_C(0x32787662) ? vmax_lzfse_v2_header(src + at, n - at, &h, s)
                                                   : vmax_lzfse_v1_header(src + at, n - at, &h, s);
             if (error) break;
-            if (h.n_raw > limit - out->n) { error = "LZFSE output exceeds its limit"; break; }
+            if (h.n_raw > limit - out->n) { error = vmax_over_limit; break; }
             if ((error = vmax_lzfse_block(src, n, at, &h, s, out))) break;
             at += h.header_size + h.n_literal_payload + h.n_lmd_payload;
         } else {
@@ -2016,8 +2018,9 @@ static int vmax_cbor_encode(const vmax_value *v, vmax_buf *out, int depth) {
                      (uint32_t)(uint8_t)(s)[2] << 16 | (uint32_t)(uint8_t)(s)[3] << 24)
 #define VMAX_CHUNK_VOXELS 32768
 
-/* inflated: bytes inflated from compressed records and original streams, as a scene counts them */
-typedef struct { vmax_arena *a; size_t budget; uint64_t inflated; } vmax_ctx;
+/* inflated: bytes inflated from compressed records and original streams, as a scene counts them. room: the scene
+ * budget left when the file began, UINT64_MAX outside a scene; a scene's own context has room 1 GiB. */
+typedef struct { vmax_arena *a; size_t budget; uint64_t inflated, room; } vmax_ctx;
 /* An SDAT run keeps its stored bytes until a snapshot first reaches it; p is NULL until then. */
 typedef struct { uint32_t type; const uint8_t *p; size_t n; const uint8_t *stored; size_t stored_n; unsigned codec; } vmax_rec;
 
@@ -2039,6 +2042,15 @@ static const char *vmax_lzfse(const uint8_t *src, size_t n, vmax_buf *out, size_
     return vmax_lzfse_to(src, n, out, limit, &end);
 }
 
+/* A stream with no declared size decodes up to its usual limit, or to the scene budget left if that is lower. Stopped
+ * by the scene budget, it spends that budget, so the scene fails after this object. */
+static const char *vmax_unsized_lzfse(vmax_ctx *c, const uint8_t *src, size_t n, size_t limit, vmax_buf *b, size_t *end) {
+    uint64_t left = c->room > c->inflated ? c->room - c->inflated : 0;
+    const char *error = vmax_lzfse_to(src, n, b, left < limit ? (size_t)left : limit, end);
+    if (error == vmax_over_limit && left < limit) c->inflated = c->room + 1;
+    return error;
+}
+
 /* An LZFSE stream up to its end marker. Bytes after it are ignored, as Apple's stream decoder ignores them, unless
  * the stream must fill its record (an implicit-length compact META). */
 static const char *vmax_inflate_lzfse(vmax_ctx *c, const uint8_t *src, size_t n, size_t limit, int whole,
@@ -2047,7 +2059,8 @@ static const char *vmax_inflate_lzfse(vmax_ctx *c, const uint8_t *src, size_t n,
     size_t end = 0;
     const char *error;
     if (limit > c->budget) limit = c->budget;
-    if ((error = vmax_lzfse_to(src, n, &b, limit, &end)) || (whole && end != n && (error = "metadata stream length"))) {
+    if ((error = vmax_unsized_lzfse(c, src, n, limit, &b, &end)) ||
+        (whole && end != n && (error = "metadata stream length"))) {
         free(b.p);
         return error;
     }
@@ -3096,7 +3109,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
 
 /* Object API */
 
-static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out,
+static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out, uint64_t room,
                                     uint64_t *inflated) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
@@ -3109,6 +3122,7 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
     if (!(c.a = vmax_arena_new())) return "out of memory";
     c.budget = VMAX_BUDGET;
     c.inflated = 0;
+    c.room = room;
     out->owner = c.a;
     if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) error = "out of memory";
     else if (size) memcpy(copy, data, size);
@@ -3137,7 +3151,7 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
 
 const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, &inflated);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -4421,7 +4435,7 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
     size_t n;
     const char *error = NULL;
     vmax_buf b = {0, 0, 0};
-    uint64_t inflated = 0, file = 0;
+    uint64_t file = 0;
     int r;
     if (!vmax_plain_name(name)) {
         o->contents_state = VMAX_CONTENTS_ERROR;
@@ -4435,21 +4449,23 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
     }
     if (name->n >= 8 && !memcmp(name->s + name->n - 8, ".scndata", 8)) {
         int voxels = n >= 5 && !memcmp(data, "VXC\032", 4) && (data[4] & 0xc0) == 0x80;
-        if (!voxels && n >= 3 && !memcmp(data, "bvx", 3) && !vmax_lzfse(data, n, &b, c->budget < VMAX_LIMIT ? c->budget : VMAX_LIMIT)) {
-            size_t i;
+        size_t end, i;
+        if (!voxels && n >= 3 && !memcmp(data, "bvx", 3) &&
+            !vmax_unsized_lzfse(c, data, n, c->budget < VMAX_LIMIT ? c->budget : VMAX_LIMIT, &b, &end)) {
             for (voxels = 1, i = 0; b.n >= 15 && i <= b.n - 15 && voxels; ++i)
                 if (!memcmp(b.p + i, "NSKeyedArchiver", 15)) voxels = 0;
-            inflated = b.n;
+            c->inflated += b.n;
             data = b.p;
             n = b.n;
         }
         if (!voxels) o->contents_state = VMAX_CONTENTS_MESH;
     }
     if (o->contents_state != VMAX_CONTENTS_MESH &&
-        (o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents, &file)))
+        (o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
+                                              c->inflated < VMAX_BUDGET ? VMAX_BUDGET - c->inflated : 0, &file)))
         o->contents_state = VMAX_CONTENTS_ERROR;
     free(b.p);
-    c->inflated += inflated + file;
+    c->inflated += file;
     return c->inflated > VMAX_BUDGET ? "scene data inflates past 1 GiB" : NULL;
 }
 
@@ -4569,6 +4585,7 @@ static const char *vmax_scene_begin(vmax_scene *out, vmax_ctx *c) {
     if (!(c->a = vmax_arena_new())) return "out of memory";
     c->budget = VMAX_BUDGET;
     c->inflated = 0;
+    c->room = VMAX_BUDGET;
     out->owner = c->a;
     return NULL;
 }

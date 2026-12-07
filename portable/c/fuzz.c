@@ -29,7 +29,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     const uint8_t *d = data + 1;
     size_t n = size ? size - 1 : 0;
-    vmax_ctx c = {0, 0, 0};
+    vmax_ctx c = {0, 0, 0, UINT64_MAX};
     vmax_buf b = {0, 0, 0};
     if (!size) return 0;
     if (!(c.a = vmax_arena_new())) return 0;
@@ -194,7 +194,7 @@ static void fuzz_sniff(const uint8_t *p, size_t n) {
         fuzz_add(FUZZ_CONTENTS, p, n);
         fuzz_add(FUZZ_HISTORY, p, n);
     } else if (n >= 4 && !memcmp(p, "PK\003\004", 4)) {
-        vmax_ctx c = {0, 0, 0};
+        vmax_ctx c = {0, 0, 0, UINT64_MAX};
         vmax_source src;
         size_t i;
         fuzz_add(FUZZ_ZIP, p, n);
