@@ -307,21 +307,24 @@ static void test_snapshot_budget(void) {
     free(b);
 }
 
-/* Plist integers of 16 bytes are their low 64 bits, unsigned; 8-byte integers are signed. */
+/* In the conversion extension a plist integer is NSNumber.int64Value: a 16-byte one wraps its low 64 bits to signed
+ * (V1Values.swift). 2^64 - 1 is -1, 2^63 is -2^63. */
 static void test_wide_integers(void) {
     static plist p;
     static const char *const ints[3] = {"\x14\0\0\0\0\0\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
-                                        "\x14\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
-                                        "\x13\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"};
+                                        "\x14\0\0\0\0\0\0\0\0\x80\0\0\0\0\0\0\0",
+                                        "\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07"};
+    static const int type[3] = {VMAX_NEGATIVE, VMAX_NEGATIVE, VMAX_UNSIGNED};
+    static const uint64_t value[3] = {0, INT64_MAX, 7};
     vmax_arena *a = vmax_arena_new();
     vmax_value *root, out;
     int i;
     for (i = 0; i < 3; ++i) {
         p.n = p.count = 0;
-        add(&p, ints[i], i < 2 ? 17 : 9);
+        add(&p, ints[i], 17);
         finish(&p);
         CHECK(!vmax_bplist_parse(p.b, p.n, a, &root) && !vmax_plist_cbor(a, root, &out, 0));
-        CHECK(out.type == (i < 2 ? VMAX_UNSIGNED : VMAX_NEGATIVE) && out.u == (i < 2 ? UINT64_MAX : 0));
+        CHECK(out.type == type[i] && out.u == value[i]);
     }
     vmax_owner_free(a);
 }

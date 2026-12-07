@@ -2849,8 +2849,7 @@ static const char *vmax_plist_cbor(vmax_arena *a, const vmax_value *p, vmax_valu
         out->d = p->d;
         return NULL;
     case VMAX_INT:
-        if (p->width == 8) vmax_set_int(out, (int64_t)p->u);
-        else out->type = VMAX_UNSIGNED, out->u = p->u;
+        vmax_set_int(out, (int64_t)p->u);
         return NULL;
     case VMAX_DATE:
         out->type = VMAX_TAG;
