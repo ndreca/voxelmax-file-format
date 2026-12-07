@@ -7,6 +7,10 @@ compression bombs, duplicate and unknown records, shared strings, runs and conte
 property list data value, a scene
 whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
 expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
+
+Some scene cases pass `--max-decoded-mib N` before KIND, so COMMAND must accept it: the scene budget is a reader option
+because the app can write scenes past 1 GiB. A scene whose active history file is a 1 GiB bomb must still read: a
+history file never makes a scene fail.
 """
 import json
 import os
@@ -187,6 +191,21 @@ def cases(directory):
     objects = [{"id": "o%d" % k, "data": "c%d.vmaxb" % k} for k in range(16)]
     (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
     yield "scene", scene.name, None, "error"
+    yield "scene", scene.name, None, "summary", ["--max-decoded-mib", "2048"]
+    scene = directory / "Budget-4x8mib.vmax"
+    scene.mkdir()
+    for k in range(4):
+        (scene / ("c%d.vmaxb" % k)).write_bytes(declared_runs(8))
+    objects = [{"id": "o%d" % k, "data": "c%d.vmaxb" % k} for k in range(4)]
+    (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
+    yield "scene", scene.name, None, "summary"
+    yield "scene", scene.name, None, "error", ["--max-decoded-mib", "16"]
+    scene = directory / "History-1gib.vmax"
+    scene.mkdir()
+    (scene / "c.vmaxb").write_bytes(declared_runs(1))
+    (scene / "history0.vmaxhvsb").write_bytes(sdat_bomb(1, 1 << 30))
+    (scene / "scene.json").write_text('{"v": 6, "objects": [{"id": "A", "data": "c.vmaxb", "hist": "history0.vmaxhvsb"}]}')
+    yield "scene", scene.name, None, "summary"
     if hasattr(os, "mkfifo"):
         for name, make in (("Fifo.vmax", os.mkfifo), ("Zero.vmax", lambda path: os.symlink("/dev/zero", path))):
             scene = directory / name
@@ -218,11 +237,12 @@ def main(command):
     failures = total = 0
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
-        for kind, name, data, expected in cases(directory):
+        for kind, name, data, expected, *options in cases(directory):
             total += 1
+            options = options[0] if options else []
             if data is not None:
                 (directory / name).write_bytes(data)
-            code, length, seconds, peak = measure(command + [kind, str(directory / name)])
+            code, length, seconds, peak = measure(command + options + [kind, str(directory / name)])
             if expected == "error":
                 ok = code.isdigit() and code != "0" and length == 0
             else:
@@ -230,8 +250,8 @@ def main(command):
             ok = ok and seconds <= SECONDS and peak <= MEBIBYTES
             if not ok:
                 failures += 1
-            print("%s %s: exit %s, %d bytes out, %.1f s, %.0f MiB"
-                  % ("ok  " if ok else "FAIL", name, code, length, seconds, peak))
+            print("%s %s%s: exit %s, %d bytes out, %.1f s, %.0f MiB"
+                  % ("ok  " if ok else "FAIL", name, "".join(" " + o for o in options), code, length, seconds, peak))
     print("%d of %d hostile inputs pass: %s" % (total - failures, total, " ".join(command)))
     return 1 if failures else 0
 

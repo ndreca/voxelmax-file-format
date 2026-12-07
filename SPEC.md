@@ -6,7 +6,7 @@ This specification describes what the `VXSceneFormat` package in this repository
 
 A scene is a directory ending in `.vmax`. It can also arrive as a ZIP archive, whose entry names are UTF-8 only when general-purpose flag bit 11 is set, and code page 437 otherwise. Each Voxel Max release opens a known range of versions; see [compatibility and zipped scenes](docs/compatibility.md). Start with `scene.json`. Its references identify the files used by each object. Index zero uses `contents.vmaxb`. Index one uses `contents1.vmaxb`. Gaps are normal. Instances can share a contents file. Preserve such references when rewriting a scene.
 
-The portable readers bound the time and memory a hostile file can cost. [Reader limits](interop/vectors/README.md#reader-limits) lists each bound: among them, a package may hold at most 1 GiB of files read, one object file may inflate at most 1 GiB, and a whole scene may inflate at most 1 GiB from its object data files.
+The portable readers bound the time and memory a hostile file can cost. [Reader limits](interop/vectors/README.md#reader-limits) lists each bound: among them, a package may hold at most 1 GiB of files read, one object file may inflate at most 1 GiB, and a whole scene may inflate at most 1 GiB from its object data files. The app can write scenes past 1 GiB, so the scene budget is a reader option with 1 GiB as its default.
 
 | File | Contents |
 | --- | --- |

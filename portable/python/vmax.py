@@ -1369,21 +1369,25 @@ def _length_varint(r):
     _fail("invalid compact length")
 
 
-class _Budget:
-    """Bytes inflated from a scene's object data files, which share 1 GiB between them."""
+def _over(what, limit):
+    _fail("%s past %d MiB; pass a larger max_decoded (--max-decoded-mib) to read it" % (what, limit >> 20))
 
-    def __init__(self):
-        self.used = 0
+
+class _Budget:
+    """Bytes inflated from a scene's object data files, which share `limit` (1 GiB by default) between them."""
+
+    def __init__(self, limit=LIMIT):
+        self.used, self.limit = 0, limit
 
     def take(self, n):
         self.used += n
-        if self.used > LIMIT:
-            _fail("scene data inflates past 1 GiB")
+        if self.used > self.limit:
+            _over("scene data inflates", self.limit)
 
     def inflate(self, src, limit=LIMIT):
         """lzfse_decode within `limit` and what the scene has left. A stream that needs more than the scene has left
         spends the budget, so the scene is refused."""
-        left = LIMIT - self.used
+        left = self.limit - self.used
         try:
             return lzfse_decode(src, min(limit, left))
         except _OverLimit:
@@ -2132,15 +2136,15 @@ class Scene:
 
 
 class _Package(Mapping):
-    """The files of a scene package, each read when first used; at most 1 GiB in total."""
+    """The files of a scene package, each read when first used; at most `limit` (1 GiB by default) in total."""
 
-    def __init__(self, sizes, read):
-        self._sizes, self._read, self._files, self._used = sizes, read, {}, 0
+    def __init__(self, sizes, read, limit=LIMIT):
+        self._sizes, self._read, self._files, self._used, self._limit = sizes, read, {}, 0, limit
 
     def __getitem__(self, name):
         if name not in self._files:
-            if self._sizes[name] > LIMIT - self._used:
-                _fail("scene files exceed 1 GiB")
+            if self._sizes[name] > self._limit - self._used:
+                _over("scene files read", self._limit)
             data = self._read(name)
             self._used += len(data)
             self._files[name] = data
@@ -2181,11 +2185,11 @@ def _zip_directory(data):
     return at == end
 
 
-def _package_files(path):
+def _package_files(path, limit=LIMIT):
     path = Path(path)
     if path.is_dir():
         sizes = {str(p.relative_to(path)).replace("\\", "/"): p.stat().st_size for p in path.rglob("*") if p.is_file()}
-        return _Package(sizes, lambda name: (path / name).read_bytes())
+        return _Package(sizes, lambda name: (path / name).read_bytes(), limit)
     data = path.read_bytes()
     if not data.startswith(b"PK\x03\x04"):
         _fail("not a scene directory or ZIP archive")
@@ -2209,7 +2213,7 @@ def _package_files(path):
         except _ZIP_ERRORS as error:
             _fail("invalid ZIP entry %s: %s" % (name, error))
 
-    return _Package({n: i.file_size for n, i in entries.items()}, read)
+    return _Package({n: i.file_size for n, i in entries.items()}, read, limit)
 
 
 def _node(raw, is_object):
@@ -2288,9 +2292,13 @@ def _object_contents(files, name, budget):
         return None, "error"
 
 
-def read_scene(path):
-    """Read a .vmax directory, a Name.vmax.zip or a single-file zipped .vmax."""
-    files = _package_files(path)
+def read_scene(path, max_decoded=LIMIT):
+    """Read a .vmax directory, a Name.vmax.zip or a single-file zipped .vmax.
+
+    `max_decoded` bounds both the bytes of package files read and the bytes inflated from object data files, 1 GiB by
+    default. The app can write scenes past 1 GiB (about 31 solid 256³ objects); raise it to read them. Each object
+    file stays limited to 1 GiB inflated."""
+    files = _package_files(path, max_decoded)
     if "scene.json" not in files:
         _fail("scene.json is missing")
     manifest = _json(files["scene.json"], "scene.json")
@@ -2308,13 +2316,13 @@ def read_scene(path):
     if not isinstance(raw_groups, list):
         _fail("scene.json groups is not an array")
     groups = [_node(g, False) for g in raw_groups]
-    contents, palettes, budget = {}, {}, _Budget()
+    contents, palettes, budget = {}, {}, _Budget(max_decoded)
     for obj in objects:
         name = obj.file("data")
         if name not in contents:
             contents[name] = _object_contents(files, name, budget)
-            if budget.used > LIMIT:
-                _fail("scene data inflates past 1 GiB")
+            if budget.used > budget.limit:
+                _over("scene data inflates", budget.limit)
         obj.contents, obj.contents_status = contents[name]
         pal = obj.file("pal") if _plain(obj.file("pal")) else None
         settings = pal[:-4] + ".settings.vmaxpsb" if pal and pal.endswith(".png") else pal
@@ -2455,12 +2463,15 @@ def main(argv):
     read = argv[:1] == ["read"]
     if read:
         argv = argv[1:]
+    max_decoded = LIMIT
+    if argv[:1] == ["--max-decoded-mib"] and len(argv) > 1 and argv[1].isdigit() and int(argv[1]) > 0:
+        max_decoded, argv = int(argv[1]) << 20, argv[2:]
     if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
-        sys.stderr.write("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] scene PATH\n")
+        sys.stderr.write("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] [--max-decoded-mib N] scene PATH\n")
         return 2
     try:
         if argv[0] == "scene":
-            scene = read_scene(argv[1])
+            scene = read_scene(argv[1], max_decoded)
             if read:
                 files = {id(o.contents): o.contents for o in scene.objects if o.contents is not None}
                 text = _read_line(s for c in files.values() for s in c.snapshots)

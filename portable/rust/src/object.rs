@@ -9,7 +9,7 @@ use crate::{bad, codec, lzfse};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -306,21 +306,45 @@ impl<'a> Run<'a> {
 
 type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
 
-/// Bytes inflated from a scene's object data files, which share 1 GiB.
-#[derive(Default)]
-pub(crate) struct Budget(Cell<usize>);
+/// Bytes inflated from a scene's object data files, which share `limit`
+/// (1 GiB by default).
+pub(crate) struct Budget {
+    used: Cell<usize>,
+    limit: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget::new(codec::LIMIT)
+    }
+}
+
+/// The refusal when a scene passes its budget, saying how to raise it.
+pub(crate) fn over(what: &str, limit: u64) -> Error {
+    bad(format!(
+        "{what} past {} MiB; pass a larger max_decoded (--max-decoded-mib) to read it",
+        limit >> 20
+    ))
+}
 
 impl Budget {
+    pub(crate) fn new(limit: usize) -> Budget {
+        Budget {
+            used: Cell::new(0),
+            limit,
+        }
+    }
+
     pub(crate) fn take(&self, n: usize) -> Result<()> {
-        self.0.set(self.0.get().saturating_add(n));
+        self.used.set(self.used.get().saturating_add(n));
         if self.spent() {
-            return Err(bad("scene data inflates past 1 GiB"));
+            return Err(over("scene data inflates", self.limit as u64));
         }
         Ok(())
     }
 
     pub(crate) fn spent(&self) -> bool {
-        self.0.get() > codec::LIMIT
+        self.used.get() > self.limit
     }
 
     /// Runs `inflate` with `limit` lowered to what the scene has left. If it
@@ -330,10 +354,10 @@ impl Budget {
         limit: usize,
         inflate: impl FnOnce(usize) -> Result<T>,
     ) -> Result<T> {
-        let cap = limit.min(codec::LIMIT.saturating_sub(self.0.get()));
+        let cap = limit.min(self.limit.saturating_sub(self.used.get()));
         inflate(cap).inspect_err(|e| {
             if cap < limit && e.kind() == ErrorKind::OutOfMemory {
-                self.0.set(codec::LIMIT + 1);
+                self.used.set(self.limit.saturating_add(1));
             }
         })
     }
@@ -1595,9 +1619,9 @@ mod tests {
         let fresh = Budget::default();
         assert!(read_contents_in(stream, &fresh).is_ok() && !fresh.spent());
         let nearly = Budget::default();
-        nearly.0.set(codec::LIMIT - 16);
+        nearly.used.set(codec::LIMIT - 16);
         assert!(read_contents_in(stream, &nearly).is_err());
-        assert!(nearly.spent() && nearly.0.get() == codec::LIMIT + 1);
+        assert!(nearly.spent() && nearly.used.get() == codec::LIMIT + 1);
     }
 
     #[test]

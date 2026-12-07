@@ -47,12 +47,12 @@ fn read_line<'a>(snapshots: impl Iterator<Item = &'a Snapshot>) -> String {
     format!("snapshots {count} voxels {voxels} occupied {occupied} sum {sum}\n")
 }
 
-fn read(command: &str, path: &str) -> io::Result<String> {
+fn read(command: &str, path: &str, max_decoded: usize) -> io::Result<String> {
     match command {
         "contents" => Ok(read_line(read_contents(&fs::read(path)?)?.snapshots.iter())),
         "history" => Ok(read_line(read_history(&fs::read(path)?)?.iter())),
         "scene" => {
-            let scene = Scene::open(Path::new(path))?;
+            let scene = Scene::open_with_max_decoded(Path::new(path), max_decoded)?;
             let mut seen = HashSet::new();
             let files: Vec<_> = scene
                 .objects
@@ -72,17 +72,34 @@ fn read(command: &str, path: &str) -> io::Result<String> {
 fn run(args: &[String]) -> io::Result<String> {
     let usage = || {
         io::Error::other(
-            "usage: vmax_summary [read] (contents|history) FILE | vmax_summary [read] scene PATH",
+            "usage: vmax_summary [read] (contents|history) FILE | \
+             vmax_summary [read] [--max-decoded-mib N] scene PATH",
         )
     };
-    match args {
-        [mode, command, path] if mode == "read" => read(command, path),
-        [command, path] => match command.as_str() {
-            "contents" => summary::object_summary(&fs::read(path)?, Kind::Contents),
-            "history" => summary::object_summary(&fs::read(path)?, Kind::History),
-            "scene" => summary::scene_summary(Path::new(path)),
-            _ => Err(usage()),
-        },
+    let (read_mode, args) = match args {
+        [mode, rest @ ..] if mode == "read" => (true, rest),
+        _ => (false, args),
+    };
+    let (max_decoded, args) = match args {
+        [flag, mib, rest @ ..] if flag == "--max-decoded-mib" => {
+            let mib = mib.parse::<usize>().ok().filter(|&m| m > 0);
+            (
+                mib.and_then(|m| m.checked_mul(1 << 20)).ok_or_else(usage)?,
+                rest,
+            )
+        }
+        _ => (1 << 30, args),
+    };
+    let [command, path] = args else {
+        return Err(usage());
+    };
+    match (read_mode, command.as_str()) {
+        (true, command) => read(command, path, max_decoded),
+        (false, "contents") => summary::object_summary(&fs::read(path)?, Kind::Contents),
+        (false, "history") => summary::object_summary(&fs::read(path)?, Kind::History),
+        (false, "scene") => {
+            Ok(Scene::open_with_max_decoded(Path::new(path), max_decoded)?.summary())
+        }
         _ => Err(usage()),
     }
 }
