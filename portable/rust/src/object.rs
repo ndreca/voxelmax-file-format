@@ -170,7 +170,7 @@ pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
         let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
         return snapshots(records, &runs);
     }
-    let root = plist::parse(&v1_plist(bytes)?)?;
+    let root = plist::parse_array(&v1_plist(bytes)?)?;
     let entries = root
         .as_array()
         .ok_or_else(|| bad("snapshot history is not an array"))?;
