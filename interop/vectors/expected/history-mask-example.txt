@@ -1,0 +1,17 @@
+kind history
+snapshots 3
+snapshot 0 session 1 chunk 0 type 4
+voxels absent
+stats count 1 scount 0 order 5 min 0,0,0,0 max 0,0,0,0 smin 0,0,0,0 smax 0,0,0,0 emin 0,0,0,0 emax 0,0,0,0 region none psum none ecnt none spsum none
+masks absent
+extras none
+snapshot 1 session 1 chunk 0 type 4
+voxels absent
+stats count 1 scount 0 order 5 min 0,0,0,0 max 0,0,0,0 smin 0,0,0,0 smax 0,0,0,0 emin 0,0,0,0 emax 0,0,0,0 region none psum none ecnt none spsum none
+masks occupied ef98ece775f7ea20182249c355b3b15e43f61f458261fd4f158c36dd2feb9d25 deselected empty
+extras none
+snapshot 2 session 1 chunk 0 type 4
+voxels absent
+stats count 1 scount 0 order 5 min 0,0,0,0 max 0,0,0,0 smin 0,0,0,0 smax 0,0,0,0 emin 0,0,0,0 emax 0,0,0,0 region none psum none ecnt none spsum none
+masks occupied ef98ece775f7ea20182249c355b3b15e43f61f458261fd4f158c36dd2feb9d25 deselected 5341e6b2646979a70e57653007a1f310169421ec9bdd9f1a5648f75ade005af1
+extras none

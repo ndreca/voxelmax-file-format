@@ -1,0 +1,2 @@
+kind history
+snapshots 0
