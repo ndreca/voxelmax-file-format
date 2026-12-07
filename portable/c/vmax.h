@@ -232,12 +232,12 @@ typedef struct {
 } vmax_scene_object;
 typedef struct {
     const vmax_value *json;        /* scene.json */
-    int64_t version;
+    int64_t version;               /* INT64_MIN or INT64_MAX when v lies beyond */
     size_t object_count, group_count;
     vmax_scene_object *objects;
     const vmax_value *groups;      /* group_count dictionaries, each with an "id" string */
     const vmax_value *animation;   /* the animations.vmaxa object; NULL when the file is absent or invalid */
-    int animation_error;           /* animations.vmaxa is not UTF-8 JSON with an object at its root */
+    int animation_error;           /* animations.vmaxa cannot be read, or is not UTF-8 JSON with an object at its root */
     void *owner;
 } vmax_scene;
 
@@ -936,8 +936,8 @@ static const char *vmax_lzvn(const uint8_t *src, size_t n, vmax_buf *out, size_t
     }
 }
 
-/* Decode an LZFSE stream to its end marker. Output above limit is an error. */
-static const char *vmax_lzfse(const uint8_t *src, size_t n, vmax_buf *out, size_t limit) {
+/* Decode an LZFSE stream to its end marker, which ends at *end. Output above limit is an error. */
+static const char *vmax_lzfse_to(const uint8_t *src, size_t n, vmax_buf *out, size_t limit, size_t *end) {
     size_t at = 0;
     vmax_lzfse_state *s = NULL;
     const char *error = NULL;
@@ -945,7 +945,10 @@ static const char *vmax_lzfse(const uint8_t *src, size_t n, vmax_buf *out, size_
         uint32_t magic;
         if (n - at < 4) { error = "truncated LZFSE stream"; break; }
         magic = vmax_le32(src + at);
-        if (magic == UINT32_C(0x24787662)) break;
+        if (magic == UINT32_C(0x24787662)) {
+            *end = at + 4;
+            break;
+        }
         if (magic == UINT32_C(0x2d787662)) {
             uint32_t raw;
             if (n - at < 8) { error = "truncated LZFSE block header"; break; }
@@ -2022,13 +2025,20 @@ static const char *vmax_keep(vmax_ctx *c, vmax_buf *b, const uint8_t **out, size
     return NULL;
 }
 
-/* An LZFSE stream up to its end marker; Apple's decoder ignores bytes after it. */
-static const char *vmax_inflate_lzfse(vmax_ctx *c, const uint8_t *src, size_t n, size_t limit, const uint8_t **out,
-                                      size_t *out_n) {
+static const char *vmax_lzfse(const uint8_t *src, size_t n, vmax_buf *out, size_t limit) {
+    size_t end;
+    return vmax_lzfse_to(src, n, out, limit, &end);
+}
+
+/* An LZFSE stream up to its end marker. Bytes after it are ignored, as Apple's stream decoder ignores them, unless
+ * the stream must fill its record (an implicit-length compact META). */
+static const char *vmax_inflate_lzfse(vmax_ctx *c, const uint8_t *src, size_t n, size_t limit, int whole,
+                                      const uint8_t **out, size_t *out_n) {
     vmax_buf b = {0, 0, 0};
+    size_t end = 0;
     const char *error;
     if (limit > c->budget) limit = c->budget;
-    if ((error = vmax_lzfse(src, n, &b, limit))) {
+    if ((error = vmax_lzfse_to(src, n, &b, limit, &end)) || (whole && end != n && (error = "metadata stream length"))) {
         free(b.p);
         return error;
     }
@@ -2117,7 +2127,7 @@ static const char *vmax_compact(vmax_ctx *c, const uint8_t *d, size_t n, unsigne
             size = r.size;
         } else if (r.decoded_size == VMAX_UNKNOWN_SIZE) {
             if (r.size < 8) return "short metadata stream";
-            error = vmax_inflate_lzfse(c, r.stored, r.size, VMAX_LIMIT, &payload, &size);
+            error = vmax_inflate_lzfse(c, r.stored, r.size, VMAX_LIMIT, 1, &payload, &size);
             if (error) return error;
         } else if ((error = vmax_decompress(c, r.stored, r.size, r.decoded_size, r.codec, &payload, &size)))
             return error;
@@ -2956,7 +2966,7 @@ static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_v
     size_t size = n;
     const char *error;
     if (n < 8 || memcmp(d, "bplist00", 8)) {
-        if (vmax_inflate_lzfse(c, d, n, VMAX_BUDGET, &p, &size) || size < 8 || memcmp(p, "bplist00", 8))
+        if (vmax_inflate_lzfse(c, d, n, VMAX_BUDGET, 0, &p, &size) || size < 8 || memcmp(p, "bplist00", 8))
             return "expected a binary property list";
     }
     if ((error = vmax_bplist_parse(p, size, c->a, root))) return error;
@@ -4334,9 +4344,8 @@ static const char *vmax_scene_read(vmax_ctx *c, vmax_source *src, vmax_scene *s)
     objects = vmax_dict_get(root, "objects");
     groups = vmax_dict_get(root, "groups");
     if (!vmax_is(root, VMAX_DICT) || !vmax_is(version, VMAX_INT) || !vmax_is(objects, VMAX_ARRAY)) return "scene.json needs v and objects";
-    if (version->width != 8) return "scene version out of range";
     if (groups && !vmax_is(groups, VMAX_ARRAY)) return "scene.json groups is not an array";
-    s->version = (int64_t)version->u;
+    s->version = version->width ? (int64_t)version->u : version->s[0] == '-' ? INT64_MIN : INT64_MAX;
     pairs = s->version == 2 && objects->n && objects->items[0].type == VMAX_STRING;
     if (pairs) {
         if (objects->n % 2) return "version 2 objects must alternate an ID string and an object";
@@ -4365,8 +4374,8 @@ static const char *vmax_scene_read(vmax_ctx *c, vmax_source *src, vmax_scene *s)
         if ((error = vmax_read_palette(c, src, vmax_dict_get(s->objects[i].json, "pal"), &s->objects[i].palette))) return error;
     }
     r = vmax_source_read(c, src, (const uint8_t *)"animations.vmaxa", 16, &data, &n, &error);
-    if (r < 0) return error;
-    if (r) {
+    if (r < 0) s->animation_error = 1;
+    else if (r) {
         if (vmax_json_parse(data, n, c->a, &root) || !vmax_is(root, VMAX_DICT)) s->animation_error = 1;
         else s->animation = root;
     }
@@ -4658,8 +4667,8 @@ static int vmax_put_animation(vmax_buf *b, const vmax_scene *s) {
 const char *vmax_scene_summary(const vmax_scene *s, char **text, size_t *size) {
     vmax_buf b = {0, 0, 0};
     size_t i;
-    int ok = vmax_printf(&b, "scene %lld objects %lu groups %lu\n", (long long)s->version, (unsigned long)s->object_count,
-                         (unsigned long)s->group_count);
+    int ok = vmax_printf(&b, "scene ") && vmax_put_int_text(&b, vmax_dict_get(s->json, "v")) &&
+             vmax_printf(&b, " objects %lu groups %lu\n", (unsigned long)s->object_count, (unsigned long)s->group_count);
     *text = NULL;
     for (i = 0; i < s->group_count && ok; ++i) {
         const vmax_value *g = &s->groups[i], *type = vmax_dict_get(g, "groupType");

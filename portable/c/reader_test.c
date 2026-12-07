@@ -176,11 +176,29 @@ static size_t vxc_record(uint8_t *out, const char *type, uint32_t flags, uint64_
     return 32 + n + pad;
 }
 
-static const char *history(const uint8_t *b, size_t n) {
+static const char *object(const uint8_t *b, size_t n, unsigned kind) {
     vmax_object o;
-    const char *error = vmax_object_read(b, n, VMAX_HISTORY, &o);
+    const char *error = vmax_object_read(b, n, kind, &o);
     vmax_object_free(&o);
     return error;
+}
+
+static const char *history(const uint8_t *b, size_t n) { return object(b, n, VMAX_HISTORY); }
+
+/* An implicit-length META stream must end where its record ends. */
+static void test_metadata_stream(void) {
+    uint8_t b[64];
+    vmax_record r;
+    memset(&r, 0, sizeof r);
+    r.kind = VMAX_CONTENTS;
+    r.type = VMAX_META;
+    r.codec = VMAX_LZFSE;
+    r.stored = (const uint8_t *)"bvx-\0\0\0\0bvx$X";
+    r.size = 13;
+    memcpy(b, "VXC\032", 4);
+    CHECK(same(object(b, 4 + vmax_write_record(b + 4, 60, &r), VMAX_CONTENTS), "metadata stream length"));
+    r.size = 12;
+    CHECK(!same(object(b, 4 + vmax_write_record(b + 4, 60, &r), VMAX_CONTENTS), "metadata stream length"));
 }
 
 /* An index with no snapshots and one SDAT run whose stored bytes are not a valid stream. */
@@ -291,6 +309,9 @@ static void test_scenes(void) {
     e[1].data = deep(json, "{\"x\":", 100, "}");
     CHECK(!scene(e, 2, &s) && !s.animation_error && s.animation);
     vmax_scene_free(&s);
+    e[1].crc_flip = 1;
+    CHECK(!scene(e, 2, &s) && s.animation_error);
+    vmax_scene_free(&s);
 
     CHECK(scene_ok("{\"v\":2,\"objects\":[\"a\",{}]}"));
     CHECK(!scene_ok("{\"v\":2,\"objects\":[\"a\",{},\"b\"]}"));
@@ -300,6 +321,7 @@ static void test_scenes(void) {
     CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":{}}"));
     CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":[{\"id\":1}]}"));
     CHECK(!scene_ok("{\"v\":\"1\",\"objects\":[]}"));
+    CHECK(scene_ok("{\"v\":100000000000000000000,\"objects\":[]}"));
     CHECK(!scene_ok("[]"));
     CHECK(scene_ok("{\"v\":1,\"objects\":[{\"id\":\"a\",\"materials\":5,\"data\":7}]}"));
 }
@@ -386,6 +408,7 @@ int main(void) {
     test_plist();
     test_cbor();
     test_runs();
+    test_metadata_stream();
     test_scenes();
     test_original();
     if (failures) return 1;
