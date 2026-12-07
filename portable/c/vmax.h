@@ -3344,15 +3344,43 @@ static int vmax_put_mask(vmax_buf *b, const char *label, int state, const uint8_
     return vmax_printf(b, " %s %s", label, hex);
 }
 
-static int vmax_put_snapshot(vmax_buf *b, size_t i, const vmax_snapshot *s) {
+static int vmax_span_cmp(const void *a, const void *b) {
+    const vmax_snapshot *x = *(const vmax_snapshot *const *)a, *y = *(const vmax_snapshot *const *)b;
+    uintptr_t p = (uintptr_t)x->bytes, q = (uintptr_t)y->bytes;
+    if (p != q) return p < q ? -1 : 1;
+    return x->count < y->count ? -1 : x->count > y->count;
+}
+
+/* The hash of each snapshot's voxel bytes, 65 characters apiece, computed once for snapshots sharing a payload. */
+static char *vmax_span_hashes(const vmax_object *o) {
+    size_t i, n = o->snapshot_count ? o->snapshot_count : 1;
+    const vmax_snapshot **order = (const vmax_snapshot **)malloc(n * sizeof *order);
+    char *hex = (char *)malloc(n * 65);
+    if (!order || !hex) {
+        free(order);
+        free(hex);
+        return NULL;
+    }
+    for (i = 0; i < o->snapshot_count; ++i) order[i] = &o->snapshots[i];
+    qsort(order, o->snapshot_count, sizeof *order, vmax_span_cmp);
+    for (i = 0; i < o->snapshot_count; ++i) {
+        char *out = hex + 65 * (size_t)(order[i] - o->snapshots);
+        if (order[i]->voxels != VMAX_VOXELS_SPAN) continue;
+        if (i && order[i - 1]->voxels == VMAX_VOXELS_SPAN && !vmax_span_cmp(&order[i], &order[i - 1]))
+            memcpy(out, hex + 65 * (size_t)(order[i - 1] - o->snapshots), 65);
+        else vmax_sha256_of(order[i]->bytes, 2 * (size_t)order[i]->count, out);
+    }
+    free(order);
+    return hex;
+}
+
+static int vmax_put_snapshot(vmax_buf *b, size_t i, const vmax_snapshot *s, const char *hex) {
     const vmax_stats *t = &s->stats;
-    char hex[65];
     size_t k;
     if (!vmax_printf(b, "snapshot %lu session %lld chunk %lld type %lld\n", (unsigned long)i, (long long)s->session,
                      (long long)s->chunk, (long long)s->type))
         return 0;
     if (s->voxels == VMAX_VOXELS_SPAN) {
-        vmax_sha256_of(s->bytes, 2 * (size_t)s->count, hex);
         if (!vmax_printf(b, "voxels first %lu count %lu %s\n", (unsigned long)s->first, (unsigned long)s->count, hex)) return 0;
     } else if (s->voxels == VMAX_VOXELS_EMPTY) {
         if (!vmax_printf(b, "voxels empty first %lu\n", (unsigned long)s->first)) return 0;
@@ -3391,7 +3419,7 @@ static int vmax_put_snapshot(vmax_buf *b, size_t i, const vmax_snapshot *s) {
 const char *vmax_object_summary(const vmax_object *o, char **text, size_t *size) {
     vmax_buf b = {0, 0, 0};
     const char *error = NULL;
-    char hex[65];
+    char hex[65], *spans = NULL;
     size_t i;
     *text = NULL;
     if (!vmax_printf(&b, "kind %s\n", o->kind == VMAX_CONTENTS ? "contents" : "history")) error = "out of memory";
@@ -3403,9 +3431,11 @@ const char *vmax_object_summary(const vmax_object *o, char **text, size_t *size)
             if (!vmax_printf(&b, "metadata %s\n", hex)) error = "out of memory";
         }
     }
-    if (!error && !vmax_printf(&b, "snapshots %lu\n", (unsigned long)o->snapshot_count)) error = "out of memory";
+    if (!error && (!vmax_printf(&b, "snapshots %lu\n", (unsigned long)o->snapshot_count) || !(spans = vmax_span_hashes(o))))
+        error = "out of memory";
     for (i = 0; i < o->snapshot_count && !error; ++i)
-        if (!vmax_put_snapshot(&b, i, &o->snapshots[i])) error = "out of memory";
+        if (!vmax_put_snapshot(&b, i, &o->snapshots[i], spans + 65 * i)) error = "out of memory";
+    free(spans);
     if (!error && o->kind == VMAX_CONTENTS) {
         vmax_geometry_hash g;
         vmax_sha256_init(&g.sha);
