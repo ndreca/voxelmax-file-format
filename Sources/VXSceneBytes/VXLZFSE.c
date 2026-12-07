@@ -145,7 +145,7 @@ static int fse_init(fse_in *s, int n, const uint8_t *base, size_t *pos, size_t l
     return !(s->accum >> s->bits);
 }
 
-static inline int fse_flush(fse_in *s, const uint8_t *base, size_t *pos, size_t lower) {
+static inline __attribute__((always_inline)) int fse_flush(fse_in *s, const uint8_t *base, size_t *pos, size_t lower) {
     int nbits = (63 - s->bits) & -8;
     size_t nbytes = (size_t)nbits >> 3;
     uint64_t word;
@@ -159,25 +159,21 @@ static inline int fse_flush(fse_in *s, const uint8_t *base, size_t *pos, size_t 
     return 1;
 }
 
-static inline uint64_t fse_pull(fse_in *s, int n) {
-    uint64_t result;
+static inline __attribute__((always_inline)) uint64_t fse_pull(fse_in *s, int n) {
     s->bits -= n;
-    result = s->accum >> s->bits;
-    s->accum &= (UINT64_C(1) << s->bits) - 1;
-    return result;
+    return (s->accum >> s->bits) & ((UINT64_C(1) << n) - 1);
 }
 
-static inline uint8_t fse_decode(uint16_t *state, const fse_entry *t, fse_in *in) {
+static inline __attribute__((always_inline)) uint8_t fse_decode(uint16_t *state, const fse_entry *t, fse_in *in) {
     fse_entry e = t[*state];
     *state = (uint16_t)((uint16_t)e.delta + (uint16_t)fse_pull(in, e.k));
     return e.symbol;
 }
 
-static inline int32_t fse_value(uint16_t *state, const fse_value_entry *t, fse_in *in) {
-    fse_value_entry e = t[*state];
-    uint32_t bits = (uint32_t)fse_pull(in, e.total_bits);
-    *state = (uint16_t)(e.delta + (int32_t)(bits >> e.value_bits));
-    return e.vbase + (int32_t)(bits & ((UINT32_C(1) << e.value_bits) - 1));
+static inline __attribute__((always_inline)) int32_t fse_take(const fse_value_entry *e, uint64_t accum, int at, uint16_t *state) {
+    uint32_t bits = (uint32_t)((accum >> at) & ((UINT64_C(1) << e->total_bits) - 1));
+    *state = (uint16_t)(e->delta + (int32_t)(bits >> e->value_bits));
+    return e->vbase + (int32_t)(bits & ((UINT32_C(1) << e->value_bits) - 1));
 }
 
 static int freq_value(uint32_t bits, int *nbits) {
@@ -257,23 +253,29 @@ static const char *v1_header(const uint8_t *p, size_t avail, lzfse_header *h, lz
     return NULL;
 }
 
-static inline void copy16(uint8_t *p, const uint8_t *q, size_t n) {
+static inline __attribute__((always_inline)) void copy16(uint8_t *p, const uint8_t *q, size_t n) {
     size_t i;
-    for (i = 0; i < n; i += 16) memcpy(p + i, q + i, 16);
+    memcpy(p, q, 16);
+    for (i = 16; i < n; i += 16) memcpy(p + i, q + i, 16);
 }
 
-static inline void copy_match(uint8_t *p, size_t D, size_t M) {
-    size_t i = 0;
+static inline __attribute__((always_inline)) void copy8(uint8_t *p, size_t D, size_t n) {
+    size_t i;
+    memcpy(p, p - D, 8);
+    for (i = 8; i < n; i += 8) memcpy(p + i, p + i - D, 8);
+}
+
+static inline __attribute__((always_inline)) void copy_match(uint8_t *p, size_t D, size_t M) {
+    static const uint8_t steps[8] = {0, 8, 8, 9, 8, 10, 12, 14};
+    size_t i;
     if (D >= 16) {
         copy16(p, p - D, M);
-        return;
+    } else if (D >= 8) {
+        copy8(p, D, M);
+    } else {
+        for (i = 0; i < M && i < (size_t)steps[D] - D; ++i) p[i] = p[i - D];
+        if (i < M) copy8(p + i, steps[D], M - i);
     }
-    if (D < 8) {
-        size_t step = D * ((7 + D) / D);
-        for (; i < M && i < step - D; ++i) p[i] = p[i - D];
-        D = step;
-    }
-    for (; i < M; i += 8) memcpy(p + i, p + i - D, 8);
 }
 
 static void exact_match(uint8_t *p, size_t D, size_t M) {
@@ -292,7 +294,7 @@ static int reserve(lzfse_out *out, size_t extra) {
     return 1;
 }
 
-static const char *lzfse_block(const uint8_t *src, size_t n, size_t at, lzfse_header *h, lzfse_state *s, lzfse_out *out) {
+static __attribute__((noinline)) const char *lzfse_block(const uint8_t *src, size_t n, size_t at, lzfse_header *h, lzfse_state *s, lzfse_out *out) {
     size_t lit_end, lit_pos, lmd_start, lmd_pos, used = 0, start = out->n, o = out->n, block_end, i, lit_limit;
     const uint16_t *l_freq = s->freq, *m_freq = l_freq + L_SYMBOLS, *d_freq = m_freq + M_SYMBOLS, *literal_freq = d_freq + D_SYMBOLS;
     uint8_t *dst, *literals = s->literals;
@@ -341,20 +343,35 @@ static const char *lzfse_block(const uint8_t *src, size_t n, size_t at, lzfse_he
     lit_limit = (n_literals + 3) & ~(size_t)3;
     block_end = start + h->n_raw;
     for (i = 0; i < n_matches; ++i) {
+        const fse_value_entry *el = &l_table[l_state], *em = &m_table[m_state], *ed = &d_table[d_state];
+        int nbits = (63 - in.bits) & -8, at_d, at_m;
         int32_t L, M, new_d;
-        if (!fse_flush(&in, src, &lmd_pos, lmd_start)) return "invalid LZFSE match stream";
-        L = fse_value(&l_state, l_table, &in);
-        M = fse_value(&m_state, m_table, &in);
-        new_d = fse_value(&d_state, d_table, &in);
+        uint64_t word;
+        memcpy(&word, src + lmd_pos - 8, 8);
+        if (lmd_pos - lmd_start < (size_t)nbits >> 3) return "invalid LZFSE match stream";
+        lmd_pos -= (size_t)nbits >> 3;
+        in.accum = in.accum << nbits | (word >> 1 >> (63 - nbits));
+        at_d = in.bits + nbits - (el->total_bits + em->total_bits + ed->total_bits);
+        at_m = at_d + ed->total_bits;
+        in.bits = at_d;
+        L = fse_take(el, in.accum, at_m + em->total_bits, &l_state);
+        M = fse_take(em, in.accum, at_m, &m_state);
+        new_d = fse_take(ed, in.accum, at_d, &d_state);
         D = new_d ? new_d : D;
-        if ((size_t)L > lit_limit - used) return "LZFSE literal beyond the block";
-        if (D < 0 || (size_t)D > o + (size_t)L) return "LZFSE match distance outside the output";
-        if ((size_t)L + (size_t)M > block_end - o) return "LZFSE block larger than declared";
-        copy16(dst + o, literals + used, (size_t)L);
+        if (((size_t)L > lit_limit - used) | ((size_t)D > o + (size_t)L) | ((size_t)L + (size_t)M > block_end - o)) {
+            if ((size_t)L > lit_limit - used) return "LZFSE literal beyond the block";
+            if ((size_t)D > o + (size_t)L) return "LZFSE match distance outside the output";
+            return "LZFSE block larger than declared";
+        }
+        if ((L <= 16) & (M <= 16) & (D >= 16)) {
+            memcpy(dst + o, literals + used, 16);
+            memcpy(dst + o + L, dst + o + L - D, 16);
+        } else {
+            copy16(dst + o, literals + used, (size_t)L);
+            copy_match(dst + o + L, (size_t)D, (size_t)M);
+        }
         used += (size_t)L;
-        o += (size_t)L;
-        copy_match(dst + o, (size_t)D, (size_t)M);
-        o += (size_t)M;
+        o += (size_t)L + (size_t)M;
     }
     out->n = o;
     if (o != block_end) return "LZFSE block shorter than declared";
