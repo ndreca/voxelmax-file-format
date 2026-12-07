@@ -8,6 +8,7 @@ chunk-4095.plist.vmaxhvsb history chunk-4095.txt
 chunk-4096.plist.vmaxhvsb history error
 chunk-missing.plist.vmaxhvsb history error
 literal-raw.vxc.vmaxhvsb history literal-raw.txt
+reencoded.plist.vmaxb contents reencoded.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error

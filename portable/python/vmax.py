@@ -39,7 +39,6 @@ import math
 from pathlib import Path
 import struct
 import sys
-import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 import zlib
@@ -472,11 +471,12 @@ def plist_loads(data):
             or table + count * offset_size > end:
         _fail("invalid property list trailer")
     offsets = [int.from_bytes(data[table + k * offset_size:table + (k + 1) * offset_size], "big") for k in range(count)]
-    cache, sizes, heights = {}, {}, {}
+    cache, sizes, heights, payloads = {}, {}, {}, {}
     active = set()
+    byte_budget = 64 * len(data) + (64 << 20)
 
     def need(at, size):
-        if at < 8 or size < 0 or at + size > end:
+        if at < 8 or size < 0 or at + size > table:
             _fail("property list object out of range")
 
     def length(at, low):
@@ -536,6 +536,7 @@ def plist_loads(data):
             size = n * 2 if kind == 6 else n
             need(start, size)
             raw = data[start:start + size]
+            payloads[ref] = size
             if kind == 4:
                 result = raw
             elif kind == 5:
@@ -565,8 +566,11 @@ def plist_loads(data):
             active.discard(ref)
             sizes[ref] = 1 + sum(sizes.get(r, 1) for r in children)
             heights[ref] = 1 + max((heights.get(r, 0) for r in children), default=-1)
+            payloads[ref] = sum(payloads.get(r, 0) for r in children)
             if sizes[ref] > len(data):
                 _fail("property list expands to more values than it has bytes")
+            if payloads[ref] > byte_budget:
+                _fail("property list strings and data expand past 64 times its size plus 64 MiB")
         else:
             _fail("unsupported property list object")
         cache[ref] = result
@@ -575,45 +579,47 @@ def plist_loads(data):
     return value(top, 0)
 
 
-def plist_dump(value):
-    """The canonical dump of a property list value from interop/vectors/README.md."""
-    out = bytearray()
+def plist_dump(value, out=None):
+    """The canonical dump of a property list value from interop/vectors/README.md. With `out` (anything with
+    .update, such as a hashlib object), the dump is fed to it in pieces and nothing is returned."""
+    buffer = bytearray()
+    write = buffer.extend if out is None else out.update
 
     def put(v):
         if isinstance(v, bool):
-            out.extend(b"T" if v else b"F")
+            write(b"T" if v else b"F")
         elif isinstance(v, int):
-            out.extend(b"i%d" % v)
+            write(b"i%d" % v)
         elif isinstance(v, Float32):
-            out.extend(b"f" + struct.pack(">f", v).hex().encode())
+            write(b"f" + struct.pack(">f", v).hex().encode())
         elif isinstance(v, Date):
-            out.extend(b"t" + struct.pack(">d", v).hex().encode())
+            write(b"t" + struct.pack(">d", v).hex().encode())
         elif isinstance(v, float):
-            out.extend(b"r" + struct.pack(">d", v).hex().encode())
+            write(b"r" + struct.pack(">d", v).hex().encode())
         elif isinstance(v, str):
             b = v.encode("utf-8", "surrogatepass")
-            out.extend(b"s%d:" % len(b) + b)
+            write(b"s%d:" % len(b) + b)
         elif isinstance(v, bytes):
-            out.extend(b"d%d:" % len(v) + v)
+            write(b"d%d:" % len(v) + v)
         elif isinstance(v, list):
-            out.extend(b"[")
+            write(b"[")
             for item in v:
                 put(item)
-                out.extend(b",")
-            out.extend(b"]")
+                write(b",")
+            write(b"]")
         elif isinstance(v, dict):
-            out.extend(b"{")
+            write(b"{")
             for key in sorted(v, key=lambda k: k.encode("utf-8", "surrogatepass")):
                 put(key)
-                out.extend(b"=")
+                write(b"=")
                 put(v[key])
-                out.extend(b",")
-            out.extend(b"}")
+                write(b",")
+            write(b"}")
         else:
             _fail("property list value has no canonical form")
 
     put(value)
-    return bytes(out)
+    return bytes(buffer) if out is None else None
 
 
 # MARK: CBOR (SPEC §8)
@@ -695,6 +701,8 @@ def cbor_encode(value):
             for key, item in pairs:
                 out.extend(key)
                 put(item)
+        elif isinstance(v, Tagged) and v.tag == -1:
+            _cbor_head(7, v.value, out)
         elif isinstance(v, Tagged):
             _cbor_head(6, v.tag, out)
             put(v.value)
@@ -780,9 +788,8 @@ class _CBORReader:
             result, seen = {}, set()
 
             def pair():
-                start = self.at
                 key = self.item(depth + 1)
-                encoded = bytes(self.data[start:self.at])
+                encoded = cbor_encode(key)
                 if encoded in seen:
                     _fail("duplicate CBOR map key")
                 seen.add(encoded)
@@ -846,9 +853,7 @@ class _CBORReader:
             seen = set()
 
             def pair():
-                start = self.at
-                self.item(depth + 1)
-                key = bytes(self.data[start:self.at])
+                key = cbor_encode(self.item(depth + 1))
                 if key in seen:
                     _fail("duplicate CBOR map key")
                 seen.add(key)
@@ -1146,7 +1151,10 @@ def _masks(records, count):
         _fail("duplicate layer mask record")
     if not found:
         return {}
-    kind, payload = found[0]
+    kind, run = found[0]
+    if run.size > 1024 * (count + 1):
+        _fail("layer mask record larger than its snapshots need")
+    payload = run.bytes()
     masks = {}
     if kind == "SMSK":
         table = cbor_loads(payload)
@@ -1177,7 +1185,7 @@ def _masks(records, count):
 
 
 class _Run:
-    """An SDAT payload, decompressed when a snapshot first reaches it."""
+    """An SDAT or mask payload, decompressed when it is first needed."""
     __slots__ = ("stored", "size", "codec", "data")
 
     def __init__(self, stored, size, codec):
@@ -1266,6 +1274,27 @@ def _length_varint(r):
     _fail("invalid compact length")
 
 
+class _Gate:
+    """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
+    1 MiB, and at most 1 GiB inflated across the file."""
+
+    def __init__(self):
+        self.seen, self.total = set(), 0
+
+    def check(self, name, raw, inflated):
+        group = "MASK" if name == "SMSK" else name
+        if group == "SDAT":
+            if not 0 < raw <= 1 << 20:
+                _fail("snapshot run length")
+        elif group in self.seen:
+            _fail("duplicate %s record" % name)
+        self.seen.add(group)
+        if inflated:
+            self.total += raw
+            if self.total > LIMIT:
+                _fail("records inflate past 1 GiB")
+
+
 def _compact_records(data, expected):
     kind = {0x80: "OBJC", 0xC0: "OSNP"}.get(data[4] & 0xC0)
     if kind != expected:
@@ -1274,6 +1303,7 @@ def _compact_records(data, expected):
     r = _Reader(data, 4)
     records = []
     count = 0
+    gate = _Gate()
     while True:
         start = r.at
         tag = r.u8()
@@ -1302,18 +1332,19 @@ def _compact_records(data, expected):
                 _fail("unknown critical record %s" % name)
             if codec and raw is None and codec != 2:
                 _fail("compact compression length")
-            if name == "SDAT":
-                if not 0 < (size if raw is None else raw) <= 1 << 20:
-                    _fail("snapshot run length")
+            if raw is not None or codec == 0:
+                gate.check(name, size if raw is None else raw, raw is not None)
+            if name in ("SDAT", "MASK", "SMSK"):
                 records.append((name, _Run(bytes(payload), size if raw is None else raw, codec)))
             elif raw is not None:
                 records.append((name, _decompress(payload, raw, codec)))
             elif codec == 0:
                 records.append((name, bytes(payload)))
             else:
-                inflated, end = lzfse_decode(payload, LIMIT)
+                inflated, end = lzfse_decode(payload, LIMIT - gate.total)
                 if end != len(payload):
                     _fail("metadata stream length")
+                gate.check(name, len(inflated), True)
                 records.append((name, inflated))
             count += 1
         if not more:
@@ -1336,6 +1367,7 @@ def _vxc_records(data, expected):
     if count > (len(data) - 32) // 32:
         _fail("record count exceeds data")
     records = []
+    gate = _Gate()
     for _ in range(count):
         name, flags, stored, raw, crc, _ = struct.unpack("<4sIQQII", r.take(32, "record header"))
         name = name.decode("latin-1")
@@ -1350,11 +1382,12 @@ def _vxc_records(data, expected):
         codec = (flags >> 8) & 0xFF
         if codec > 3:
             _fail("unsupported codec id %d" % codec)
-        if name == "SDAT" and not 0 < raw <= 1 << 20:
-            _fail("snapshot run length")
         if not flags & 2 and raw != stored:
             _fail("record %s raw length differs from stored length" % name)
-        if name == "SDAT":
+        if name not in known:
+            continue
+        gate.check(name, raw, bool(flags & 2))
+        if name in ("SDAT", "MASK", "SMSK"):
             value = _Run(bytes(payload), raw, codec if flags & 2 else 0)
         elif flags & 2:
             value = _decompress(payload, raw, codec)
@@ -1651,19 +1684,21 @@ def read_contents(data):
 
 
 def _reencoded(root):
-    """The root as Swift's PropertyListEncoder writes it again. The encoder writes each value once, so walking keys
-    in sorted order, keys before values: a number or date equal to an earlier one of its type takes the earlier value
-    (a later -0.0 becomes 0.0), and a string canonically equivalent to an earlier one takes its form."""
-    first = {}
+    """The root as Swift's PropertyListEncoder writes it again. The encoder writes equal values once, so walking each
+    dictionary's keys in sorted order, keys before values: a real equal to an earlier real of the same size, or a date
+    equal to an earlier date, takes the earlier value (a later -0.0 becomes 0.0). Strings are compared exactly."""
+    first, done = {}, {}
 
     def visit(v):
-        if isinstance(v, dict):
-            keys = sorted(v, key=lambda k: unicodedata.normalize("NFC", k))
-            return dict(zip([visit(k) for k in keys], [visit(v[k]) for k in keys]))
-        if isinstance(v, list):
-            return [visit(x) for x in v]
-        if isinstance(v, str):
-            return first.setdefault(("s", unicodedata.normalize("NFC", v)), v)
+        if isinstance(v, (dict, list)):
+            if id(v) not in done:
+                if isinstance(v, list):
+                    result = [visit(x) for x in v]
+                else:
+                    keys = sorted(v)
+                    result = {k: x for k, x in zip(keys, [visit(v[k]) for k in keys])}
+                done[id(v)] = (result, v)
+            return done[id(v)][0]
         if isinstance(v, float) and v == v:
             return first.setdefault((type(v), v + 0.0), v)
         return v
@@ -1725,35 +1760,10 @@ def _geometry(contents):
     return "%d %s" % (len(cells), _sha("".join("%d %d %d %d %d\n" % c for c in cells).encode()))
 
 
-def _dump_size(root):
-    """The length of plist_dump(root), counting each shared object once per place it is reached."""
-    sizes = {}
-
-    def size(v):
-        if id(v) not in sizes:
-            if isinstance(v, bool):
-                n = 1
-            elif isinstance(v, int):
-                n = len("i%d" % v)
-            elif isinstance(v, float):
-                n = 9 if isinstance(v, Float32) else 17
-            elif isinstance(v, (str, bytes)):
-                b = len(v.encode("utf-8", "surrogatepass")) if isinstance(v, str) else len(v)
-                n = len("s%d:" % b) + b
-            elif isinstance(v, list):
-                n = 2 + sum(size(x) + 1 for x in v)
-            else:
-                n = 2 + sum(size(k) + size(x) + 2 for k, x in v.items())
-            sizes[id(v)] = (n, v)
-        return sizes[id(v)][0]
-
-    return size(root)
-
-
 def contents_summary(contents):
-    if _dump_size(contents.metadata) > LIMIT:
-        _fail("metadata dump exceeds 1 GiB")
-    lines = ["kind contents", "metadata " + _sha(plist_dump(contents.metadata))]
+    digest = sha256()
+    plist_dump(contents.metadata, digest)
+    lines = ["kind contents", "metadata " + digest.hexdigest()]
     lines += _snapshot_lines(contents.snapshots)
     lines.append("geometry " + _geometry(contents))
     return "\n".join(lines) + "\n"

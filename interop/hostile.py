@@ -3,10 +3,11 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, shared and deeply nested values, and a metadata dump of 125 GB. Every run must finish within
+compression bombs, duplicate and unknown records, shared strings and deeply nested values. Every run must finish within
 20 seconds and 256 MiB, and give the expected result: an error (non-zero exit, nothing on standard output) or, for a
 scene, a summary.
 """
+import plistlib
 import struct
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_limit_vectors import absent_history, contents_root, crc32c, shared_arrays, varint  # noqa: E402
+from make_limit_vectors import absent_history, contents_root, crc32c, entry, shared_arrays, varint  # noqa: E402
 
 SECONDS, MEBIBYTES = 20, 256
 
@@ -27,16 +28,35 @@ def lz4_zeros(size):
     return bytes([0x1F, 0, 1, 0]) + b"\xFF" * (extra // 255) + bytes([extra % 255]) + b"\x00"
 
 
-def sdat_bomb(runs, size):
-    """`runs` LZ4 SDAT records that each inflate to `size` bytes, and an index that uses none of them."""
+def lz4_records(kind, code, count, size, final):
+    """Compact framing: `count` LZ4 records of type `code` that each inflate to `size` bytes, then `final` raw."""
     out = bytearray(b"VXC\x1a")
     payload = lz4_zeros(size)
-    for _ in range(runs):
-        header = bytes([0xC0 | 0x20 | 1 << 3 | 3]) + varint(len(payload)) + varint(size)
+    for _ in range(count):
+        header = bytes([kind | 0x20 | 1 << 3 | code]) + varint(len(payload)) + varint(size)
         out += header + payload + struct.pack("<I", crc32c(header, crc32c(payload)))
-    index = struct.pack("<I", 0)
-    header = bytes([0xC0 | 2])
-    return bytes(out + header + index + struct.pack("<I", crc32c(header, crc32c(index))))
+    code, body = final
+    header = bytes([kind | code])
+    return bytes(out + header + body + struct.pack("<I", crc32c(header, crc32c(body))))
+
+
+def sdat_bomb(runs, size):
+    """`runs` LZ4 SDAT records that each inflate to `size` bytes, and an index that uses none of them."""
+    return lz4_records(0xC0, 3, runs, size, (2, struct.pack("<I", 0)))
+
+
+def vxc_unknown(count, size):
+    """VXC framing with `count` optional unknown LZ4 records that each inflate to `size` bytes, and nothing else."""
+    payload = lz4_zeros(size)
+    record = struct.pack("<4sIQQII", b"JUNK", 2 | 1 << 8, len(payload), size, crc32c(payload), 0)
+    records = (record + payload + bytes(-len(payload) % 8)) * count
+    header = b"VXC\x1a" + struct.pack("<HH4sIQI", 1, 0, b"OSNP", 0, 0, count)
+    return header + struct.pack("<I", crc32c(header)) + records
+
+
+def shared_string(root, size, count):
+    """`root` with key x holding `count` references to one string of `size` bytes."""
+    return plistlib.dumps(dict(root, x=["a" * size] * count), fmt=plistlib.FMT_BINARY)
 
 
 def zip_bomb(path):
@@ -54,16 +74,12 @@ def cases(directory):
     yield "history", "sdat-1gib.vmaxhvsb", sdat_bomb(1, 1 << 30), "error"
     yield "history", "sdat-300-unused.vmaxhvsb", sdat_bomb(300, 1 << 20), "error"
     yield "contents", "plist-shared-60.vmaxb", contents_root(shared_arrays(60)), "error"
-    text = b"\x5F\x12" + struct.pack(">I", 500000) + b"a" * 500000
-    refs = b"\xAF\x12" + struct.pack(">I", 250000) + b"\x07" * 250000
-    objects = [bytes([0xD3, 1, 2, 3, 4, 5, 6]), b"\x59snapshots", b"\x51v", b"\x51x", b"\xA0", b"\x10\x04", refs, text]
-    body, offsets = bytearray(b"bplist00"), []
-    for o in objects:
-        offsets.append(len(body))
-        body += o
-    table = len(body)
-    body += b"".join(struct.pack(">I", o) for o in offsets) + struct.pack(">6xBBQQQ", 4, 1, len(objects), 0, table)
-    yield "contents", "metadata-dump-125gb.vmaxb", bytes(body), "error"
+    yield "contents", "string-shared-125gb.vmaxb", shared_string({"snapshots": [], "v": 4}, 500000, 250000), "error"
+    original = {"snapshots": [entry({"c": 0, "s": 1, "t": 0})], "v": 4}
+    yield "contents", "string-shared-100gb-snapshots.vmaxb", shared_string(original, 1000000, 100000), "error"
+    masks = lz4_records(0xC0, 5, 4, 256 << 20, (2, struct.pack("<I", 0)))
+    yield "history", "mask-4x256mib.vmaxhvsb", masks, "error"
+    yield "history", "vxc-unknown-3x512mib.vmaxhvsb", vxc_unknown(3, 512 << 20), "summary"
     deep = [bytes([0xA1]) + struct.pack(">H", k + 1) for k in range(20000)] + [b"\xA0"]
     body, offsets = bytearray(b"bplist00"), []
     for o in deep:
