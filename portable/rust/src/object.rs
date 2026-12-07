@@ -846,16 +846,20 @@ fn read_masks(record: Option<(u8, &[u8])>, count: usize) -> Result<Vec<(Mask, Ma
     Ok(masks)
 }
 
-fn unpacked_plane(input: &[u8], count: usize, out: &mut Vec<u8>) -> Option<usize> {
+fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<usize> {
+    let count = out.len();
     let k = usize::from(*input.first()?);
     if k == 0 {
-        out.extend_from_slice(input.get(1..1 + count)?);
+        for (o, &v) in out.iter_mut().zip(input.get(1..1 + count)?) {
+            o[H] = v;
+        }
         return Some(1 + count);
     }
     if k > 16 || input.len() < 1 + k {
         return None;
     }
-    let table = &input[1..1 + k];
+    let mut table = [0; 16];
+    table[..k].copy_from_slice(&input[1..1 + k]);
     let bits = match k {
         1 => 0,
         2 => 1,
@@ -864,17 +868,31 @@ fn unpacked_plane(input: &[u8], count: usize, out: &mut Vec<u8>) -> Option<usize
     };
     let encoded = (count * bits).div_ceil(8);
     let packed = input.get(1 + k..1 + k + encoded)?;
-    match 8usize.checked_div(bits) {
-        None => out.extend(std::iter::repeat_n(table[0], count)),
-        Some(per_byte) => {
-            for i in 0..count {
-                let index = usize::from(packed[i / per_byte] >> ((i % per_byte) * bits))
-                    & ((1 << bits) - 1);
-                out.push(*table.get(index)?);
+    let mut top = 0;
+    if bits == 4 {
+        let (twos, rest) = out.as_chunks_mut::<2>();
+        for (o, &b) in twos.iter_mut().zip(packed) {
+            o[0][H] = table[usize::from(b & 15)];
+            o[1][H] = table[usize::from(b >> 4)];
+            top = top.max(b & 15).max(b >> 4);
+        }
+        if let ([o], Some(&b)) = (rest, packed.last()) {
+            o[H] = table[usize::from(b & 15)];
+            top = top.max(b & 15);
+        }
+    } else if bits > 0 {
+        let mask = (1 << bits) - 1;
+        for (group, &b) in out.chunks_mut(8 / bits).zip(packed) {
+            for (j, o) in group.iter_mut().enumerate() {
+                let index = b >> (j * bits) & mask;
+                o[H] = table[usize::from(index)];
+                top = top.max(index);
             }
         }
+    } else {
+        out.iter_mut().for_each(|o| o[H] = table[0]);
     }
-    Some(1 + k + encoded)
+    (usize::from(top) < k).then_some(1 + k + encoded)
 }
 
 fn unpack(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
@@ -883,36 +901,44 @@ fn unpack(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
     if data.len() < bitmap_len + 2 || data.len() > bitmap_len + 2 * occupied + 2 {
         return None;
     }
-    let planes = &data[bitmap_len..];
-    let mut values = Vec::with_capacity(2 * occupied);
-    let layers = unpacked_plane(planes, occupied, &mut values)?;
-    let colours = unpacked_plane(&planes[layers..], occupied, &mut values)?;
+    let (bitmap, planes) = data.split_at(bitmap_len);
+    let mut pairs = vec![0u8; 2 * count];
+    let out = pairs.as_chunks_mut::<2>().0;
+    let mut values = vec![[0; 2]; if sparse { occupied } else { 0 }];
+    let target = if sparse {
+        &mut values[..]
+    } else {
+        &mut out[..]
+    };
+    let layers = unpacked_plane::<0>(planes, target)?;
+    let colours = unpacked_plane::<1>(&planes[layers..], target)?;
     if layers + colours != planes.len() {
         return None;
     }
-    let mut pairs = vec![0u8; 2 * count];
-    if !sparse {
-        for i in 0..count {
-            pairs[2 * i] = values[i];
-            pairs[2 * i + 1] = values[count + i];
-        }
-        return Some(pairs);
-    }
     let mut next = 0;
-    for (byte, &bits) in data[..bitmap_len].iter().enumerate() {
-        for bit in 0..8 {
-            if bits & (1 << bit) != 0 {
-                let index = 8 * byte + bit;
-                if next >= occupied || index >= count {
-                    return None;
-                }
-                pairs[2 * index] = values[next];
-                pairs[2 * index + 1] = values[occupied + next];
-                next += 1;
+    for (byte, &bits) in bitmap.iter().enumerate() {
+        let at = 8 * byte;
+        if bits == 0xff {
+            if let (Some(o), Some(v)) = (out.get_mut(at..at + 8), values.get(next..next + 8)) {
+                o.copy_from_slice(v);
+                next += 8;
+                continue;
             }
         }
+        let mut rest = bits;
+        while rest != 0 {
+            let (Some(o), Some(&v)) = (
+                out.get_mut(at + rest.trailing_zeros() as usize),
+                values.get(next),
+            ) else {
+                return None;
+            };
+            *o = v;
+            next += 1;
+            rest &= rest - 1;
+        }
     }
-    (next == occupied).then_some(pairs)
+    (!sparse || next == occupied).then_some(pairs)
 }
 
 fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
@@ -1606,6 +1632,131 @@ mod tests {
             Some(vec![0, 0, 0, 0, 4, 9, 4, 9])
         );
         assert_eq!(pair_runs(&[8], 4), None);
+    }
+
+    /// SPEC §8 decoded one voxel at a time.
+    fn unpack_each(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
+        let bitmap = if occupied != count {
+            count.div_ceil(8)
+        } else {
+            0
+        };
+        if data.len() < bitmap + 2 || data.len() > bitmap + 2 * occupied + 2 {
+            return None;
+        }
+        let mut at = bitmap;
+        let mut planes = [Vec::new(), Vec::new()];
+        for plane in &mut planes {
+            let k = usize::from(*data.get(at)?);
+            let table = data.get(at + 1..at + 1 + k).filter(|_| k <= 16)?;
+            at += 1 + k;
+            let bits = [8, 0, 1, 2, 2, 4][k.min(5)];
+            for i in 0..occupied {
+                if bits == 0 {
+                    plane.push(table[0]);
+                    continue;
+                }
+                let byte = usize::from(*data.get(at + i * bits / 8)?);
+                let index = (byte >> (i * bits % 8)) & (255 >> (8 - bits));
+                plane.push(if k == 0 {
+                    byte as u8
+                } else {
+                    *table.get(index)?
+                });
+            }
+            at += (occupied * bits).div_ceil(8);
+        }
+        if at != data.len() {
+            return None;
+        }
+        let mut pairs = vec![0; 2 * count];
+        let mut next = 0;
+        for index in 0..8 * count.div_ceil(8) {
+            let set = if bitmap == 0 {
+                index < count
+            } else {
+                (data[index / 8] >> (index % 8)) & 1 != 0
+            };
+            if set {
+                if next >= occupied || index >= count {
+                    return None;
+                }
+                pairs[2 * index] = planes[0][next];
+                pairs[2 * index + 1] = planes[1][next];
+                next += 1;
+            }
+        }
+        (next == occupied).then_some(pairs)
+    }
+
+    #[test]
+    fn unpacking_matches_a_voxel_at_a_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut sparse_with_full_bytes = [0; 17];
+        for _ in 0..40_000 {
+            let count = 1 + random(70);
+            let mut data: Vec<u8> = (0..count.div_ceil(8))
+                .map(|_| [0, 0xff, random(256) as u8][random(3)])
+                .collect();
+            if random(8) != 0 && count % 8 != 0 {
+                *data.last_mut().unwrap() &= (1u8 << (count % 8)) - 1;
+            }
+            let mut occupied: usize = data.iter().map(|b| b.count_ones() as usize).sum();
+            if occupied == count || random(4) == 0 {
+                data.clear();
+                occupied = count;
+            }
+            let occupied = match random(16) {
+                0 => occupied + 1,
+                1 => occupied.saturating_sub(1),
+                _ => occupied,
+            };
+            let full = occupied != count && data.contains(&0xff);
+            let ks = [0, 1].map(|_| [0, 1, 2, 3, 4, 5, 9, 16][random(8)]);
+            for k in ks {
+                data.push(k as u8);
+                data.extend((0..k).map(|_| random(256) as u8));
+                let bits = [8, 0, 1, 2, 2, 4][k.min(5)];
+                let mut packed = vec![0u8; (occupied * bits).div_ceil(8)];
+                for i in (0..occupied).filter(|_| bits > 0) {
+                    let limit = if k == 0 || random(64) == 0 {
+                        1 << bits
+                    } else {
+                        k
+                    };
+                    packed[i * bits / 8] |= (random(limit) << (i * bits % 8)) as u8;
+                }
+                data.extend(packed);
+            }
+            match random(16) {
+                0 => drop(data.pop()),
+                1 => data.push(random(256) as u8),
+                _ => {}
+            }
+            let expected = unpack_each(&data, count, occupied);
+            assert_eq!(
+                unpack(&data, count, occupied),
+                expected,
+                "{data:?} {count} {occupied}"
+            );
+            if full && expected.is_some() {
+                for k in ks {
+                    sparse_with_full_bytes[k] += 1;
+                }
+            }
+        }
+        for k in [0, 1, 2, 3, 5, 16] {
+            assert!(
+                sparse_with_full_bytes[k] > 100,
+                "{sparse_with_full_bytes:?}"
+            );
+        }
     }
 
     fn varint(mut n: usize, out: &mut Vec<u8>) {
