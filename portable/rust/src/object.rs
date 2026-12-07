@@ -871,12 +871,13 @@ fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<u
     let mut top = 0;
     if bits == 4 {
         let (twos, rest) = out.as_chunks_mut::<2>();
-        for (o, &b) in twos.iter_mut().zip(packed) {
+        let (whole, tail) = packed.split_at(twos.len());
+        top = whole.iter().fold(0, |m, &b| m.max(b & 15).max(b >> 4));
+        for (o, &b) in twos.iter_mut().zip(whole) {
             o[0][H] = table[usize::from(b & 15)];
             o[1][H] = table[usize::from(b >> 4)];
-            top = top.max(b & 15).max(b >> 4);
         }
-        if let ([o], Some(&b)) = (rest, packed.last()) {
+        if let ([o], [b]) = (rest, tail) {
             o[H] = table[usize::from(b & 15)];
             top = top.max(b & 15);
         }
