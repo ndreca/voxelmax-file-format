@@ -12,6 +12,9 @@ reencoded.plist.vmaxb contents reencoded.txt
 uid-metadata.plist.vmaxb contents error
 null-session.plist.vmaxhvsb history null-session.txt
 int16-max.plist.vmaxhvsb history int16-max.txt
+int16-high.plist.vmaxhvsb history int16-high.txt
+date-type.plist.vmaxhvsb history date-type.txt
+date-ecnt.plist.vmaxhvsb history error
 real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
 real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt

@@ -3,8 +3,15 @@ name = "vmax-records"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Read and write compact Voxel Max object records"
+description = "Read Voxel Max .vmax scenes, and read and write compact object records"
 publish = false
+
+[dependencies]
+miniz_oxide = "0.8"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]
 apple-codec = []
+
+[profile.test]
+opt-level = 2

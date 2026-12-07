@@ -6,6 +6,7 @@ against the other readers:
     python3 -I portable/python/vmax.py history interop/vectors/limits/literal-raw.vxc.vmaxhvsb > \
         interop/vectors/limits/literal-raw.txt
 """
+import datetime
 import io
 import json
 from pathlib import Path
@@ -149,6 +150,17 @@ def zip_scene(name, stored, data):
     (limits / name).write_bytes(out.getvalue().replace(placeholder, stored))
 
 
+def date_history(field):
+    """A history entry with a plist date in `field`: Swift reads integers through NSNumber, and a date is not one."""
+    item = entry({"c": 0, "s": 1, "t": 0})
+    when = datetime.datetime(2001, 1, 1, 0, 0, 3)
+    if field == "t":
+        item["s"]["id"]["t"] = when
+    else:
+        item["s"]["st"][field] = when
+    return plistlib.dumps([item], fmt=plistlib.FMT_BINARY)
+
+
 def nested_json(depth):
     """{"x": [[...]]} with the deepest array at `depth`."""
     return '{"x": ' + "[" * depth + "]" * depth + "}"
@@ -178,6 +190,9 @@ reencoded.plist.vmaxb contents reencoded.txt
 uid-metadata.plist.vmaxb contents error
 null-session.plist.vmaxhvsb history null-session.txt
 int16-max.plist.vmaxhvsb history int16-max.txt
+int16-high.plist.vmaxhvsb history int16-high.txt
+date-type.plist.vmaxhvsb history date-type.txt
+date-ecnt.plist.vmaxhvsb history error
 real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
 real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt
@@ -210,6 +225,10 @@ def main():
         "null-session.plist.vmaxhvsb": null_session_history(),
         "int16-max.plist.vmaxhvsb": plistlib.dumps([dict(entry({"c": 0, "s": 1, "t": 0}), x=(1 << 64) - 1)],
                                                    fmt=plistlib.FMT_BINARY),
+        "int16-high.plist.vmaxhvsb": plistlib.dumps([dict(entry({"c": 0, "s": 1, "t": 0}), x=1 << 63)],
+                                                    fmt=plistlib.FMT_BINARY),
+        "date-type.plist.vmaxhvsb": date_history("t"),
+        "date-ecnt.plist.vmaxhvsb": date_history("ecnt"),
         "real-session-1e19.plist.vmaxhvsb": history_plist({"c": 0, "s": 1e19, "t": 0}),
         "real-session-ninf.plist.vmaxhvsb": history_plist({"c": 0, "s": float("-inf"), "t": 0}),
         "real-session-nan.plist.vmaxhvsb": history_plist({"c": 0, "s": float("nan"), "t": 0}),

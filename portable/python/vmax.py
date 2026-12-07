@@ -1407,6 +1407,11 @@ def _object_records(data, expected):
 
 # MARK: Original encoding (SPEC §9)
 
+def _nsnumber(v):
+    """A value Swift reads as NSNumber: integers, reals and Booleans, but not dates (Date subclasses float here)."""
+    return isinstance(v, (int, float)) and not isinstance(v, Date)
+
+
 def _int_value(v, default):
     """NSNumber.intValue: integers wrap to 64 bits, Booleans are 0 or 1, and reals truncate toward zero and clamp to
     the 64-bit range (infinities included), with NaN as 0."""
@@ -1414,7 +1419,7 @@ def _int_value(v, default):
         return int(v)
     if isinstance(v, int):
         return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
-    if isinstance(v, float):
+    if _nsnumber(v):
         if v != v:
             return 0
         if math.isinf(v):
@@ -1428,13 +1433,13 @@ def _exact_int(v):
         return int(v)
     if isinstance(v, int) and -(1 << 63) <= v < 1 << 63:
         return v
-    if isinstance(v, float) and math.isfinite(v) and v == int(v) and -(2 ** 63) <= v < 2 ** 63:
+    if _nsnumber(v) and math.isfinite(v) and v == int(v) and -(2 ** 63) <= v < 2 ** 63:
         return int(v)
     _fail("snapshot statistic integer")
 
 
 def _exact_vector(v, n):
-    if not isinstance(v, list) or len(v) != n or not all(isinstance(x, (int, float)) for x in v):
+    if not isinstance(v, list) or len(v) != n or not all(_nsnumber(x) for x in v):
         _fail("snapshot statistic vector")
     return tuple(_exact_int(x) for x in v)
 
@@ -1465,10 +1470,12 @@ def _v1_stats(st):
 
 
 def _from_plist(v):
-    """CBOR.from(plist:) in the reference converter."""
+    """CBOR.from(plist:) in the reference converter: an integer goes through int64Value, so 2^64 - 1 becomes -1."""
     if isinstance(v, Date):
         return Tagged(1, float(v) + 978307200.0)
-    if isinstance(v, (bool, int, float, str, bytes)) or v is None:
+    if isinstance(v, int) and not isinstance(v, bool):
+        return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
+    if isinstance(v, (bool, float, str, bytes)) or v is None:
         return v
     if isinstance(v, list):
         return [_from_plist(x) for x in v]
@@ -1538,7 +1545,7 @@ def _v1_snapshot(entry):
 
     def w(key):
         a = st.get(key)
-        if isinstance(a, list) and len(a) == 4 and all(isinstance(x, (int, float)) for x in a):
+        if isinstance(a, list) and len(a) == 4 and all(_nsnumber(x) for x in a):
             return _int_value(a[3], 0)
         return None
 
@@ -1854,7 +1861,7 @@ class Palette:
 
 
 def _number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return _nsnumber(v) and not isinstance(v, bool)
 
 
 def _settings_ok(s):
