@@ -72,7 +72,25 @@ RUSTFLAGS="-L native=$LIB" DYLD_LIBRARY_PATH="$LIB" cargo run --quiet \
 
 ## Python
 
-Install locally with `python3 -m pip install ./portable/python` or set `PYTHONPATH=portable/python` for a source checkout. Python 3.9 or later is sufficient for the portable module.
+Install locally with `python3 -m pip install ./portable/python` or set `PYTHONPATH=portable/python` for a source checkout. Python 3.9 or later is enough, with no other packages.
+
+`vmax` reads whole scenes on any platform: directories and ZIP archives, `scene.json`, object contents, saved selections and active history in every encoding, palettes and animation.
+
+```python
+import vmax
+
+scene = vmax.read_scene("Samples/Beacon.vmax")
+for obj in scene.objects:
+    print(obj.name, obj.contents_status, obj.palette.source, len(obj.palette.colors))
+    for x, y, z, layer, colour in obj.contents.voxels():
+        r, g, b, a = obj.palette.colors[colour - 1]
+history = vmax.read_history(open("interop/vectors/one-voxel.vmaxhvsb", "rb").read())
+print(history.snapshots[0].chunk, history.snapshots[0].voxels[:2])
+```
+
+A file that is not valid raises `vmax.FormatError`. `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
+
+`vmax_records` reads and writes compact records without decoding them:
 
 ```python
 from pathlib import Path

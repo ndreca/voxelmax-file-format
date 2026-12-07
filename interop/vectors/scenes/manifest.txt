@@ -1,0 +1,6 @@
+# path kind expected; paths are relative to this directory
+../../../Samples/Beacon.vmax scene beacon.txt
+../../../Samples/Beacon-compact.vmax.zip scene beacon.txt
+../../../Samples/Beacon.vmax.zip scene beacon-v4.txt
+features.vmax scene features.txt
+v2.vmax scene v2.txt

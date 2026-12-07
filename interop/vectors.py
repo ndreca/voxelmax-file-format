@@ -2,9 +2,10 @@
 
 usage: python3 -I interop/vectors.py COMMAND [ARGS...]
 
-For each vector the harness runs COMMAND ARGS... KIND PATH, where KIND is contents or history.
-A decodable vector must print exactly its summary from interop/vectors/expected/ and exit 0.
-A rejection vector must exit non-zero and print nothing on standard output.
+For each vector the harness runs COMMAND ARGS... KIND PATH, where KIND is contents, history or scene.
+A decodable vector must print exactly its summary and exit 0. Object summaries are in interop/vectors/expected/,
+scene summaries in interop/vectors/scenes/, and the reader-limit vectors keep theirs in interop/vectors/limits/.
+A rejection vector must exit non-zero and print nothing on standard output. Each run gets 60 seconds.
 """
 from pathlib import Path
 import subprocess
@@ -15,14 +16,22 @@ root = Path(__file__).resolve().parent / "vectors"
 
 def main(command):
     failures = 0
-    entries = [line.split() for line in (root / "manifest.txt").read_text().splitlines() if line and not line.startswith("#")]
-    for path, kind, expected in entries:
-        result = subprocess.run(command + [kind, str(root / path)], capture_output=True)
+    entries = [(base, expected_dir, line.split())
+               for base, expected_dir in ((root, root / "expected"), (root / "scenes", root / "scenes"),
+                                          (root / "limits", root / "limits"))
+               for line in (base / "manifest.txt").read_text().splitlines() if line and not line.startswith("#")]
+    for base, expected_dir, (path, kind, expected) in entries:
+        try:
+            result = subprocess.run(command + [kind, str(base / path)], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            failures += 1
+            print(f"FAIL {path}: no result within 60 seconds")
+            continue
         if expected == "error":
             ok = result.returncode != 0 and not result.stdout and b"Sanitizer" not in result.stderr
             detail = f"exit {result.returncode}, stdout {result.stdout[:80]!r}, stderr {result.stderr[-300:]!r}"
         else:
-            want = (root / "expected" / expected).read_bytes()
+            want = (expected_dir / expected).read_bytes()
             ok = result.returncode == 0 and result.stdout == want
             detail = f"exit {result.returncode}, stderr {result.stderr[-300:]!r}"
             if result.returncode == 0:

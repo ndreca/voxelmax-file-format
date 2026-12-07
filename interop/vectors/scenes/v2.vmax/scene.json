@@ -1,0 +1,63 @@
+{
+  "v": 2,
+  "objects": [
+    "O-B",
+    {
+      "id": "ignored",
+      "n": "Second",
+      "data": "contents1.vmaxb",
+      "pal": "palette1.png",
+      "hist": "history1.vmaxhb",
+      "ind": [
+        0,
+        0,
+        1
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    "O-A",
+    {
+      "n": "First",
+      "data": "contents.vmaxb",
+      "pal": "palette.png",
+      "hist": "history.vmaxhb",
+      "ind": [
+        0,
+        0,
+        0
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    }
+  ],
+  "active": "O-A"
+}
