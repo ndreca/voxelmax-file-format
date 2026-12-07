@@ -51,7 +51,19 @@ Call `vmax_convert(kind, output, input, length, &out, &out_length)` for contents
 
 ## Rust
 
-Use the crate in place, or add `vmax-records = { path = "path/to/portable/rust" }` to your Cargo dependencies. The portable crate has no external dependencies.
+Use the crate in place, or add `vmax-records = { path = "path/to/portable/rust" }` to your Cargo dependencies. It depends on `serde_json` and `miniz_oxide` and reads complete scenes in both encodings, on any platform: a scene directory or ZIP archive, palettes, animations, and object files including LZ4, LZFSE and binary property lists.
+
+```rust
+let scene = vmax_records::Scene::open(std::path::Path::new("Samples/Beacon.vmax.zip"))?;
+for object in &scene.objects {
+    if let vmax_records::scene::ObjectContents::Voxels(contents) = &object.contents {
+        println!("{:?} has {} voxels", object.name, contents.voxels()?.len());
+    }
+}
+let history = vmax_records::read_history(&std::fs::read("interop/vectors/one-voxel.vmaxhvsb")?)?;
+```
+
+`cargo run --manifest-path portable/rust/Cargo.toml --example vmax_summary -- scene Samples/Beacon.vmax` prints the scene summary; `contents FILE` and `history FILE` print the object summary that `interop/vectors.py` checks. The record API below walks compact records without inflating them:
 
 ```rust
 let bytes = std::fs::read("Samples/Beacon.vmax/contents.vmaxb")?;

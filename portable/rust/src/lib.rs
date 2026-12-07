@@ -1,21 +1,32 @@
-//! Compact object-file framing (SPEC.md §4). Stored payloads borrow the input.
-//! Codec 0 is raw, 1 raw LZ4 and 2 LZFSE. This layer does not inflate them.
+//! Read Voxel Max `.vmax` scenes: object files in both encodings ([`object`]),
+//! scene packages with palettes and animations ([`scene`]), and the summaries
+//! the interop harnesses compare ([`summary`]).
+//!
+//! The functions at the crate root handle the compact object-file framing
+//! alone (SPEC.md §4). Stored payloads borrow the input. Codec 0 is raw, 1 raw
+//! LZ4 and 2 LZFSE. This layer does not inflate them.
 use std::io::{Error, ErrorKind, Result};
+
+pub mod cbor;
+pub mod codec;
+pub mod hash;
+pub mod lzfse;
+pub mod object;
+pub mod plist;
+pub mod scene;
+pub mod summary;
+
+pub use object::{read_contents, read_history, Contents, Kind, Snapshot};
+pub use scene::Scene;
+
 const MAGIC: &[u8] = b"VXC\x1a";
 const LIMIT: usize = 1 << 30;
 
-fn bad(reason: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidData, reason)
+fn bad(reason: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidData, reason.into())
 }
 fn crc(payload: &[u8], header: &[u8]) -> u32 {
-    let mut v = !0u32;
-    for &b in payload.iter().chain(header) {
-        v ^= u32::from(b);
-        for _ in 0..8 {
-            v = (v >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(v & 1));
-        }
-    }
-    !v
+    hash::crc32c(header, hash::crc32c(payload, 0))
 }
 fn length(bytes: &[u8], i: &mut usize) -> Result<usize> {
     let mut v = 0u64;
