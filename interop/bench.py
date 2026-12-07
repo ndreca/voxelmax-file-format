@@ -17,8 +17,10 @@ every reader to confirm, and left out. With --swift, vmax-object also writes to 
 of each original-encoding app file, and a synthetic maximum object: 4096 dense chunks of 32768 voxels, each voxel one
 of 16 colours picked per chunk, built as an original-encoding plist and converted to compact.
 
-Per input and reader: one warm-up run, then the median wall time of N runs (default 5) and the largest peak RSS of the
-child (ru_maxrss). A run is killed past --timeout seconds or --limit-mib MiB resident.
+Per input and reader: one warm-up run, then the median wall time of N runs (default 5), the median CPU time (user plus
+system, from the same wait4 as the peak) and the largest peak RSS of the child (ru_maxrss). Wall and CPU time are two
+measures of one run: on inputs of a few MB or more they should agree for these single-threaded readers, while on small
+inputs wall time is mostly process start and exit. A run is killed past --timeout seconds or --limit-mib MiB resident.
 
 Decoded voxel bytes are 2 bytes (layer and colour) per voxel the decoded snapshots hold: 2n summed over every
 snapshot's `voxels first <f> count <n>` summary line, and for a scene over the distinct contents files its objects
@@ -62,7 +64,8 @@ def rss(pid):
 
 
 def run(cmd, timeout, limit):
-    """(seconds, peak bytes, error or None) for one run. The child is reaped only here, so a kill hits only it."""
+    """(wall seconds, peak bytes, error or None, CPU seconds) for one run. The child is reaped only here, so a kill
+    hits only it. Polling starts at 0.1 ms, so wall time is late by at most 0.1 ms or 0.5% of the run."""
     with tempfile.TemporaryFile() as err:
         start = time.perf_counter()
         child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
@@ -80,27 +83,29 @@ def run(cmd, timeout, limit):
                     killed = "killed above %d MiB" % (limit // MIB)
                 if killed:
                     os.kill(child.pid, signal.SIGKILL)
-            time.sleep(min(0.02, max(0.0005, (now - start) / 200)))
+            time.sleep(min(0.02, max(0.0001, (now - start) / 200)))
         child.returncode = os.waitstatus_to_exitcode(status)
         peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        cpu = usage.ru_utime + usage.ru_stime
         if killed or child.returncode:
             err.seek(0)
             tail = err.read()[-300:].decode(errors="replace").strip().replace("\n", " ")
-            return now - start, peak, killed or "exit %d: %s" % (child.returncode, tail)
-        return now - start, peak, None
+            return now - start, peak, killed or "exit %d: %s" % (child.returncode, tail), cpu
+        return now - start, peak, None, cpu
 
 
 def measure(cmd, runs, timeout, limit):
-    """(median seconds, peak bytes, error or None) over a warm-up and `runs` timed runs."""
-    times, peaks = [], []
+    """(median wall seconds, peak bytes, error or None, median CPU seconds) over a warm-up and `runs` timed runs."""
+    times, peaks, cpus = [], [], []
     for k in range(runs + 1):
-        seconds, peak, error = run(cmd, timeout, limit)
+        seconds, peak, error, cpu = run(cmd, timeout, limit)
         if error:
-            return None, peak, error
+            return None, peak, error, None
         if k:
             times.append(seconds)
             peaks.append(peak)
-    return statistics.median(times), max(peaks), None
+            cpus.append(cpu)
+    return statistics.median(times), max(peaks), None, statistics.median(cpus)
 
 
 def voxel_bytes(snapshots):
@@ -223,16 +228,18 @@ def report(items, readers, each, swift):
             rows.append(dict(cls=cls, label="all %d of %d" % (len(done), len(group)),
                              decoded=sum(i["decoded"] for i in done),
                              result={n: (sum(i["result"][n][0] for i in done) if done else None,
-                                         max((i["result"][n][1] for i in done), default=0)) for n in names},
+                                         max((i["result"][n][1] for i in done), default=0), None,
+                                         sum(i["result"][n][3] for i in done) if done else None) for n in names},
                              py_read=sum(i["py_read"] for i in done),
                              retained=max((i["retained"] for i in done), default=0)))
             rows += [row(i) for i in (group if each else [max(group, key=lambda i: i["decoded"])])]
 
     def value(r, n, unit):
-        seconds, peak = r["result"][n][:2]
+        seconds, peak, _, cpu = r["result"][n]
         if seconds is None:
             return None
-        return {"ms": 1000 * seconds, "MiB": peak / MIB, "MB/s": r["decoded"] / MB / seconds if seconds else None}[unit]
+        return {"ms": 1000 * seconds, "CPU ms": 1000 * cpu, "MiB": peak / MIB,
+                "MB/s": r["decoded"] / MB / seconds if seconds else None}[unit]
 
     def columns(unit, factors, digits=0):
         out = []
@@ -248,6 +255,8 @@ def report(items, readers, each, swift):
               ("Python read ms", lambda r: cell(1000 * r["py_read"]))]
     lines = []
     for title, cols in (("Wall time, median ms (rows of several inputs: the sum)", columns("ms", True)),
+                        ("CPU time, user + system, median ms (rows of several inputs: the sum)",
+                         columns("CPU ms", True)),
                         ("Decode throughput, decoded voxel MB per second", columns("MB/s", False, 1)),
                         ("Peak RSS, MiB (rows of several inputs: the largest)", columns("MiB", True) + python)):
         cols = head + cols
@@ -315,7 +324,7 @@ def main():
                 kind = "contents" if item["kind"] == "scene" else item["kind"]
                 cmd = [args.swift, kind, "read"] + item["swift"]
                 item["result"]["Swift"] = measure(cmd, args.runs, args.timeout, limit) if item["swift"] else (
-                    None, 0, None)
+                    None, 0, None, None)
             for name, command in readers:
                 item["result"][name] = measure(command + [item["kind"], item["path"]], args.runs, args.timeout, limit)
             print("[%d/%d] %s %s: %s" % (k + 1, len(todo), item["cls"], item["label"], ", ".join(
