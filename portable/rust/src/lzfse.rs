@@ -130,6 +130,7 @@ fn grow(out: &[u8], n: usize, limit: usize) -> Result<()> {
 }
 
 struct Header {
+    n_raw_bytes: u32,
     n_literals: u32,
     n_matches: u32,
     n_literal_payload_bytes: u32,
@@ -176,6 +177,7 @@ fn v2_header(src: &[u8], at: usize) -> Result<(Header, usize)> {
         .get(at + V2_FIXED_SIZE..at.saturating_add(size))
         .ok_or_else(|| bad("truncated LZFSE header"))?;
     let mut h = Header {
+        n_raw_bytes: u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
         n_literals: field(v0, 0, 20),
         n_literal_payload_bytes: field(v0, 20, 20),
         n_matches: field(v0, 40, 20),
@@ -229,6 +231,7 @@ fn v1_header(src: &[u8], at: usize) -> Result<(Header, usize)> {
     }
     Ok((
         Header {
+            n_raw_bytes: u32_le(4),
             n_literals: u32_le(12),
             n_matches: u32_le(16),
             n_literal_payload_bytes: u32_le(20),
@@ -434,10 +437,12 @@ fn fse_block(
     let (mut l_state, mut m_state, mut d_state) = (h.l_state, h.m_state, h.d_state);
     let mut d: i32 = -1;
     let mut lit = 0usize;
+    let decoded = (h.n_literals as usize).div_ceil(4) * 4;
+    let block_start = out.len();
     for _ in 0..h.n_matches {
         s.flush(src, 0)?;
         let l = decode_value(&mut l_state, &l_decoder, &mut s)? as usize;
-        if lit + l >= literals.len() {
+        if lit + l > decoded {
             return Err(bad("LZFSE literal overrun"));
         }
         let m = decode_value(&mut m_state, &m_decoder, &mut s)? as usize;
@@ -452,6 +457,9 @@ fn fse_block(
         out.extend_from_slice(&literals[lit..lit + l]);
         lit += l;
         copy_match(out, d as usize, m);
+    }
+    if out.len() - block_start != h.n_raw_bytes as usize {
+        return Err(bad("LZFSE block size differs from its header"));
     }
     Ok(lmd_end)
 }
@@ -560,6 +568,20 @@ mod tests {
         assert!(decode(&stream, 5).is_err());
         for n in 0..used {
             assert!(decode(&stream[..n], 100).is_err());
+        }
+    }
+
+    #[test]
+    fn lzfse_blocks_produce_exactly_their_declared_size() {
+        let stream = include_bytes!("../../../interop/vectors/contents-metadata.original.vmaxb");
+        assert_eq!(&stream[..4], b"bvx2");
+        let raw = u32::from_le_bytes([stream[4], stream[5], stream[6], stream[7]]);
+        let (out, _) = decode(stream, 1 << 30).unwrap();
+        assert_eq!(out.len(), raw as usize);
+        for declared in [raw - 1, raw + 1] {
+            let mut changed = stream.to_vec();
+            changed[4..8].copy_from_slice(&declared.to_le_bytes());
+            assert!(decode(&changed, 1 << 30).is_err());
         }
     }
 }
