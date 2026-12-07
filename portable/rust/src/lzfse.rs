@@ -284,7 +284,12 @@ impl BitStream {
             return Err(bad("LZFSE bit stream out of range"));
         }
         self.at -= nbytes;
-        self.accum = (self.accum << nbits) | le(&src[self.at..self.at + nbytes]);
+        // `new` consumed at least seven bytes above `at`, so eight are there.
+        let word = src[self.at..].first_chunk::<8>().map_or_else(
+            || le(&src[self.at..self.at + nbytes]),
+            |w| u64::from_le_bytes(*w),
+        );
+        self.accum = (self.accum << nbits) | (word & ((1 << nbits) - 1));
         self.bits += nbits;
         Ok(())
     }
@@ -467,14 +472,14 @@ fn fse_block(
     Ok(lmd_end)
 }
 
-fn copy_match(out: &mut Vec<u8>, distance: usize, length: usize) {
+/// Everything from `from` on repeats with period `distance`, so each pass can
+/// copy all of it.
+fn copy_match(out: &mut Vec<u8>, distance: usize, mut length: usize) {
     let from = out.len() - distance;
-    if distance >= length {
-        out.extend_from_within(from..from + length);
-    } else {
-        for i in 0..length {
-            out.push(out[from + i]);
-        }
+    while length > 0 {
+        let n = length.min(out.len() - from);
+        out.extend_from_within(from..from + n);
+        length -= n;
     }
 }
 

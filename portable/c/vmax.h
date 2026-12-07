@@ -1004,12 +1004,11 @@ static int vmax_fse_init(vmax_fse_in *s, int n, const uint8_t *base, size_t *pos
 
 static int vmax_fse_flush(vmax_fse_in *s, const uint8_t *base, size_t *pos, size_t lower) {
     int nbits = (63 - s->bits) & -8;
-    size_t nbytes = (size_t)nbits >> 3, i;
-    uint64_t incoming = 0;
+    size_t nbytes = (size_t)nbits >> 3;
     if (*pos < lower || *pos - lower < nbytes) return 0;
     *pos -= nbytes;
-    for (i = nbytes; i-- > 0;) incoming = incoming << 8 | base[*pos + i];
-    if (nbits) s->accum = s->accum << nbits | incoming;
+    /* The eight bytes stay inside the stream: vmax_fse_init consumed at least seven above *pos. */
+    if (nbits) s->accum = s->accum << nbits | (vmax_le64(base + *pos) & ((UINT64_C(1) << nbits) - 1));
     s->bits += nbits;
     return 1;
 }
@@ -1138,6 +1137,12 @@ static const char *vmax_lzfse_v1_header(const uint8_t *p, size_t avail, vmax_lzf
     return NULL;
 }
 
+/* M bytes from D back, as a byte-by-byte copy makes them: each pass doubles the repeating span. */
+static void vmax_match(uint8_t *p, size_t D, size_t M) {
+    for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
+    memcpy(p, p - D, M);
+}
+
 static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vmax_lzfse_header *h,
                                     vmax_lzfse_state *s, vmax_buf *out) {
     size_t lit_end, lit_pos, lmd_start, lmd_pos, used = 0, start = out->n, i;
@@ -1185,7 +1190,7 @@ static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vma
     d_state = h->d_state;
     for (i = 0; i < h->n_matches; ++i) {
         int32_t L, M, new_d;
-        size_t k, produced;
+        size_t produced;
         if (!vmax_fse_flush(&in, src, &lmd_pos, lmd_start)) return "invalid LZFSE match stream";
         L = vmax_fse_value(&l_state, s->l_table, &in);
         M = vmax_fse_value(&m_state, s->m_table, &in);
@@ -1199,7 +1204,8 @@ static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vma
         memcpy(out->p + out->n, s->literals + used, (size_t)L);
         used += (size_t)L;
         out->n += (size_t)L;
-        for (k = 0; k < (size_t)M; ++k, ++out->n) out->p[out->n] = out->p[out->n - (size_t)D];
+        vmax_match(out->p + out->n, (size_t)D, (size_t)M);
+        out->n += (size_t)M;
     }
     if (out->n - start != h->n_raw) return "LZFSE block shorter than declared";
     return NULL;
@@ -1212,7 +1218,7 @@ static const char *vmax_lzvn(const uint8_t *src, size_t n, vmax_buf *out, size_t
     end = out->n + size;
     for (;;) {
         unsigned op;
-        size_t opc_len = 1, L = 0, M = 0, k;
+        size_t opc_len = 1, L = 0, M = 0;
         int literal_only = 0;
         if (i >= n) return "LZVN stream without end marker";
         op = src[i];
@@ -1267,7 +1273,8 @@ static const char *vmax_lzvn(const uint8_t *src, size_t n, vmax_buf *out, size_t
         if (literal_only) continue;
         if (!D || D > out->n) return "LZVN match distance outside the output";
         if (M > end - out->n) return "LZVN block larger than declared";
-        for (k = 0; k < M; ++k, ++out->n) out->p[out->n] = out->p[out->n - D];
+        vmax_match(out->p + out->n, D, M);
+        out->n += M;
     }
 }
 
@@ -2421,9 +2428,9 @@ static const char *vmax_decompress(vmax_ctx *c, const uint8_t *src, size_t n, ui
         return vmax_lz4(src, n, p, (size_t)raw);
     } else {
         vmax_buf b = {0, 0, 0};
-#ifdef VMAX_APPLE_COMPRESSION
         if (!(b.p = (uint8_t *)malloc((size_t)raw + 1))) return "out of memory";
         b.cap = (size_t)raw + 1;
+#ifdef VMAX_APPLE_COMPRESSION
         if ((b.n = compression_decode_buffer(b.p, b.cap, src, n, NULL, COMPRESSION_LZFSE)) == raw)
             return vmax_keep(c, &b, out, out_n);
         b.n = 0;
