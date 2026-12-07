@@ -37,7 +37,7 @@ pub enum Voxels {
     Empty { first: u16 },
     /// Interleaved layer and colour bytes for local indexes `first..`,
     /// shared between snapshots that use the same stored bytes.
-    Span { first: u16, bytes: Arc<[u8]> },
+    Span { first: u16, bytes: plist::Bytes },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,7 +139,7 @@ pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
         let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
         return snapshots(records, &runs);
     }
-    let root = plist::parse_array(&v1_plist(bytes)?)?;
+    let root = plist::parse_array(&Arc::new(v1_plist(bytes)?))?;
     let entries = root
         .as_array()
         .ok_or_else(|| bad("snapshot history is not an array"))?;
@@ -979,17 +979,17 @@ fn pair_runs(input: &[u8], out: &mut [[u8; 2]]) -> Option<()> {
     (used == out.len()).then_some(())
 }
 
-fn voxel_pairs(mode: u8, packed: &[u8], count: usize, occupied: usize) -> Option<Arc<[u8]>> {
+fn voxel_pairs(mode: u8, packed: &[u8], count: usize, occupied: usize) -> Option<plist::Bytes> {
     if mode == 4 {
-        return Some(Arc::from(packed));
+        return Some(packed.to_vec().into());
     }
-    let mut pairs: Arc<[u8]> = std::iter::repeat_n(0, 2 * count).collect();
-    let out = Arc::make_mut(&mut pairs).as_chunks_mut::<2>().0;
+    let mut pairs = vec![0u8; 2 * count];
+    let out = pairs.as_chunks_mut::<2>().0;
     match mode {
         5 => pair_runs(packed, out),
         _ => unpack(packed, occupied, out),
     }
-    .map(|()| pairs)
+    .map(|()| pairs.into())
 }
 
 struct Blob {
@@ -1402,9 +1402,9 @@ fn v1_voxels(s: &Value, st: &Value, snapshot_type: i64) -> Option<Voxels> {
     } else {
         mx - mn + 1
     };
-    let ds: Arc<[u8]> = match s.get("ds") {
-        Some(Value::Data(d)) => Arc::from(&d[..]),
-        _ => Arc::from([]),
+    let ds = match s.get("ds") {
+        Some(Value::Data(d)) => d.clone(),
+        _ => Vec::new().into(),
     };
     if !ds.len().is_multiple_of(2) || (ds.len() / 2) as i64 != expected {
         return None;
@@ -1618,7 +1618,7 @@ mod tests {
             s[0].voxels,
             Voxels::Span {
                 first: 0,
-                bytes: Arc::from([2, 9])
+                bytes: vec![2, 9].into()
             }
         );
         let mut damaged = bytes.clone();
@@ -1856,7 +1856,7 @@ mod tests {
         }
         sidx.extend([0; 27]);
         let s = read_history(&history(&[(SDAT, &[0; 4], None), (SIDX, &sidx, None)])).unwrap();
-        let spans: Vec<&Arc<[u8]>> = s
+        let spans: Vec<&plist::Bytes> = s
             .iter()
             .filter_map(|s| match &s.voxels {
                 Voxels::Span { bytes, .. } => Some(bytes),
@@ -1864,7 +1864,7 @@ mod tests {
             })
             .collect();
         assert_eq!(spans.len(), 3);
-        assert!(spans.iter().all(|b| Arc::ptr_eq(b, spans[0])));
+        assert!(spans.iter().all(|b| b.as_ptr() == spans[0].as_ptr()));
     }
 
     #[test]

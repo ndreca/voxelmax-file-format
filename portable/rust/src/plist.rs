@@ -195,10 +195,10 @@ pub fn parse_shared(bytes: &Arc<Vec<u8>>) -> Result<Value> {
     parser.object(top, 0)
 }
 
-/// [`parse`] for a property list whose top object must be an array, refused
-/// before anything is decoded when it is not.
-pub fn parse_array(bytes: &[u8]) -> Result<Value> {
-    let (mut parser, top) = parser(bytes, None)?;
+/// [`parse_shared`] for a property list whose top object must be an array,
+/// refused before anything is decoded when it is not.
+pub fn parse_array(bytes: &Arc<Vec<u8>>) -> Result<Value> {
+    let (mut parser, top) = parser(bytes, Some(bytes))?;
     let at = parser.offsets[top];
     if usize::try_from(at)
         .ok()
@@ -459,9 +459,9 @@ mod tests {
         for n in 0..bytes.len() {
             let _ = parse(&bytes[..n]);
         }
-        assert!(parse_array(&bytes).is_err());
+        assert!(parse_array(&Arc::new(bytes)).is_err());
         assert_eq!(
-            parse_array(&plist(&[&[0xa1, 1], &[0x09]], 0)).unwrap(),
+            parse_array(&Arc::new(plist(&[&[0xa1, 1], &[0x09]], 0))).unwrap(),
             Value::Array(vec![Value::Bool(true)])
         );
     }
