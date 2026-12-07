@@ -3317,11 +3317,27 @@ const char *vmax_object_voxels(const vmax_object *o, int (*each)(void *context, 
 
 typedef struct { vmax_sha256 sha; size_t count; } vmax_geometry_hash;
 
+static char *vmax_put_decimal(char *p, int64_t value, char end) {
+    char digits[20];
+    uint64_t u = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+    size_t n = 0;
+    if (value < 0) *p++ = '-';
+    do digits[n++] = (char)('0' + u % 10);
+    while (u /= 10);
+    while (n) *p++ = digits[--n];
+    *p++ = end;
+    return p;
+}
+
 static int vmax_hash_voxel(void *context, const vmax_voxel *v) {
     vmax_geometry_hash *g = (vmax_geometry_hash *)context;
-    char line[96];
-    int n = snprintf(line, sizeof line, "%lld %lld %lld %u %u\n", (long long)v->x, (long long)v->y, (long long)v->z, v->layer, v->colour);
-    vmax_sha256_add(&g->sha, line, (size_t)n);
+    char line[96], *p = line;
+    p = vmax_put_decimal(p, v->x, ' ');
+    p = vmax_put_decimal(p, v->y, ' ');
+    p = vmax_put_decimal(p, v->z, ' ');
+    p = vmax_put_decimal(p, v->layer, ' ');
+    p = vmax_put_decimal(p, v->colour, '\n');
+    vmax_sha256_add(&g->sha, line, (size_t)(p - line));
     ++g->count;
     return 0;
 }
