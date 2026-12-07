@@ -329,6 +329,22 @@ static void test_wide_integers(void) {
     vmax_owner_free(a);
 }
 
+/* A plist date is not a number: an id field falls back to its default, a stats integer is an error
+ * (V1Snapshot.swift, V1SnapshotStats.swift). */
+static void test_dates(void) {
+    static plist p;
+    vmax_arena *a = vmax_arena_new();
+    vmax_value *date;
+    int64_t out;
+    p.n = p.count = 0;
+    add(&p, "\x33\x41\xC0\0\0\0\0\0\0", 9);
+    finish(&p);
+    CHECK(!vmax_bplist_parse(p.b, p.n, a, &date) && date->type == VMAX_DATE);
+    CHECK(vmax_number_or(date, 0) == 0 && vmax_number_or(date, -1) == -1);
+    CHECK(same(vmax_stats_int(date, &out), "invalid snapshot statistic integer"));
+    vmax_owner_free(a);
+}
+
 /* NSNumber.intValue for a real: truncate toward zero, saturate, NaN is 0. */
 static void test_int_value(void) {
     double inf = 1e308, in[7];
@@ -714,6 +730,7 @@ int main(void) {
     test_snapshot_budget();
     test_wide_integers();
     test_int_value();
+    test_dates();
     test_metadata_stream();
     test_lzfse_block_size();
     test_scenes();
