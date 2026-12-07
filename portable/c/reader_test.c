@@ -586,6 +586,27 @@ static void test_unsized_budget(void) {
     vmax_owner_free(c.a);
 }
 
+/* A declared record size past the scene budget left fails the object before anything inflates. */
+static void test_declared_budget(void) {
+    static const char json[] = "{\"data\":\"contents-many.compact.vmaxb\"}";
+    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET};
+    vmax_source src;
+    vmax_scene_object o;
+    vmax_value *root;
+    void *owner = NULL;
+    memset(&src, 0, sizeof src);
+    memset(&o, 0, sizeof o);
+    src.dir = "interop/vectors";
+    c.a = vmax_arena_new();
+    CHECK(!vmax_json_read((const uint8_t *)json, strlen(json), &root, &owner));
+    o.json = root;
+    CHECK(same(vmax_scene_contents(&c, &src, &o), "scene data inflates past 1 GiB"));
+    CHECK(o.contents_state == VMAX_CONTENTS_ERROR && same(o.contents_error, "scene data inflates past 1 GiB"));
+    vmax_object_free(&o.contents);
+    vmax_owner_free(owner);
+    vmax_owner_free(c.a);
+}
+
 /* Objects naming one file share its decode; entry names without the UTF-8 flag are CP437. */
 static void test_shared_files(void) {
     static plist p;
@@ -759,6 +780,7 @@ int main(void) {
     test_central_directory();
     test_scene_budget();
     test_unsized_budget();
+    test_declared_budget();
     test_shared_files();
     test_special_files();
     test_original();

@@ -2119,7 +2119,7 @@ static const char *vmax_push_rec(vmax_recs *l, uint32_t type, const uint8_t *p, 
 }
 
 /* Checked as each record is framed, before anything inflates: at most one META, SIDX and mask record, SDAT runs of
- * 1 byte to 1 MiB, and at most 1 GiB declared across the compressed records. */
+ * 1 byte to 1 MiB, at most 1 GiB declared across the compressed records, and no more than the scene budget left. */
 static const char *vmax_gate_check(vmax_ctx *c, unsigned *seen, uint32_t type, uint64_t raw, int inflated) {
     unsigned bit = type == VMAX_4CC("META") ? 1 : type == VMAX_4CC("SIDX") ? 2 : type == VMAX_4CC("SDAT") ? 0 : 4;
     if (!bit && (!raw || raw > (1u << 20))) return "invalid snapshot run length";
@@ -2128,7 +2128,7 @@ static const char *vmax_gate_check(vmax_ctx *c, unsigned *seen, uint32_t type, u
     if (!inflated) return NULL;
     if (raw > VMAX_LIMIT - c->inflated) return "records inflate past 1 GiB";
     c->inflated += raw;
-    return NULL;
+    return c->inflated > c->room ? "scene data inflates past 1 GiB" : NULL;
 }
 
 /* SDAT and mask records stay compressed until a snapshot needs them. */
