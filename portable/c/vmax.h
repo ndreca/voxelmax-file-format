@@ -417,25 +417,36 @@ static void vmax_sha256_block(vmax_sha256 *s, const uint8_t *p) {
         0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-    uint32_t w[64], v[8];
+    uint32_t w[64], a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4], f = s->h[5], g = s->h[6],
+                    h = s->h[7];
     unsigned i;
-    for (i = 0; i < 16; ++i) w[i] = (uint32_t)vmax_be(p + 4 * i, 4);
+    for (i = 0; i < 16; ++i)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
     for (i = 16; i < 64; ++i) {
         uint32_t s0 = vmax_ror(w[i - 15], 7) ^ vmax_ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
         uint32_t s1 = vmax_ror(w[i - 2], 17) ^ vmax_ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    memcpy(v, s->h, sizeof v);
     for (i = 0; i < 64; ++i) {
-        uint32_t t1 = v[7] + (vmax_ror(v[4], 6) ^ vmax_ror(v[4], 11) ^ vmax_ror(v[4], 25)) +
-                      ((v[4] & v[5]) ^ (~v[4] & v[6])) + k[i] + w[i];
-        uint32_t t2 = (vmax_ror(v[0], 2) ^ vmax_ror(v[0], 13) ^ vmax_ror(v[0], 22)) +
-                      ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
-        memmove(v + 1, v, 7 * sizeof v[0]);
-        v[4] += t1;
-        v[0] = t1 + t2;
+        uint32_t t1 = h + (vmax_ror(e, 6) ^ vmax_ror(e, 11) ^ vmax_ror(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+        uint32_t t2 = (vmax_ror(a, 2) ^ vmax_ror(a, 13) ^ vmax_ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
     }
-    for (i = 0; i < 8; ++i) s->h[i] += v[i];
+    s->h[0] += a;
+    s->h[1] += b;
+    s->h[2] += c;
+    s->h[3] += d;
+    s->h[4] += e;
+    s->h[5] += f;
+    s->h[6] += g;
+    s->h[7] += h;
 }
 
 static void vmax_sha256_init(vmax_sha256 *s) {
