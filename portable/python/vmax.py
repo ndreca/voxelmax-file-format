@@ -1047,7 +1047,8 @@ class Stats:
 @dataclass
 class Snapshot:
     """One chunk snapshot. `voxels` is None (absent), b"" (present, empty) or interleaved layer/colour pairs. In
-    original-encoding files `voxels`, `occupied` and `deselected` are views of the property list (see DATA)."""
+    original and plist files `voxels`, `occupied` and `deselected` are views of the property list (see DATA), and
+    data values in object metadata are views in every encoding."""
     session: int
     chunk: int
     type: int
@@ -1720,7 +1721,9 @@ def _has_uid(v):
 
 @dataclass
 class ObjectContents:
-    """Decoded object contents or a saved selection (contents{N}.vmaxb, contents{N}.selection.vmaxb)."""
+    """Decoded object contents or a saved selection (contents{N}.vmaxb, contents{N}.selection.vmaxb).
+    `metadata_bytes` can be the decompressed property list as a bytearray that the data values in `metadata` and
+    `snapshots` view. vmax never changes it; copy it with bytes() before changing it, or the views change too."""
     encoding: str
     metadata: Dict[str, Any]
     metadata_bytes: bytes
