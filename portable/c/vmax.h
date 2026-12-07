@@ -2886,7 +2886,7 @@ static const char *vmax_expand(vmax_ctx *c, vmax_rec *run, vmax_blob *b) {
     if (b->mode == 4) out = (uint8_t *)packed;
     else {
         if ((error = vmax_spend(c, b->count, 2))) return error;
-        if (!(out = (uint8_t *)vmax_alloc(c->a, 2 * (size_t)b->count))) return "out of memory";
+        if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
         error = b->mode == 5 ? vmax_pair_runs(packed, b->length, out, b->count)
                              : vmax_unpack(packed, b->length, b->count, b->occupied, out);
         if (error) return error;
