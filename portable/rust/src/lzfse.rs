@@ -277,6 +277,7 @@ impl BitStream {
         })
     }
 
+    #[inline(always)]
     fn flush(&mut self, src: &[u8], lower: usize) -> Result<()> {
         let nbits = (63 - self.bits) & !7;
         let nbytes = (nbits >> 3) as usize;
@@ -294,6 +295,7 @@ impl BitStream {
         Ok(())
     }
 
+    #[inline(always)]
     fn pull(&mut self, n: u32) -> Result<u64> {
         if n > self.bits {
             return Err(bad("LZFSE bit stream underflow"));
@@ -374,6 +376,7 @@ fn value_table(states: usize, freq: &[u16], extra: &[u8], base: &[i32]) -> Vec<V
     table
 }
 
+#[inline(always)]
 fn decode_literal(state: &mut u16, table: &[Entry], s: &mut BitStream) -> Result<u8> {
     let e = *table
         .get(usize::from(*state))
@@ -382,6 +385,7 @@ fn decode_literal(state: &mut u16, table: &[Entry], s: &mut BitStream) -> Result
     Ok(e.symbol)
 }
 
+#[inline(always)]
 fn decode_value(state: &mut u16, table: &[ValueEntry], s: &mut BitStream) -> Result<i32> {
     let e = *table
         .get(usize::from(*state))
@@ -462,9 +466,24 @@ fn fse_block(
             return Err(bad("LZFSE match distance out of range"));
         }
         grow(out, l + m, limit)?;
-        out.extend_from_slice(&literals[lit..lit + l]);
+        out.reserve(l + m + 16);
+        let at = out.len();
+        if l <= 16 {
+            out.extend_from_slice(&literals[lit..lit + 16]);
+            out.truncate(at + l);
+        } else {
+            out.extend_from_slice(&literals[lit..lit + l]);
+        }
         lit += l;
-        copy_match(out, d as usize, m)?;
+        let d = d as usize;
+        if d >= 16 && m <= 16 {
+            let from = out.len() - d;
+            let chunk: [u8; 16] = out[from..from + 16].try_into().unwrap_or_default();
+            out.extend_from_slice(&chunk);
+            out.truncate(at + l + m);
+        } else {
+            copy_match(out, d, m)?;
+        }
     }
     if out.len() - block_start != h.n_raw_bytes as usize {
         return Err(bad("LZFSE block size differs from its header"));
@@ -647,7 +666,9 @@ impl Bits {
 
     fn flush(&mut self, out: &mut Vec<u8>) {
         let n = self.count >> 3;
-        out.extend_from_slice(&self.accum.to_le_bytes()[..n as usize]);
+        let end = out.len() + n as usize;
+        out.extend_from_slice(&self.accum.to_le_bytes());
+        out.truncate(end);
         self.accum = if n == 8 { 0 } else { self.accum >> (8 * n) };
         self.count -= 8 * n;
     }
@@ -982,10 +1003,14 @@ impl<'a> Encoder<'a> {
                 if pos >= self.literal {
                     let (mut best, mut best_ref) = (0, 0);
                     let limit = fill - pos - 8;
+                    let oldest = pos as i32 - D_MAX;
+                    let mut mask = 0u32;
                     for k in 0..4 {
-                        if row.value[k] != x || row.pos[k] + D_MAX < pos as i32 {
-                            continue;
-                        }
+                        mask |= u32::from(row.value[k] == x && row.pos[k] >= oldest) << k;
+                    }
+                    while mask != 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
                         let r = row.pos[k] as usize;
                         let mut length = 4;
                         while length < limit {

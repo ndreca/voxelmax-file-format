@@ -91,14 +91,17 @@ pub fn stream(codec: u8, stored: &[u8], limit: usize) -> Result<Vec<u8>> {
     }
 }
 
+#[inline]
 pub(crate) fn load32(src: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]])
 }
 
+#[inline]
 pub(crate) fn load64(src: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(src[at..at + 8].try_into().unwrap_or_default())
 }
 
+#[inline]
 pub(crate) fn common(src: &[u8], a: usize, b: usize, max: usize) -> usize {
     let mut n = 0;
     while n + 8 <= max {
