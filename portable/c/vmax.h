@@ -232,7 +232,7 @@ typedef struct {
 } vmax_scene_object;
 typedef struct {
     const vmax_value *json;        /* scene.json */
-    int64_t version;               /* INT64_MIN or INT64_MAX when v lies beyond */
+    int64_t version;
     size_t object_count, group_count;
     vmax_scene_object *objects;
     const vmax_value *groups;      /* group_count dictionaries, each with an "id" string */
@@ -1091,7 +1091,7 @@ static int vmax_key_cmp(const void *a, const void *b) {
     return x->index < y->index ? -1 : x->index > y->index;
 }
 
-/* Keep one entry per string key: the first (plist) or the last (JSON). */
+/* JSON keeps the last of a repeated key; a property list may not repeat one. */
 static const char *vmax_dedupe_keys(vmax_value *dict, int keep_last) {
     vmax_key_ref *refs;
     uint8_t *drop;
@@ -1111,8 +1111,13 @@ static const char *vmax_dedupe_keys(vmax_value *dict, int keep_last) {
     }
     qsort(refs, dict->n, sizeof *refs, vmax_key_cmp);
     for (i = 1; i < dict->n; ++i) {
-        if (refs[i].n == refs[i - 1].n && (!refs[i].n || !memcmp(refs[i].s, refs[i - 1].s, refs[i].n)))
-            drop[keep_last ? refs[i - 1].index : refs[i].index] = 1;
+        if (refs[i].n != refs[i - 1].n || (refs[i].n && memcmp(refs[i].s, refs[i - 1].s, refs[i].n))) continue;
+        if (!keep_last) {
+            free(refs);
+            free(drop);
+            return "property list dictionary repeats a key";
+        }
+        drop[refs[i - 1].index] = 1;
     }
     for (i = 0; i < dict->n; ++i) {
         if (drop[i]) continue;
@@ -1128,8 +1133,9 @@ static const char *vmax_dedupe_keys(vmax_value *dict, int keep_last) {
 
 /* Binary property lists (Apple bplist00) */
 
-/* Every decoded object is kept by index. size counts the values of its expanded tree, height its depth below it. */
-typedef struct { const vmax_value *v; uint64_t size; int height; unsigned char state; } vmax_bplist_memo;
+/* Every decoded object is kept by index. size counts the values of its expanded tree, bytes the stored bytes of its
+ * strings and data, height its depth below it. */
+typedef struct { const vmax_value *v; uint64_t size, bytes; int height; unsigned char state; } vmax_bplist_memo;
 
 typedef struct {
     const uint8_t *p;
@@ -1192,7 +1198,7 @@ static const char *vmax_bplist_object(vmax_bplist *b, uint64_t ref, vmax_value *
     error = vmax_bplist_scalar(b, ref, v);
     if (error == vmax_bplist_collection) {
         size_t at, i;
-        uint64_t count, refs, size = 1;
+        uint64_t count, refs, size = 1, bytes = 0, byte_budget = 64 * (uint64_t)b->n + (UINT64_C(64) << 20);
         unsigned lo, hi;
         int height = -1;
         at = (size_t)vmax_be(b->p + b->table + ref * b->offset_size, b->offset_size);
@@ -1217,12 +1223,15 @@ static const char *vmax_bplist_object(vmax_bplist *b, uint64_t ref, vmax_value *
                 error = "property list dictionary key is not a string";
             if (!error) {
                 size += b->memo[child].size;
+                bytes += b->memo[child].bytes;
                 if (b->memo[child].height > height) height = b->memo[child].height;
+                if (size > b->n) error = "property list expands to more values than it has bytes";
+                else if (bytes > byte_budget) error = "property list strings and data expand past 64 times its size plus 64 MiB";
             }
         }
-        if (!error && size > b->n) error = "property list expands to more values than it has bytes";
         if (!error && hi == 13) error = vmax_dedupe_keys(v, 0);
         m->size = size;
+        m->bytes = bytes;
         m->height = height + 1;
     } else m->size = 1;
     if (error) return error;
@@ -1298,6 +1307,7 @@ static const char *vmax_bplist_scalar(vmax_bplist *b, uint64_t ref, vmax_value *
     }
     if ((error = vmax_bplist_count(b, &at, lo, &count))) return error;
     avail = (size_t)b->table - at;
+    b->memo[ref].bytes = hi == 6 ? 2 * count : count;
     if (hi == 4) {
         if (count > avail) return "truncated property list";
         v->type = VMAX_DATA;
@@ -1306,20 +1316,12 @@ static const char *vmax_bplist_scalar(vmax_bplist *b, uint64_t ref, vmax_value *
         return NULL;
     }
     if (hi == 5) {
-        size_t extra = 0;
-        uint8_t *out;
         if (count > avail) return "truncated property list";
+        for (i = 0; i < count; ++i)
+            if (b->p[at + i] >= 0x80) return "property list ASCII string holds a byte above 0x7F";
         v->type = VMAX_STRING;
+        v->s = b->p + at;
         v->n = (size_t)count;
-        for (i = 0; i < v->n; ++i) extra += b->p[at + i] >> 7;
-        if (!extra) {
-            v->s = b->p + at;
-            return NULL;
-        }
-        if (!(out = (uint8_t *)vmax_alloc(b->arena, v->n + extra))) return "out of memory";
-        v->s = out;
-        for (i = 0; i < v->n; ++i) out += vmax_utf8_put(out, b->p[at + i]);
-        v->n += extra;
         return NULL;
     }
     if (hi == 6) {
@@ -2096,11 +2098,30 @@ static const char *vmax_push_rec(vmax_recs *l, uint32_t type, const uint8_t *p, 
     return NULL;
 }
 
-static const char *vmax_push_run(vmax_recs *l, const uint8_t *stored, size_t stored_n, uint64_t raw, unsigned codec) {
+typedef struct { unsigned seen; uint64_t total; } vmax_gate;
+
+/* Checked as each record is framed, before anything inflates: at most one META, SIDX and mask record, SDAT runs of
+ * 1 byte to 1 MiB, and at most 1 GiB declared across the compressed records. */
+static const char *vmax_gate_check(vmax_gate *g, uint32_t type, uint64_t raw, int inflated) {
+    unsigned bit = type == VMAX_4CC("META") ? 1 : type == VMAX_4CC("SIDX") ? 2 : type == VMAX_4CC("SDAT") ? 0 : 4;
+    if (!bit && (!raw || raw > (1u << 20))) return "invalid snapshot run length";
+    if (g->seen & bit) return "duplicate record";
+    g->seen |= bit;
+    if (inflated && (g->total += raw) > VMAX_LIMIT) return "records inflate past 1 GiB";
+    return NULL;
+}
+
+/* SDAT and mask records stay compressed until a snapshot needs them. */
+static const char *vmax_add_record(vmax_ctx *c, vmax_recs *l, uint32_t type, const uint8_t *stored, size_t stored_n,
+                                   uint64_t raw, unsigned codec) {
+    const uint8_t *payload;
+    size_t size;
     const char *error;
-    if (!raw || raw > (1u << 20)) return "invalid snapshot run length";
-    if ((error = vmax_push_rec(l, VMAX_4CC("SDAT"), codec == VMAX_RAW && stored_n == raw ? stored : NULL, (size_t)raw)))
-        return error;
+    if (type != VMAX_4CC("SDAT") && type != VMAX_4CC("MASK") && type != VMAX_4CC("SMSK")) {
+        if ((error = vmax_decompress(c, stored, stored_n, raw, codec, &payload, &size))) return error;
+        return vmax_push_rec(l, type, payload, size);
+    }
+    if ((error = vmax_push_rec(l, type, codec == VMAX_RAW && stored_n == raw ? stored : NULL, (size_t)raw))) return error;
     l->r[l->n - 1].stored = stored;
     l->r[l->n - 1].stored_n = stored_n;
     l->r[l->n - 1].codec = codec;
@@ -2111,27 +2132,24 @@ static const char *vmax_compact(vmax_ctx *c, const uint8_t *d, size_t n, unsigne
     static const char names[6][5] = {"NONE", "META", "SIDX", "SDAT", "SMSK", "MASK"};
     size_t at = 0;
     vmax_record r;
+    vmax_gate gate = {0, 0};
     if ((unsigned)(d[4] >> 6) != kind) return "object file of the other kind";
     do {
-        const uint8_t *payload = NULL;
-        size_t size = 0;
+        const uint8_t *payload;
+        size_t size;
+        uint32_t type;
         const char *error;
         if (!vmax_next(d, n, &at, &r)) return "malformed compact record";
         if (r.type == VMAX_NONE) continue;
-        if (r.type == VMAX_SDAT) {
-            if ((error = vmax_push_run(out, r.stored, r.size, r.decoded_size, r.codec))) return error;
-            continue;
-        }
-        if (r.codec == VMAX_RAW) {
-            payload = r.stored;
-            size = r.size;
-        } else if (r.decoded_size == VMAX_UNKNOWN_SIZE) {
+        type = VMAX_4CC(names[r.type]);
+        if (r.decoded_size == VMAX_UNKNOWN_SIZE) {
             if (r.size < 8) return "short metadata stream";
-            error = vmax_inflate_lzfse(c, r.stored, r.size, VMAX_LIMIT, 1, &payload, &size);
-            if (error) return error;
-        } else if ((error = vmax_decompress(c, r.stored, r.size, r.decoded_size, r.codec, &payload, &size)))
+            if ((error = vmax_inflate_lzfse(c, r.stored, r.size, (size_t)(VMAX_LIMIT - gate.total), 1, &payload, &size)) ||
+                (error = vmax_gate_check(&gate, type, size, 1)) || (error = vmax_push_rec(out, type, payload, size)))
+                return error;
+        } else if ((error = vmax_gate_check(&gate, type, r.decoded_size, r.codec != VMAX_RAW)) ||
+                   (error = vmax_add_record(c, out, type, r.stored, r.size, r.decoded_size, r.codec)))
             return error;
-        if ((error = vmax_push_rec(out, VMAX_4CC(names[r.type]), payload, size))) return error;
     } while (r.more);
     return NULL;
 }
@@ -2145,6 +2163,7 @@ static int vmax_known(uint32_t type, unsigned kind) {
 static const char *vmax_fixed(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kind, vmax_recs *out) {
     size_t at = 32;
     uint32_t count, i;
+    vmax_gate gate = {0, 0};
     if (n < 32) return "truncated container header";
     if (vmax_le16(d + 4) > 2) return "newer container major version";
     if (!VMAX_CHECKSUM_OK(vmax_crc32c(d, 28, 0), vmax_le32(d + 28))) return "container header checksum mismatch";
@@ -2154,8 +2173,8 @@ static const char *vmax_fixed(vmax_ctx *c, const uint8_t *d, size_t n, unsigned 
     for (i = 0; i < count; ++i) {
         uint32_t type, flags, crc;
         uint64_t stored, raw;
-        const uint8_t *p, *payload;
-        size_t size, pad;
+        const uint8_t *p;
+        size_t pad;
         const char *error;
         if (n - at < 32) return "truncated record header";
         type = vmax_le32(d + at);
@@ -2171,14 +2190,11 @@ static const char *vmax_fixed(vmax_ctx *c, const uint8_t *d, size_t n, unsigned 
         if ((flags & 1) && !vmax_known(type, kind)) return "unknown critical record";
         if (!VMAX_CHECKSUM_OK(vmax_crc32c(p, (size_t)stored, 0), crc)) return "record checksum mismatch";
         if (((flags >> 8) & 0xff) > 3) return "unknown codec id";
-        if (type == VMAX_4CC("SDAT") && (!raw || raw > (1u << 20))) return "invalid snapshot run length";
         if (!(flags & 2) && raw != stored) return "record raw length differs from stored length";
-        if (type == VMAX_4CC("SDAT")) error = vmax_push_run(out, p, (size_t)stored, raw, flags & 2 ? (flags >> 8) & 0xff : VMAX_RAW);
-        else if (flags & 2) {
-            if ((error = vmax_decompress(c, p, (size_t)stored, raw, (flags >> 8) & 0xff, &payload, &size))) return error;
-            error = vmax_push_rec(out, type, payload, size);
-        } else error = vmax_push_rec(out, type, p, (size_t)stored);
-        if (error) return error;
+        if (!vmax_known(type, kind)) continue;
+        if ((error = vmax_gate_check(&gate, type, raw, flags & 2)) ||
+            (error = vmax_add_record(c, out, type, p, (size_t)stored, raw, flags & 2 ? (flags >> 8) & 0xff : VMAX_RAW)))
+            return error;
     }
     return NULL;
 }
@@ -2517,7 +2533,13 @@ static const char *vmax_runs(vmax_ctx *c, const vmax_recs *recs, vmax_object *o)
         if ((error = vmax_read_stats(&r, &o->snapshots[i].stats))) return error;
     if ((error = vmax_read_extensions(c, r.p + r.at, r.n - r.at, o->snapshots, count))) return error;
     if (n_masks > 1) return "duplicate layer mask record";
-    if (mask && (error = vmax_read_masks(c, mask, mask->type == VMAX_4CC("MASK"), o->snapshots, count))) return error;
+    if (mask) {
+        vmax_rec m = *mask;
+        size_t size;
+        if (m.n > 1024 * (count + 1)) return "layer mask record larger than its snapshots need";
+        if (!m.p && (error = vmax_decompress(c, m.stored, m.stored_n, m.n, m.codec, &m.p, &size))) return error;
+        if ((error = vmax_read_masks(c, &m, m.type == VMAX_4CC("MASK"), o->snapshots, count))) return error;
+    }
     runs = (vmax_rec *)malloc((n_runs ? n_runs : 1) * sizeof *runs);
     ends = (size_t *)malloc((n_runs ? n_runs : 1) * sizeof *ends);
     blobs = (vmax_blob *)malloc((count ? count : 1) * sizeof *blobs);
@@ -4345,7 +4367,8 @@ static const char *vmax_scene_read(vmax_ctx *c, vmax_source *src, vmax_scene *s)
     groups = vmax_dict_get(root, "groups");
     if (!vmax_is(root, VMAX_DICT) || !vmax_is(version, VMAX_INT) || !vmax_is(objects, VMAX_ARRAY)) return "scene.json needs v and objects";
     if (groups && !vmax_is(groups, VMAX_ARRAY)) return "scene.json groups is not an array";
-    s->version = version->width ? (int64_t)version->u : version->s[0] == '-' ? INT64_MIN : INT64_MAX;
+    if (version->width != 8) return "scene version out of range";
+    s->version = (int64_t)version->u;
     pairs = s->version == 2 && objects->n && objects->items[0].type == VMAX_STRING;
     if (pairs) {
         if (objects->n % 2) return "version 2 objects must alternate an ID string and an object";
@@ -4667,8 +4690,8 @@ static int vmax_put_animation(vmax_buf *b, const vmax_scene *s) {
 const char *vmax_scene_summary(const vmax_scene *s, char **text, size_t *size) {
     vmax_buf b = {0, 0, 0};
     size_t i;
-    int ok = vmax_printf(&b, "scene ") && vmax_put_int_text(&b, vmax_dict_get(s->json, "v")) &&
-             vmax_printf(&b, " objects %lu groups %lu\n", (unsigned long)s->object_count, (unsigned long)s->group_count);
+    int ok = vmax_printf(&b, "scene %lld objects %lu groups %lu\n", (long long)s->version, (unsigned long)s->object_count,
+                         (unsigned long)s->group_count);
     *text = NULL;
     for (i = 0; i < s->group_count && ok; ++i) {
         const vmax_value *g = &s->groups[i], *type = vmax_dict_get(g, "groupType");

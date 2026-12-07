@@ -14,7 +14,7 @@ static void put_le(uint8_t *p, uint64_t v, unsigned n) {
 }
 
 /* Binary property lists with one-byte references and two-byte offsets; object 0 is the top. */
-typedef struct { uint8_t b[16384]; size_t n, count, off[256]; } plist;
+typedef struct { uint8_t b[65536]; size_t n, count, off[256]; } plist;
 
 static void add(plist *p, const void *bytes, size_t n) {
     if (!p->n) memcpy(p->b, "bplist00", p->n = 8);
@@ -79,6 +79,21 @@ static const char *plist_chain(size_t head, size_t wrappers) {
     return parse(&p);
 }
 
+/* Objects 0..k-1 are [next, next], so the 60000-byte data at k is reached 2^k times. */
+static const char *data_chain(size_t k) {
+    static plist p;
+    static uint8_t data[4 + 60000] = {0x4F, 0x11, 0xEA, 0x60};
+    size_t i;
+    p.n = p.count = 0;
+    for (i = 0; i < k; ++i) {
+        uint8_t b[3] = {0xA2, 0, 0};
+        b[1] = b[2] = (uint8_t)(i + 1);
+        add(&p, b, 3);
+    }
+    add(&p, data, sizeof data);
+    return parse(&p);
+}
+
 static void test_plist(void) {
     static plist p;
     size_t k;
@@ -96,6 +111,28 @@ static void test_plist(void) {
     CHECK(!plist_chain(100, 0));
     CHECK(same(plist_chain(101, 0), "property list nested too deeply"));
     CHECK(!plist_chain(50, 50));
+    CHECK(!data_chain(10));
+    CHECK(same(data_chain(11), "property list strings and data expand past 64 times its size plus 64 MiB"));
+    p.n = p.count = 0;
+    add(&p, "\xD2\x01\x02\x03\x04", 5);
+    add_text(&p, "a");
+    add_text(&p, "a");
+    add(&p, "\x10\x01", 2);
+    add(&p, "\x10\x02", 2);
+    CHECK(same(parse(&p), "property list dictionary repeats a key"));
+    p.n = p.count = 0;
+    add(&p, "\xD2\x01\x02\x03\x04", 5);
+    add_text(&p, "a");
+    add_text(&p, "b");
+    add(&p, "\x10\x01", 2);
+    add(&p, "\x10\x02", 2);
+    CHECK(!parse(&p));
+    p.n = p.count = 0;
+    add(&p, "\x51\x80", 2);
+    CHECK(same(parse(&p), "property list ASCII string holds a byte above 0x7F"));
+    p.n = p.count = 0;
+    add(&p, "\x51\x41", 2);
+    CHECK(!parse(&p));
     CHECK(same(plist_chain(50, 51), "property list nested too deeply"));
 }
 
@@ -185,6 +222,15 @@ static const char *object(const uint8_t *b, size_t n, unsigned kind) {
 
 static const char *history(const uint8_t *b, size_t n) { return object(b, n, VMAX_HISTORY); }
 
+static size_t vxc_header(uint8_t *b, const char *kind, uint32_t count) {
+    memset(b, 0, 32);
+    memcpy(b, "VXC\032", 4);
+    memcpy(b + 8, kind, 4);
+    put_le(b + 24, count, 4);
+    put_le(b + 28, vmax_crc32c(b, 28, 0), 4);
+    return 32;
+}
+
 /* An implicit-length META stream must end where its record ends. */
 static void test_metadata_stream(void) {
     uint8_t b[64];
@@ -211,12 +257,18 @@ static void test_runs(void) {
                "invalid snapshot run length"));
     CHECK(same(history(b, n + compact_record(b + n, VMAX_SDAT, VMAX_LZFSE, 0, 100, "garbage!", 8)),
                "unreferenced snapshot payload"));
-    memset(b, 0, 32);
-    memcpy(b, "VXC\032", 4);
-    memcpy(b + 8, "OSNP", 4);
-    put_le(b + 24, 2, 4);
-    put_le(b + 28, vmax_crc32c(b, 28, 0), 4);
-    n = 32 + vxc_record(b + 32, "SIDX", 0, 4, "\0\0\0\0", 4);
+    CHECK(same(history(b, n + compact_record(b + n, VMAX_SIDX, VMAX_LZ4, 0, 4, "garbage!", 8)), "duplicate record"));
+    CHECK(same(history(b, n + compact_record(b + n, VMAX_MASK, VMAX_LZ4, 0, 1025, "garbage!", 8)),
+               "layer mask record larger than its snapshots need"));
+    CHECK(history(b, n + compact_record(b + n, VMAX_MASK, VMAX_LZ4, 0, 1024, "garbage!", 8)) &&
+          !same(history(b, n + compact_record(b + n, VMAX_MASK, VMAX_LZ4, 0, 1024, "garbage!", 8)),
+                "layer mask record larger than its snapshots need"));
+    n = vxc_header(b, "OBJC", 1);
+    CHECK(same(object(b, n + vxc_record(b + n, "META", 2 | VMAX_LZ4 << 8, (1u << 30) + 1, "garbage!", 8), VMAX_CONTENTS),
+               "records inflate past 1 GiB"));
+    n = vxc_header(b, "OSNP", 2);
+    n += vxc_record(b + n, "SIDX", 0, 4, "\0\0\0\0", 4);
+    CHECK(!history(b, n + vxc_record(b + n, "ABCD", 2 | VMAX_LZ4 << 8, 1000, "garbage!", 8)));
     CHECK(same(history(b, n + vxc_record(b + n, "SDAT", 2 | VMAX_LZ4 << 8, 2u << 20, "garbage!", 8)),
                "invalid snapshot run length"));
     CHECK(same(history(b, n + vxc_record(b + n, "SDAT", 2 | VMAX_LZFSE << 8, 100, "garbage!", 8)),
@@ -321,7 +373,8 @@ static void test_scenes(void) {
     CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":{}}"));
     CHECK(!scene_ok("{\"v\":1,\"objects\":[],\"groups\":[{\"id\":1}]}"));
     CHECK(!scene_ok("{\"v\":\"1\",\"objects\":[]}"));
-    CHECK(scene_ok("{\"v\":100000000000000000000,\"objects\":[]}"));
+    CHECK(!scene_ok("{\"v\":9223372036854775808,\"objects\":[]}"));
+    CHECK(scene_ok("{\"v\":-9223372036854775808,\"objects\":[]}"));
     CHECK(!scene_ok("[]"));
     CHECK(scene_ok("{\"v\":1,\"objects\":[{\"id\":\"a\",\"materials\":5,\"data\":7}]}"));
 }
