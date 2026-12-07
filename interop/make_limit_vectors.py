@@ -109,6 +109,16 @@ def history_plist(ident):
     return plistlib.dumps([entry(ident)], fmt=plistlib.FMT_BINARY)
 
 
+def reencoded_contents():
+    """Original-encoding contents with a snapshot, so readers report the root as Swift's encoder writes it again:
+    the -0.0 after 0.0 becomes 0.0, while composed and decomposed strings stay apart."""
+    root = {"a": 1.5, "b": 2.5, "c": "\u00e9", "d": "e\u0301", "snapshots": [entry({"c": 0, "s": 1, "t": 0})], "v": 4}
+    data = plistlib.dumps(root, fmt=plistlib.FMT_BINARY)
+    for placeholder, value in ((1.5, 0.0), (2.5, -0.0)):
+        data = data.replace(b"\x23" + struct.pack(">d", placeholder), b"\x23" + struct.pack(">d", value))
+    return data
+
+
 def nested_json(depth):
     """{"x": [[...]]} with the deepest array at `depth`."""
     return '{"x": ' + "[" * depth + "]" * depth + "}"
@@ -134,6 +144,7 @@ chunk-4095.plist.vmaxhvsb history chunk-4095.txt
 chunk-4096.plist.vmaxhvsb history error
 chunk-missing.plist.vmaxhvsb history error
 literal-raw.vxc.vmaxhvsb history literal-raw.txt
+reencoded.plist.vmaxb contents reencoded.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error
@@ -154,6 +165,7 @@ def main():
         "chunk-4096.plist.vmaxhvsb": history_plist({"c": 4096, "s": 1, "t": 0}),
         "chunk-missing.plist.vmaxhvsb": history_plist({"s": 1, "t": 0}),
         "literal-raw.vxc.vmaxhvsb": literal_raw_vxc(),
+        "reencoded.plist.vmaxb": reencoded_contents(),
     }
     for name, data in files.items():
         (limits / name).write_bytes(data)
