@@ -464,7 +464,7 @@ fn fse_block(
         grow(out, l + m, limit)?;
         out.extend_from_slice(&literals[lit..lit + l]);
         lit += l;
-        copy_match(out, d as usize, m);
+        copy_match(out, d as usize, m)?;
     }
     if out.len() - block_start != h.n_raw_bytes as usize {
         return Err(bad("LZFSE block size differs from its header"));
@@ -474,13 +474,17 @@ fn fse_block(
 
 /// Everything from `from` on repeats with period `distance`, so each pass can
 /// copy all of it.
-fn copy_match(out: &mut Vec<u8>, distance: usize, mut length: usize) {
+fn copy_match(out: &mut Vec<u8>, distance: usize, mut length: usize) -> Result<()> {
+    if distance == 0 || distance > out.len() {
+        return Err(bad("match distance out of range"));
+    }
     let from = out.len() - distance;
     while length > 0 {
         let n = length.min(out.len() - from);
         out.extend_from_within(from..from + n);
         length -= n;
     }
+    Ok(())
 }
 
 /// One LZVN block: exactly `raw` output bytes from exactly `src`, ending with
@@ -550,7 +554,7 @@ fn lzvn(src: &[u8], raw: usize, out: &mut Vec<u8>) -> Result<()> {
                 return Err(bad("LZVN output overrun"));
             }
             d = distance;
-            copy_match(out, d, m);
+            copy_match(out, d, m)?;
         }
     }
 }
@@ -558,6 +562,15 @@ fn lzvn(src: &[u8], raw: usize, out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn match_distance_zero_or_past_the_output_is_an_error() {
+        let mut out = b"ab".to_vec();
+        assert!(copy_match(&mut out, 0, 4).is_err());
+        assert!(copy_match(&mut out, 3, 4).is_err());
+        copy_match(&mut out, 2, 5).unwrap();
+        assert_eq!(out, b"abababa");
+    }
 
     #[test]
     fn raw_lzvn_and_end_blocks() {
