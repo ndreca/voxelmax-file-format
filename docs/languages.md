@@ -111,7 +111,7 @@ print(history.snapshots[0].chunk, history.snapshots[0].voxels[:2])
 
 A file that is not valid raises `vmax.FormatError`. `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
 
-Convert files and scenes, or write an object from its metadata and snapshots. The output matches Swift's writer byte for byte, except inside LZ4 records ([writing](writing.md)):
+Convert files and scenes, or write an object from its metadata and snapshots. The output matches Swift's writer byte for byte, except inside LZ4 records and in the rare LZVN and LZFSE cases [writing](writing.md) lists:
 
 ```python
 from pathlib import Path
