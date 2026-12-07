@@ -1,4 +1,4 @@
-"""Build the C reader (portable/c/vmax.h) and check it against every vector and the Beacon scenes.
+"""Build the C reader (portable/c/vmax.h) and check it against every vector, the Beacon scenes and hostile inputs.
 
 Usage: python3 -I interop/c_reader.py [CC]
 """
@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, flags in (("vmax_summary", ["-O2"]), ("vmax_summary_sanitized", sanitize)):
         run(cc, *strict, *flags, "portable/c/vmax_summary.c", "-o", tmp / name)
         run(sys.executable, "-I", "interop/vectors.py", tmp / name)
+        run(sys.executable, "-I", "interop/hostile.py", tmp / name)
     run(cc, *strict, *sanitize, "portable/c/reader_test.c", "-o", tmp / "reader_test")
     run(tmp / "reader_test")
     run(cc, *strict, *sanitize, "portable/c/fuzz.c", "-o", tmp / "fuzz")
