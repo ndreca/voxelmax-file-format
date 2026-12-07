@@ -160,19 +160,43 @@ fn snapshot_lines(out: &mut String, i: usize, s: &Snapshot, hashes: &mut Hashes)
 }
 
 /// The `geometry <count> <sha256>` value: sorted `x y z layer colour` lines.
+/// Appends `value` in decimal, then `end`.
+fn decimal(out: &mut Vec<u8>, value: i64, end: u8) {
+    let mut digits = [0u8; 20];
+    let mut n = digits.len();
+    let mut u = value.unsigned_abs();
+    loop {
+        n -= 1;
+        digits[n] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[n..]);
+    out.push(end);
+}
+
 pub fn geometry(contents: &Contents) -> Result<String> {
     let mut sha = Sha256::default();
-    let mut lines = String::new();
+    let mut lines = Vec::with_capacity((1 << 16) + 128);
     let mut count = 0usize;
     contents.each_voxel(|v| {
-        let _ = writeln!(lines, "{} {} {} {} {}", v.x, v.y, v.z, v.layer, v.colour);
+        decimal(&mut lines, v.x, b' ');
+        decimal(&mut lines, v.y, b' ');
+        decimal(&mut lines, v.z, b' ');
+        decimal(&mut lines, i64::from(v.layer), b' ');
+        decimal(&mut lines, i64::from(v.colour), b'\n');
         count += 1;
         if lines.len() >= 1 << 16 {
-            sha.update(lines.as_bytes());
+            sha.update(&lines);
             lines.clear();
         }
     })?;
-    sha.update(lines.as_bytes());
+    sha.update(&lines);
     Ok(format!("{count} {}", sha.hex()))
 }
 
@@ -215,7 +239,18 @@ pub fn scene_summary(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::g17;
+    use super::{decimal, g17};
+
+    #[test]
+    fn decimal_matches_display() {
+        let mut out = Vec::new();
+        for v in [0, 7, -1, 10, -10, 255, 4096, -4096, i64::MAX, i64::MIN] {
+            out.clear();
+            decimal(&mut out, v, b'\n');
+            assert_eq!(out, format!("{v}\n").into_bytes());
+        }
+    }
+
     #[test]
     fn matches_c_printf() {
         let cases = [
