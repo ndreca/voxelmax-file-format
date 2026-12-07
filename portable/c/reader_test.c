@@ -345,6 +345,24 @@ static void test_int_value(void) {
     }
 }
 
+/* A bvx2 block must decode to exactly the raw size in its header. Run from the repository root. */
+static void test_lzfse_block_size(void) {
+    uint8_t *data;
+    size_t n;
+    uint32_t raw, k;
+    CHECK(!vmax_read_file("interop/vectors/contents-metadata.original.vmaxb", &data, &n) && n > 8);
+    if (n <= 8) return;
+    CHECK(!memcmp(data, "bvx2", 4));
+    raw = (uint32_t)vmax_le32(data + 4);
+    for (k = 0; k < 3; ++k) {
+        vmax_buf b = {0, 0, 0};
+        put_le(data + 4, raw - 1 + k, 4);
+        CHECK(!vmax_lzfse(data, n, &b, VMAX_BUDGET) == (k == 1));
+        free(b.p);
+    }
+    free(data);
+}
+
 /* Stored zip entries without the UTF-8 name flag; size declares a different uncompressed size, crc_flip damages the
  * checksum, length gives the data's length when it holds zero bytes. */
 typedef struct { const char *name, *data; uint32_t size, crc_flip; unsigned method; size_t length; } entry;
@@ -637,6 +655,7 @@ int main(void) {
     test_wide_integers();
     test_int_value();
     test_metadata_stream();
+    test_lzfse_block_size();
     test_scenes();
     test_shared_files();
     test_special_files();

@@ -863,7 +863,7 @@ static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vma
         new_d = vmax_fse_value(&d_state, s->d_table, &in);
         if (in.bits < 0) return "invalid LZFSE match stream";
         D = new_d ? new_d : D;
-        if ((uint32_t)L > h->n_literals - used) return "LZFSE literal beyond the block";
+        if ((uint32_t)L > ((h->n_literals + 3) & ~3u) - used) return "LZFSE literal beyond the block";
         produced = out->n;
         if (D < 0 || (size_t)D > produced + (size_t)L) return "LZFSE match distance outside the output";
         if ((size_t)L + (size_t)M > (size_t)h->n_raw - (produced - start)) return "LZFSE block larger than declared";
