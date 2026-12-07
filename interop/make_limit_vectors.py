@@ -61,6 +61,20 @@ def varint(n):
     return bytes(out + bytes([n]))
 
 
+def record(kind, code, payload, raw=None, final=False):
+    """One compact record, LZ4 when `raw` (the inflated size) is given."""
+    header = bytes([kind | (0 if final else 0x20) | (0 if raw is None else 1 << 3) | code])
+    header += (b"" if final else varint(len(payload))) + (b"" if raw is None else varint(raw))
+    return header + payload + struct.pack("<I", crc32c(header, crc32c(payload)))
+
+
+def declared_runs(sizes):
+    """Contents declaring an LZ4 SDAT run of each size, each a 1-byte payload that nothing uses, so nothing inflates."""
+    meta = record(0x80, 1, plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY))
+    runs = b"".join(record(0x80, 3, b"\x00", size) for size in sizes)
+    return b"VXC\x1a" + meta + runs + record(0x80, 2, struct.pack("<I", 0), final=True)
+
+
 def compact_history(records):
     """Compact OSNP framing with every record stored raw; records are (code, payload)."""
     out = bytearray(b"VXC\x1a")
@@ -217,6 +231,8 @@ nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error
+budget-1gib.vmax scene budget-1gib.txt
+budget-1gib-plus-1.vmax scene error
 """
 
 
@@ -260,6 +276,11 @@ def main():
     scene("nonfinite.vmax", '{"v": 6, "objects": [{"id": "A", "t_p": [1e400, 0, 0]}]}')
     scene("nonfinite-animation.vmax", '{"v": 6, "objects": []}', '{"x": 1e400}')
     scene("scene-depth-101.vmax", '{"v": 6, "objects": [], "x": ' + "[" * 101 + "]" * 101 + "}")
+    two = '{"v": 3, "objects": [{"id": "A", "data": "c0.vmaxb"}, {"id": "B", "data": "c1.vmaxb"}]}'
+    for name, extra in (("budget-1gib.vmax", []), ("budget-1gib-plus-1.vmax", [1])):
+        scene(name, two)
+        (limits / name / "c0.vmaxb").write_bytes(declared_runs([1 << 20] * 512))
+        (limits / name / "c1.vmaxb").write_bytes(declared_runs([1 << 20] * 512 + extra))
 
 
 if __name__ == "__main__":

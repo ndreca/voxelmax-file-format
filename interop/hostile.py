@@ -20,7 +20,8 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_limit_vectors import absent_history, contents_root, crc32c, entry, shared_arrays, varint  # noqa: E402
+from make_limit_vectors import absent_history, contents_root, crc32c, declared_runs, entry, record, shared_arrays, \
+    varint  # noqa: E402
 
 SECONDS, MEBIBYTES = 20, 256
 
@@ -56,13 +57,6 @@ def lz4_copies(sequences):
     return bytes(out + b"\x00")
 
 
-def record(kind, code, payload, raw=None, final=False):
-    """One compact record, LZ4 when `raw` (the inflated size) is given."""
-    header = bytes([kind | (0 if final else 0x20) | (0 if raw is None else 1 << 3) | code])
-    header += (b"" if final else varint(len(payload))) + (b"" if raw is None else varint(raw))
-    return header + payload + struct.pack("<I", crc32c(header, crc32c(payload)))
-
-
 def shared_runs(kind, descriptors, blobs, voxels=32768):
     """Contents (kind 0x80) or history (0xC0) whose SDAT holds `blobs` runs of `voxels` zero pairs, and whose SIDX
     has `descriptors` snapshots, snapshot k using run k % blobs. With one run the SIDX is LZ4, so it stays small."""
@@ -92,13 +86,6 @@ def vxc_unknown(count, size):
     records = (record + payload + bytes(-len(payload) % 8)) * count
     header = b"VXC\x1a" + struct.pack("<HH4sIQI", 1, 0, b"OSNP", 0, 0, count)
     return header + struct.pack("<I", crc32c(header)) + records
-
-
-def declared_runs(count):
-    """Contents declaring `count` LZ4 SDAT runs of 1 MiB, each a 1-byte payload that nothing uses, so nothing inflates."""
-    meta = record(0x80, 1, plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY))
-    runs = b"".join(record(0x80, 3, b"\x00", 1 << 20) for _ in range(count))
-    return b"VXC\x1a" + meta + runs + record(0x80, 2, struct.pack("<I", 0), final=True)
 
 
 def shared_string(root, size, count):
@@ -183,7 +170,7 @@ def cases(directory):
     scene = directory / "Budget-16x96mib.vmax"
     scene.mkdir()
     for k in range(16):
-        (scene / ("c%d.vmaxb" % k)).write_bytes(declared_runs(96))
+        (scene / ("c%d.vmaxb" % k)).write_bytes(declared_runs([1 << 20] * 96))
     objects = [{"id": "o%d" % k, "data": "c%d.vmaxb" % k} for k in range(16)]
     (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
     yield "scene", scene.name, None, "error"
