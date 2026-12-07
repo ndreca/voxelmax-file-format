@@ -17,7 +17,7 @@ Read `MyBeacon.vmax/scene.json` to find the tower's UUID. The same UUID is the p
 | Language | Start here | What you can do |
 | --- | --- | --- |
 | Swift | [Swift package](Package.swift) · [examples](docs/languages.md#swift) | Decode and encode object contents, selections and history snapshots on Apple platforms. Read voxel spans, palette/layer bytes, metadata and masks. Convert between compact and original files. |
-| C99 | [Single header](portable/c/vmax.h) · [example](portable/c/inspect.c) | Inspect and write compact records with no dependencies. Link the optional Apple codec to decode or encode complete object files through the same header. |
+| C99 | [Single header](portable/c/vmax.h) · [example](portable/c/vmax_summary.c) | Read scenes, object files in every encoding, palettes and animations with no dependencies. Inspect and write compact records. Link the optional Apple codec to encode complete object files through the same header. |
 | Rust | [Cargo crate](portable/rust) · [example](portable/rust/examples/inspect.rs) | Read borrowed record payloads and write compact files with the standard library. The optional `apple-codec` feature adds full object conversion. |
 | Python | [Python module](portable/python) · [generator](examples/make_beacon.py) | Inspect and write compact records with the standard library. Use `json` to work with animation. The optional Apple codec exposes complete objects and histories as Python dictionaries, lists and bytes. |
 
