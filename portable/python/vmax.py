@@ -30,12 +30,17 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSE
 WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
+from array import array
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 import io
+from itertools import chain, compress
 import json
 import math
+from operator import itemgetter
 from pathlib import Path
 import struct
 import sys
@@ -80,10 +85,48 @@ def _crc_table():
 _CRC = _crc_table()
 
 
+_CRC_BLOCK = 64
+
+
+@lru_cache(maxsize=None)
+def _crc_columns():
+    """For each byte position r of a 64-byte block and each byte j of the CRC: a bytes.translate table giving that
+    byte of the CRC of a block holding only byte r. Then, for each byte j of a CRC, its CRC after 64 zero bytes."""
+    table = _CRC
+    by_distance = [list(table)]
+    for _ in range(1, _CRC_BLOCK):
+        by_distance.append([(c >> 8) ^ table[c & 255] for c in by_distance[-1]])
+    columns = [[bytes((v >> (8 * j)) & 255 for v in by_distance[_CRC_BLOCK - 1 - r]) for j in range(4)]
+               for r in range(_CRC_BLOCK)]
+
+    def after_zeros(n):
+        for _ in range(_CRC_BLOCK):
+            n = (n >> 8) ^ table[n & 255]
+        return n
+
+    return columns, [[after_zeros(v << (8 * j)) for v in range(256)] for j in range(4)]
+
+
 def crc32c(data, seed=0):
+    """CRC-32C (Castagnoli). From 256 bytes on, each 64-byte block's own CRC comes from bytes.translate over every 64th
+    byte and integer XOR, so Python runs one step per block instead of one per byte."""
     n = seed ^ 0xFFFFFFFF
     table = _CRC
-    for b in data:
+    view = memoryview(data)
+    blocks = len(view) // _CRC_BLOCK if len(view) >= 256 else 0
+    if blocks:
+        body = bytes(view[:blocks * _CRC_BLOCK])
+        columns, after = _crc_columns()
+        planes = []
+        for j in range(4):
+            acc = 0
+            for r in range(_CRC_BLOCK):
+                acc ^= int.from_bytes(body[r::_CRC_BLOCK].translate(columns[r][j]), "little")
+            planes.append(acc.to_bytes(blocks, "little"))
+        a0, a1, a2, a3 = after
+        for b0, b1, b2, b3 in zip(*planes):
+            n = a0[n & 255] ^ a1[(n >> 8) & 255] ^ a2[(n >> 16) & 255] ^ a3[n >> 24] ^ (b0 | b1 << 8 | b2 << 16 | b3 << 24)
+    for b in view[blocks * _CRC_BLOCK:]:
         n = (n >> 8) ^ table[(n ^ b) & 255]
     return n ^ 0xFFFFFFFF
 
@@ -137,16 +180,16 @@ def lz4_decode(src, size):
         _copy_match(out, offset, match)
     if len(out) != size:
         _fail("LZ4 block size differs from its declared size")
-    return bytes(out)
+    return out
 
 
 def _copy_match(out, distance, length):
+    """Append `length` bytes copied from `distance` back. An overlapping match repeats its pattern, so it doubles the
+    copied run in place, with no temporary as long as the match."""
     start = len(out) - distance
-    if distance >= length:
-        out += out[start:start + length]
-    else:
-        pattern = out[start:]
-        out += (pattern * (length // distance + 1))[:length]
+    end = len(out) + length
+    while len(out) < end:
+        out += out[start:start + min(len(out) - start, end - len(out))]
 
 
 # MARK: LZFSE (port of the reference decoder)
@@ -162,12 +205,14 @@ _D_BASE = (0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 
            163836, 196604, 229372)
 _FREQ_NBITS = (2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14) * 2
 _FREQ_VALUE = (0, 2, 1, 4, 0, 3, 1, -1, 0, 2, 1, 5, 0, 3, 1, -1, 0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1)
+_MASKS = tuple((1 << n) - 1 for n in range(65))
 _LITERALS_PER_BLOCK = 40000
 _MATCHES_PER_BLOCK = 10000
 
 
 class _Bits:
-    """The FSE input stream: bits are read backwards from the end of a payload."""
+    """The start of an FSE input stream, which is read backwards from the end of a payload. The decode loops keep its
+    position, accumulator and bit count in local variables."""
     __slots__ = ("data", "pos", "accum", "count")
 
     def __init__(self, data, end, n, start):
@@ -180,24 +225,6 @@ class _Bits:
         self.count = n + 64 if n else 56
         if not 56 <= self.count < 64 or self.accum >> self.count:
             _fail("invalid LZFSE bit stream")
-
-    def flush(self):
-        k = (63 - self.count) & ~7
-        if k:
-            p = self.pos - (k >> 3)
-            if p < 0:
-                _fail("LZFSE bit stream out of range")
-            self.accum = (self.accum << k) | int.from_bytes(self.data[p:self.pos], "little")
-            self.count += k
-            self.pos = p
-
-    def pull(self, n):
-        if n > self.count:
-            _fail("LZFSE bit stream underflow")
-        self.count -= n
-        value = self.accum >> self.count
-        self.accum &= (1 << self.count) - 1
-        return value
 
 
 def _fse_table(nstates, freq, bits=None, base=None):
@@ -273,34 +300,77 @@ def _lzfse_block(src, i, out, limit):
     lmd_end = literal_end + lmd_payload
     if lmd_end > n:
         _fail("truncated LZFSE block")
-    literal_table = _fse_table(1024, literal_freq)
+    table = _fse_table(1024, literal_freq)
     bits = _Bits(src, literal_end, literal_bits, 0)
+    pos, accum, count = bits.pos, bits.accum, bits.count
+    masks = _MASKS
     literals = bytearray()
-    states = literal_states
+    put = literals.append
+    s0, s1, s2, s3 = literal_states
     try:
         for _ in range(0, n_literals, 4):
-            bits.flush()
-            for k in range(4):
-                shift, symbol, delta = literal_table[states[k]]
-                states[k] = delta + bits.pull(shift)
-                literals.append(symbol)
-        tables = (_fse_table(64, l_freq, _L_BITS, _L_BASE), _fse_table(64, m_freq, _M_BITS, _M_BASE),
-                  _fse_table(256, d_freq, _D_BITS, _D_BASE))
+            k = (63 - count) & ~7
+            if k:
+                p = pos - (k >> 3)
+                if p < 0:
+                    _fail("LZFSE bit stream out of range")
+                accum = (accum << k) | int.from_bytes(src[p:pos], "little")
+                count += k
+                pos = p
+            shift, symbol, delta = table[s0]
+            count -= shift
+            s0 = delta + (accum >> count)
+            accum &= masks[count]
+            put(symbol)
+            shift, symbol, delta = table[s1]
+            count -= shift
+            s1 = delta + (accum >> count)
+            accum &= masks[count]
+            put(symbol)
+            shift, symbol, delta = table[s2]
+            count -= shift
+            s2 = delta + (accum >> count)
+            accum &= masks[count]
+            put(symbol)
+            shift, symbol, delta = table[s3]
+            count -= shift
+            s3 = delta + (accum >> count)
+            accum &= masks[count]
+            put(symbol)
+        l_table, m_table, d_table = (_fse_table(64, l_freq, _L_BITS, _L_BASE), _fse_table(64, m_freq, _M_BITS, _M_BASE),
+                                     _fse_table(256, d_freq, _D_BITS, _D_BASE))
         bits = _Bits(src, lmd_end, lmd_bits, literal_end)
-        state = [l_state, m_state, d_state]
-        values = [0, 0, 0]
+        pos, accum, count = bits.pos, bits.accum, bits.count
         distance = -1
         cursor = 0
         block_start = len(out)
         for _ in range(n_matches):
-            bits.flush()
-            for k in range(3):
-                total, extra, delta, base = tables[k][state[k]]
-                value = bits.pull(total)
-                state[k] = delta + (value >> extra)
-                values[k] = base + (value & ((1 << extra) - 1))
-            length, match, new_distance = values
-            distance = new_distance or distance
+            k = (63 - count) & ~7
+            if k:
+                p = pos - (k >> 3)
+                if p < 0:
+                    _fail("LZFSE bit stream out of range")
+                accum = (accum << k) | int.from_bytes(src[p:pos], "little")
+                count += k
+                pos = p
+            total, extra, delta, base = l_table[l_state]
+            count -= total
+            value = accum >> count
+            accum &= masks[count]
+            l_state = delta + (value >> extra)
+            length = base + (value & masks[extra])
+            total, extra, delta, base = m_table[m_state]
+            count -= total
+            value = accum >> count
+            accum &= masks[count]
+            m_state = delta + (value >> extra)
+            match = base + (value & masks[extra])
+            total, extra, delta, base = d_table[d_state]
+            count -= total
+            value = accum >> count
+            accum &= masks[count]
+            d_state = delta + (value >> extra)
+            distance = base + (value & masks[extra]) or distance
             if cursor + length > len(literals) or distance < 0 or distance > len(out) + length:
                 _fail("invalid LZFSE match")
             out += literals[cursor:cursor + length]
@@ -311,6 +381,10 @@ def _lzfse_block(src, i, out, limit):
                 _copy_match(out, distance, match)
             if len(out) > limit:
                 raise _OverLimit("LZFSE output exceeds its limit")
+    except FormatError:
+        raise
+    except ValueError:
+        _fail("LZFSE bit stream underflow")
     except (TypeError, IndexError):
         _fail("invalid LZFSE state")
     if len(out) - block_start != raw:
@@ -406,7 +480,7 @@ def lzfse_decode(src, limit=LIMIT):
             _fail("truncated LZFSE stream")
         magic = bytes(src[i:i + 4])
         if magic == b"bvx$":
-            return bytes(out), i + 4
+            return out, i + 4
         if magic == b"bvx-":
             if i + 8 > n:
                 _fail("truncated LZFSE block header")
@@ -546,7 +620,7 @@ def plist_loads(data):
             raw = data[start:start + size]
             payloads[ref] = size
             if kind == 4:
-                result = raw
+                result = bytes(raw)
             elif kind == 5:
                 if not raw.isascii():
                     _fail("property list ASCII string holds a byte above 0x7F")
@@ -1221,12 +1295,12 @@ def _snapshots(records):
         _fail("snapshot descriptor count")
     r = _Reader(index, 4 + 26 * count)
     stats = [_read_stats(r) for _ in range(count)]
-    extras = _extensions(bytes(index[r.at:]), count)
+    extras = _extensions(memoryview(index)[r.at:], count)
     masks = _masks(records, count)
-    bounds = []
+    starts = []
     total = 0
     for run in runs:
-        bounds.append((total, total + run.size, run))
+        starts.append(total)
         total += run.size
     blobs = {}
     expanded = {}
@@ -1250,12 +1324,16 @@ def _snapshots(records):
             else:
                 if offset != following:
                     _fail("overlapping or missing snapshot payload")
-                lo, run = next(((lo, r) for lo, hi, r in bounds if lo <= offset and offset + length <= hi), (0, None))
-                if run is None:
+                k = bisect_right(starts, offset) - 1
+                run = runs[k] if k >= 0 else None
+                if run is None or offset + length > starts[k] + run.size:
                     _fail("snapshot slice outside one SDAT record")
                 following += length
                 blobs[offset] = (n, occupied, length, crc, mode)
-                value = _expand(run.bytes()[offset - lo:offset - lo + length], mode, n, occupied)
+                data, at = run.bytes(), offset - starts[k]
+                value = _expand(memoryview(data)[at:at + length] if mode == 4 else data[at:at + length], mode, n, occupied)
+                if at + length == run.size:
+                    run.data = None
                 if crc32c(value) != crc:
                     _fail("chunk %d CRC-32C mismatch" % chunk)
                 expanded[offset] = value
@@ -1647,24 +1725,49 @@ class ObjectContents:
         return _int_value(self.metadata.get("v"), 0)
 
     def voxels(self):
-        """Voxels as (x, y, z, layer byte, colour byte), in object voxel coordinates. Colour byte c is palette index c - 1."""
+        """Voxels as (x, y, z, layer byte, colour byte) in object voxel coordinates, made one at a time from the packed
+        snapshot data. Colour byte c is palette index c - 1."""
         if self.version < 4:
-            return _legacy_voxels(self.metadata)
-        latest = {}
-        for s in self.snapshots:
-            latest[s.chunk] = s
-        cells = []
-        for s in latest.values():
-            if not s.voxels:
-                continue
-            ox, oy, oz = _unmorton(s.chunk, 4)
-            data = s.voxels
-            for j in range(len(data) // 2):
-                colour = data[2 * j + 1]
+            yield from _legacy_voxels(self.metadata)
+            return
+        xs, ys, zs, _ = _morton_tables()
+        for s in _latest_voxels(self.snapshots):
+            data, first = s.voxels, s.first
+            x0, y0, z0 = 32 * xs[s.chunk], 32 * ys[s.chunk], 32 * zs[s.chunk]
+            for m, colour in enumerate(memoryview(data)[1::2], first):
                 if colour:
-                    x, y, z = _unmorton(s.first + j, 5)
-                    cells.append((32 * ox + x, 32 * oy + y, 32 * oz + z, data[2 * j], colour))
-        return cells
+                    yield x0 + xs[m], y0 + ys[m], z0 + zs[m], data[2 * (m - first)], colour
+
+
+def _latest_voxels(snapshots):
+    """The last snapshot of each chunk, in order of each chunk's first snapshot, when it holds voxels."""
+    latest = {}
+    for s in snapshots:
+        latest[s.chunk] = s
+    return [s for s in latest.values() if s.voxels]
+
+
+@lru_cache(maxsize=None)
+def _morton_tables():
+    """x, y and z of each chunk-local Morton index (bytes), and the Morton index of each position in x-y-z order."""
+    spread = [sum(((v >> b) & 1) << (3 * b) for b in range(5)) for v in range(32)]
+    xs, ys, zs, order = bytearray(32768), bytearray(32768), bytearray(32768), []
+    for x in range(32):
+        for y in range(32):
+            for z in range(32):
+                m = spread[x] | spread[y] << 1 | spread[z] << 2
+                xs[m], ys[m], zs[m] = x, y, z
+                order.append(m)
+    return bytes(xs), bytes(ys), bytes(zs), order
+
+
+@lru_cache(maxsize=None)
+def _row_text():
+    """The text pieces of a geometry line: "y z " for each y << 9 | z, "layer colour\n" for each layer | colour << 8,
+    and a getter that puts a chunk's Morton-ordered values into x-y-z order."""
+    numbers = ["%d " % n for n in range(512)]
+    return [y + z for y in numbers for z in numbers], ["%d %d\n" % (v & 255, v >> 8) for v in range(65536)], \
+        itemgetter(*_morton_tables()[3])
 
 
 @dataclass
@@ -1672,14 +1775,6 @@ class History:
     """Decoded active snapshot history (history{N}.vmaxhvsb)."""
     encoding: str
     snapshots: List[Snapshot]
-
-
-def _unmorton(index, bits):
-    p = [0, 0, 0]
-    for bit in range(bits):
-        for axis in range(3):
-            p[axis] |= ((index >> (3 * bit + axis)) & 1) << bit
-    return p
 
 
 def _legacy_voxels(root):
@@ -1694,11 +1789,12 @@ def _legacy_voxels(root):
         stride = 2 if version >= 1 and w == 1 else 1
         if len(data) % stride or len(data) // stride > VOXELS_PER_CHUNK:
             _fail("legacy chunk size")
+        xs, ys, zs, _ = _morton_tables()
         for local in range(len(data) // stride):
             colour = data[local * stride + stride - 1]
             if colour:
-                x, y, z = _unmorton(local, 5)
-                cells.append((x0 + x, y0 + y, z0 + z, data[2 * local] if stride == 2 else 0, colour))
+                cells.append((x0 + xs[local], y0 + ys[local], z0 + zs[local], data[2 * local] if stride == 2 else 0,
+                              colour))
     return cells
 
 
@@ -1810,8 +1906,51 @@ def _snapshot_lines(snapshots):
 
 
 def _geometry(contents):
-    cells = sorted(contents.voxels())
-    return "%d %s" % (len(cells), _sha("".join("%d %d %d %d %d\n" % c for c in cells).encode()))
+    """The voxel count and the SHA-256 of an "x y z layer colour" line per voxel, sorted. Chunks are reordered into
+    x-y-z order a slab of constant chunk x at a time, and each row of constant x and y becomes text in one join."""
+    if contents.version < 4:
+        cells = sorted(contents.voxels())
+        return "%d %s" % (len(cells), _sha("".join("%d %d %d %d %d\n" % c for c in cells).encode()))
+    xs, ys, zs, _ = _morton_tables()
+    yz_text, pair_text, reorder = _row_text()
+    empty = bytes(32)
+    slabs = {}
+    for s in _latest_voxels(contents.snapshots):
+        slabs.setdefault(xs[s.chunk], []).append(s)
+    digest, count = sha256(), 0
+    for cx in sorted(slabs):
+        columns = {}
+        for s in slabs[cx]:
+            words = bytearray(65536)
+            words[2 * s.first:2 * s.first + len(s.voxels)] = s.voxels
+            columns.setdefault(ys[s.chunk], {})[zs[s.chunk]] = array("H", reorder(memoryview(words).cast("H")))
+        layout = []
+        for cy in sorted(columns):
+            stack = [w for _, w in sorted(columns[cy].items())]
+            occupied = 0
+            for w in stack:
+                colours = w.tobytes()[1::2]
+                occupied |= int.from_bytes(bytes(colours[r:r + 32] != empty for r in range(0, 32768, 32)), "big")
+            z_values = [32 * cz + z for cz in sorted(columns[cy]) for z in range(32)]
+            keys = [[(32 * cy + y) << 9 | z for z in z_values] for y in range(32)]
+            layout.append((stack, occupied.to_bytes(1024, "big"), keys))
+        for x in range(32):
+            values, keys = array("H"), []
+            for stack, occupied, column_keys in layout:
+                for y in compress(range(32), occupied[x << 5:(x << 5) + 32]):
+                    at = x << 10 | y << 5
+                    for w in stack:
+                        values.extend(w[at:at + 32])
+                    keys.append(column_keys[y])
+            picked = values.tobytes()[1::2]
+            n = len(picked) - picked.count(0)
+            if n:
+                count += n
+                head = "%d " % (32 * cx + x)
+                digest.update((head + head.join(map(str.__add__,
+                                                    map(yz_text.__getitem__, compress(chain.from_iterable(keys), picked)),
+                                                    map(pair_text.__getitem__, compress(values, picked))))).encode())
+    return "%d %s" % (count, digest.hexdigest())
 
 
 def contents_summary(contents):
