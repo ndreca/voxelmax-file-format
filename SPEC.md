@@ -76,6 +76,8 @@ Find records by type. SIDX can precede or follow the data runs. Preserve the rel
 
 The reference writer tries LZFSE for META and keeps raw bytes if that is smaller. For SIDX it requests LZ4 unless there are conversion extensions, in which case it requests LZFSE. MASK requests LZ4. SDAT usually requests LZFSE, or LZ4 below 256 bytes. Record compression can fall back to raw. A reader must use the tag, irrespective of these writer choices.
 
+An LZFSE stream is a sequence of `bvx1`, `bvx2`, `bvxn` and `bvx-` blocks ending in `bvx$`. Each compressed block must decode to exactly the raw size in its header, take literals only from the literals it decodes, and copy matches only from bytes the stream has already produced. The reference decoder doesn't check either rule for `bvx1` and `bvx2` blocks, but every file Voxel Max writes meets both. The portable readers refuse a stream that breaks them.
+
 ## 5. Snapshot index (SIDX)
 
 The uncompressed payload consists of a `u32` snapshot count `N`, **all N descriptors**, **all N stats structures**, then an optional CBOR extension map (§8). All three lists use snapshot order. Each descriptor is exactly 26 bytes, with no padding.
@@ -200,7 +202,7 @@ Each entry is a dictionary with key `s` holding **another dictionary**, the stor
 | `psum`, `spsum` | Optional arrays of three signed 64-bit position sums for the extent and selection, respectively. |
 | `ecnt` | Optional signed integer extent count. |
 
-Voxel Max reads these integers with `NSNumber.intValue`, and readers do the same. An integer wraps to signed 64 bits, so `2^64 - 1` reads as -1. A Boolean reads as 0 or 1. A real is truncated toward zero and clamped to the signed 64-bit range, infinities included, and NaN reads as 0. The SIDX extension map still records the stored value.
+Voxel Max reads these integers with `NSNumber.intValue`, and readers do the same. An integer wraps to signed 64 bits, so `2^64 - 1` reads as -1. A Boolean reads as 0 or 1. A real is truncated toward zero and clamped to the signed 64-bit range, infinities included, and NaN reads as 0. The SIDX extension map records each stored integer as `int64Value` gives it, so `2^64 - 1` is recorded as -1, while the metadata keeps it unsigned.
 
 When `count > 0`, use the inclusive range `min.w ... max.w` for an ordinary snapshot. Use `smin.w ... smax.w` for type 5 when `scount > 0`. A type 5 snapshot with no selection has no voxel span. Otherwise `ds` must contain exactly twice the inclusive span length in bytes. Bounds for a nonempty span lie in 0–32,767. The length includes holes and can exceed `st.count`. When `count = 0` the reference converter creates no typed voxel buffer. It can retain fields present in the input, including an explicit empty `ds`, in the extension map.
 
