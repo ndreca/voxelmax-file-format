@@ -111,6 +111,8 @@ print(history.snapshots[0].chunk, history.snapshots[0].voxels[:2])
 
 A file that is not valid raises `vmax.FormatError`. `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
 
+Property list data values, which hold the voxels of original-encoding files, are read-only `memoryview`s of the decompressed property list, not copies, so its bytes are in memory once. `bytes(value)` makes an owned copy. A view keeps the whole decompressed property list alive. `vmax.DATA` is the tuple of types a data value can be, for `isinstance`.
+
 `vmax_records` reads and writes compact records without decoding them:
 
 ```python

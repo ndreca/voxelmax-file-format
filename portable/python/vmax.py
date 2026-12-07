@@ -54,6 +54,7 @@ __all__ = ["FormatError", "Float32", "Date", "UID", "Stats", "Snapshot", "Object
 
 MAGIC = b"VXC\x1a"
 PLIST = b"bplist00"
+DATA = (bytes, memoryview)
 LIMIT = 1 << 30
 MAX_DEPTH = 100
 VOXELS_PER_CHUNK = 32768
@@ -543,9 +544,11 @@ class UID(int):
 
 
 def plist_loads(data):
-    """Parse an Apple binary property list (bplist00). Keeps 4-byte and 8-byte reals apart."""
+    """Parse an Apple binary property list (bplist00). Keeps 4-byte and 8-byte reals apart. Data values are read-only
+    memoryviews of `data`, not copies: bytes(value) makes an owned copy, and a value keeps `data` alive."""
     if not isinstance(data, (bytes, bytearray)):
         data = bytes(data)
+    view = memoryview(data).toreadonly()
     if len(data) < 40 or not data.startswith(PLIST):
         _fail("not a binary property list")
     offset_size, ref_size, count, top, table = struct.unpack_from(">6xBBQQQ", data, len(data) - 32)
@@ -619,15 +622,15 @@ def plist_loads(data):
             size = n * 2 if kind == 6 else n
             need(start, size)
             payloads[ref] = size
-            raw = memoryview(data)[start:start + size] if kind == 4 else data[start:start + size]
             if kind == 4:
-                result = bytes(raw)
+                result = view[start:start + size]
             elif kind == 5:
+                raw = data[start:start + size]
                 if not raw.isascii():
                     _fail("property list ASCII string holds a byte above 0x7F")
                 result = raw.decode("ascii")
             else:
-                result = raw.decode("utf-16-be", errors="replace")
+                result = data[start:start + size].decode("utf-16-be", errors="replace")
         elif kind == 8:
             need(at + 1, low + 1)
             result = UID(int.from_bytes(data[at + 1:at + 2 + low], "big"))
@@ -684,7 +687,7 @@ def plist_dump(value, out=None):
         elif isinstance(v, str):
             b = v.encode("utf-8", "surrogatepass")
             write(b"s%d:" % len(b) + b)
-        elif isinstance(v, bytes):
+        elif isinstance(v, DATA):
             write(b"d%d:" % len(v))
             write(v)
         elif isinstance(v, list):
@@ -770,7 +773,7 @@ def cbor_encode(value):
             _cbor_head(0, v, out) if v >= 0 else _cbor_head(1, -1 - v, out)
         elif isinstance(v, float):
             _cbor_float(v, out)
-        elif isinstance(v, bytes):
+        elif isinstance(v, DATA):
             _cbor_head(2, len(v), out)
             out.extend(v)
         elif isinstance(v, str):
@@ -1587,7 +1590,7 @@ def _from_plist(v):
         return Tagged(1, float(v) + 978307200.0)
     if isinstance(v, int) and not isinstance(v, bool):
         return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
-    if isinstance(v, (bool, float, str, bytes)) or v is None:
+    if isinstance(v, (bool, float, str) + DATA) or v is None:
         return v
     if isinstance(v, list):
         return [_from_plist(x) for x in v]
@@ -1647,7 +1650,7 @@ def _v1_snapshot(entry):
     masks = []
     for key in ("lc", "dlc"):
         mask = s.get(key)
-        if key in s and not isinstance(mask, bytes):
+        if key in s and not isinstance(mask, DATA):
             _fail("snapshot %s is not data" % key)
         if mask is not None and len(mask) not in (0, 256):
             _fail("snapshot layer mask length")
@@ -1680,7 +1683,7 @@ def _v1_snapshot(entry):
                 _fail("invalid file snapshot")
         selection = kind == 5
         expected = (shi - slo + 1 if selected > 0 else 0) if selection else hi - lo + 1
-        ds = s.get("ds") if isinstance(s.get("ds"), bytes) else b""
+        ds = s.get("ds") if isinstance(s.get("ds"), DATA) else b""
         if len(ds) % 2 or len(ds) // 2 != expected:
             _fail("invalid file snapshot")
         if expected > 0:
@@ -1787,7 +1790,7 @@ class History:
 def _legacy_voxels(root):
     version = _int_value(root.get("v"), 0)
     chunks, arrays = root.get("chunks"), root.get("voxels")
-    if not isinstance(chunks, bytes) or not isinstance(arrays, list) or not all(isinstance(a, bytes) for a in arrays) \
+    if not isinstance(chunks, DATA) or not isinstance(arrays, list) or not all(isinstance(a, DATA) for a in arrays) \
             or len(chunks) != 16 * len(arrays):
         _fail("legacy voxel arrays")
     cells = []
@@ -1825,8 +1828,8 @@ def _v1_contents(encoding, plist):
     if not isinstance(root, dict):
         _fail("object contents")
     if _int_value(root.get("v"), 0) < 4:
-        if not isinstance(root.get("chunks"), bytes) or not isinstance(root.get("voxels"), list) \
-                or not all(isinstance(a, bytes) for a in root["voxels"]):
+        if not isinstance(root.get("chunks"), DATA) or not isinstance(root.get("voxels"), list) \
+                or not all(isinstance(a, DATA) for a in root["voxels"]):
             _fail("legacy voxel arrays")
         return ObjectContents(encoding, root, plist, [])
     entries = root.get("snapshots")
@@ -2081,7 +2084,7 @@ def read_palette(settings_bytes, png_bytes):
     split = lambda rgba: [tuple(rgba[i:i + 4]) for i in range(0, min(len(rgba), 1020), 4)]
     if settings is not None:
         colors = settings.get("colors")
-        if isinstance(colors, bytes) and not colors.startswith(PLIST) and len(colors) % 4 == 0:
+        if isinstance(colors, DATA) and colors[:len(PLIST)] != PLIST and len(colors) % 4 == 0:
             return Palette("settings", split(colors), _materials(settings), settings)
         if strip is not None:
             return Palette("settings+png", split(strip), _materials(settings), settings)
