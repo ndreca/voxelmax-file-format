@@ -1,40 +1,42 @@
 //! Scene packages (SPEC §1, docs/): a `.vmax` directory, a `Name.vmax.zip`, or a
 //! single-file ZIP `.vmax`, with scene.json, palettes and animations.vmaxa.
+//! Values missing from scene.json or the animation file, or of the wrong type,
+//! read as `None` (interop/vectors/README.md, "Scene summary").
 use crate::hash::{crc32, sha256_hex};
 use crate::object::{self, Contents};
 use crate::plist::{self, Value};
-use crate::summary::{g17, geometry, metadata_hash};
+use crate::summary::{g17, geometry};
 use crate::{bad, codec, lzfse};
-use serde_json::Value as Json;
+use miniz_oxide::inflate::TINFLStatus;
+use serde_json::{Number, Value as Json};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
-use std::io::{ErrorKind, Result};
+use std::io::Result;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rotation {
     /// `t_r`: axis x, y, z and angle in radians.
-    AxisAngle([f64; 4]),
-    /// Obsolete `t_a`: Euler angles in radians.
-    Euler([f64; 3]),
+    AxisAngle(Option<[f64; 4]>),
+    /// Obsolete `t_a`, used when `t_r` is absent: Euler angles in radians.
+    Euler(Option<[f64; 3]>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transform {
-    pub translation: [f64; 3],
+    pub translation: Option<[f64; 3]>,
     pub rotation: Rotation,
-    pub scale: [f64; 3],
+    pub scale: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
-    pub id: String,
+    pub id: Option<String>,
     pub name: Option<String>,
     pub parent: Option<String>,
     pub group_type: Option<String>,
     pub hidden: bool,
-    pub transform: Transform,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,12 +79,12 @@ pub struct Palette {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
-    pub id: String,
+    pub id: Option<String>,
     pub name: Option<String>,
     pub parent: Option<String>,
-    pub data: String,
-    pub pal: String,
-    pub hist: String,
+    pub data: Option<String>,
+    pub pal: Option<String>,
+    pub hist: Option<String>,
     pub hidden: bool,
     pub transform: Transform,
     pub contents: ObjectContents,
@@ -91,58 +93,59 @@ pub struct Object {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValue {
-    Vector3([f64; 3]),
-    Quaternion([f64; 4]),
-    Scalar(f64),
+    Vector3([Option<f64>; 3]),
+    Quaternion([Option<f64>; 4]),
+    Scalar(Option<f64>),
     Boolean(bool),
-    Other(String),
+    /// Any other kind, or a known kind without a usable value.
+    Other(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keyframe {
-    pub time: f64,
-    pub interpolation: String,
+    pub time: Option<f64>,
+    pub interpolation: Option<String>,
     pub value: KeyValue,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
-    pub id: String,
-    pub target_id: String,
-    pub channel: String,
+    pub id: Option<String>,
+    pub target_id: Option<String>,
+    pub channel: Option<String>,
     pub keyframes: Vec<Keyframe>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Marker {
-    pub time: f64,
-    pub name: String,
-    pub color: i64,
+    pub time: Option<f64>,
+    pub name: Option<String>,
+    pub color: Option<Number>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
-    pub id: String,
-    pub name: String,
-    pub duration: f64,
-    pub frame_rate: f64,
-    pub loop_mode: String,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub duration: Option<f64>,
+    pub frame_rate: Option<f64>,
+    pub loop_mode: Option<String>,
     pub tracks: Vec<Track>,
     pub markers: Vec<Marker>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Play {
-    pub element_id: String,
+    pub element_id: Option<String>,
     pub clip_id: Option<String>,
     pub start_time: f64,
     pub playback_speed: f64,
-    pub repeat_count: Option<i64>,
+    pub repeat_count: Option<Number>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animation {
-    pub format_version: i64,
+    pub format_version: Option<Number>,
     pub clips: Vec<Clip>,
     pub scene_composition: Vec<Play>,
     pub json: Json,
@@ -150,10 +153,12 @@ pub struct Animation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
-    pub version: i64,
+    pub version: Option<i64>,
     pub groups: Vec<Group>,
     pub objects: Vec<Object>,
-    pub animation: Option<Animation>,
+    /// `None` without animations.vmaxa; an error when it is not UTF-8 JSON
+    /// with an object at its root.
+    pub animation: Option<std::result::Result<Animation, String>>,
     pub json: Json,
 }
 
@@ -161,18 +166,15 @@ struct ZipEntry {
     method: u16,
     flags: u16,
     crc: u32,
-    compressed: usize,
-    size: usize,
-    offset: usize,
+    compressed: u64,
+    size: u64,
+    offset: u64,
+    name: Vec<u8>,
 }
 
 enum Package {
     Directory(PathBuf),
-    Zip {
-        bytes: Vec<u8>,
-        entries: HashMap<String, ZipEntry>,
-        prefix: String,
-    },
+    Files(HashMap<String, Vec<u8>>),
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -184,40 +186,71 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn zip_entries(bytes: &[u8]) -> Result<HashMap<String, ZipEntry>> {
-    let invalid = || bad("invalid ZIP archive");
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at + 8)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
+fn index(v: u64) -> Option<usize> {
+    usize::try_from(v).ok()
+}
+
+/// The central directory, ZIP64 included; the last entry of a name wins.
+fn zip_entries(bytes: &[u8]) -> Option<HashMap<String, ZipEntry>> {
     let search_from = bytes.len().saturating_sub(22 + 0xffff);
     let eocd = (search_from..bytes.len().saturating_sub(21))
         .rev()
-        .find(|&i| bytes[i..].starts_with(b"PK\x05\x06"))
-        .ok_or_else(invalid)?;
-    let count = usize::from(u16_at(bytes, eocd + 10).ok_or_else(invalid)?);
-    let mut at = u32_at(bytes, eocd + 16).ok_or_else(invalid)? as usize;
+        .find(|&i| bytes[i..].starts_with(b"PK\x05\x06"))?;
+    let mut count = u64::from(u16_at(bytes, eocd + 10)?);
+    let mut at = u64::from(u32_at(bytes, eocd + 16)?);
+    if eocd >= 20 && bytes[eocd - 20..].starts_with(b"PK\x06\x07") {
+        let record = index(u64_at(bytes, eocd - 12)?)?;
+        if !bytes.get(record..)?.starts_with(b"PK\x06\x06") {
+            return None;
+        }
+        count = u64_at(bytes, record + 32)?;
+        at = u64_at(bytes, record + 48)?;
+    }
+    let mut at = index(at)?;
     let mut entries = HashMap::new();
     for _ in 0..count {
-        let h = bytes.get(at..at + 46).ok_or_else(invalid)?;
+        let h = bytes.get(at..at.checked_add(46)?)?;
         if !h.starts_with(b"PK\x01\x02") {
-            return Err(invalid());
+            return None;
         }
         let field = |o: usize| u16_at(h, o).map_or(0, usize::from);
-        let word = |o: usize| u32_at(h, o).unwrap_or(0);
-        let name_len = field(28);
-        let name = bytes.get(at + 46..at + 46 + name_len).ok_or_else(invalid)?;
+        let word = |o: usize| u32_at(h, o).map_or(0, u64::from);
+        let name = bytes.get(at + 46..at + 46 + field(28))?.to_vec();
+        let mut extra = bytes.get(at + 46 + name.len()..at + 46 + name.len() + field(30))?;
+        let mut sizes = [word(24), word(20), word(42)];
+        while let (Some(id), Some(len)) = (u16_at(extra, 0), u16_at(extra, 2)) {
+            let body = extra.get(4..4 + usize::from(len))?;
+            if id == 1 {
+                let mut values = body
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|v| u64::from_le_bytes(*v));
+                for s in sizes.iter_mut().filter(|s| **s == u64::from(u32::MAX)) {
+                    *s = values.next()?;
+                }
+            }
+            extra = &extra[4 + usize::from(len)..];
+        }
         let entry = ZipEntry {
             flags: field(8) as u16,
             method: field(10) as u16,
-            crc: word(16),
-            compressed: word(20) as usize,
-            size: word(24) as usize,
-            offset: word(42) as usize,
+            crc: word(16) as u32,
+            size: sizes[0],
+            compressed: sizes[1],
+            offset: sizes[2],
+            name,
         };
-        if [word(20), word(24), word(42)].contains(&u32::MAX) {
-            return Err(bad("ZIP64 archives are not supported"));
-        }
-        entries.insert(String::from_utf8_lossy(name).into_owned(), entry);
-        at += 46 + name_len + field(30) + field(32);
+        at += 46 + entry.name.len() + field(30) + field(32);
+        entries.insert(String::from_utf8_lossy(&entry.name).into_owned(), entry);
     }
-    Ok(entries)
+    Some(entries)
 }
 
 fn zip_read(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>> {
@@ -225,106 +258,96 @@ fn zip_read(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>> {
     if e.flags & 1 != 0 {
         return Err(bad("encrypted ZIP entry"));
     }
+    let offset = index(e.offset).ok_or_else(invalid)?;
     let local = bytes
-        .get(e.offset..e.offset + 30)
+        .get(offset..offset.saturating_add(30))
         .filter(|h| h.starts_with(b"PK\x03\x04"))
         .ok_or_else(invalid)?;
-    let start = e.offset
-        + 30
-        + usize::from(u16_at(local, 26).unwrap_or(0))
-        + usize::from(u16_at(local, 28).unwrap_or(0));
-    let data = bytes
-        .get(start..start.saturating_add(e.compressed))
+    let name_len = usize::from(u16_at(local, 26).unwrap_or(0));
+    let start = offset + 30 + name_len + usize::from(u16_at(local, 28).unwrap_or(0));
+    if bytes.get(offset + 30..offset + 30 + name_len) != Some(&e.name[..]) {
+        return Err(invalid());
+    }
+    let size = index(e.size)
+        .filter(|&n| n <= codec::LIMIT)
+        .ok_or_else(invalid)?;
+    let data = index(e.compressed)
+        .and_then(|n| bytes.get(start..start.checked_add(n)?))
         .ok_or_else(invalid)?;
     let out = match e.method {
-        0 if e.compressed == e.size => data.to_vec(),
-        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, e.size)
-            .map_err(|_| invalid())?,
+        0 if data.len() == size => data.to_vec(),
+        8 => {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(data, size).map_err(|_| invalid())?
+        }
         _ => return Err(bad("unsupported ZIP compression method")),
     };
-    if out.len() != e.size || crc32(&out) != e.crc {
+    if out.len() != size || crc32(&out) != e.crc {
         return Err(invalid());
     }
     Ok(out)
 }
 
+/// Every file of a zipped scene: entries at the root when it holds
+/// scene.json, otherwise those under the first top-level `*.vmax/` folder.
+fn unzip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(bad("not a scene directory or ZIP archive"));
+    }
+    let entries = zip_entries(bytes).ok_or_else(|| bad("invalid ZIP archive"))?;
+    let files = || entries.keys().filter(|n| !n.ends_with('/'));
+    let prefix = if files().any(|n| n == "scene.json") {
+        String::new()
+    } else {
+        files()
+            .filter_map(|n| n.split_once('/').map(|(root, _)| root))
+            .filter(|root| root.ends_with(".vmax"))
+            .min()
+            .map_or(String::new(), |root| format!("{root}/"))
+    };
+    files()
+        .filter(|n| n.starts_with(&prefix) && !n.starts_with("__MACOSX/"))
+        .map(|n| Ok((n[prefix.len()..].to_owned(), zip_read(bytes, &entries[n])?)))
+        .collect()
+}
+
 impl Package {
     fn open(path: &Path) -> Result<Package> {
         if path.is_dir() {
-            return Ok(Package::Directory(path.to_path_buf()));
-        }
-        Package::zip(fs::read(path)?)
-    }
-
-    fn zip(bytes: Vec<u8>) -> Result<Package> {
-        if !bytes.starts_with(b"PK\x03\x04") {
-            return Err(bad("not a scene directory or ZIP archive"));
-        }
-        let entries = zip_entries(&bytes)?;
-        let prefix = if entries.contains_key("scene.json") {
-            String::new()
+            Ok(Package::Directory(path.to_path_buf()))
         } else {
-            let mut folders: Vec<&str> = entries
-                .keys()
-                .filter_map(|n| n.strip_suffix("/scene.json"))
-                .filter(|f| f.ends_with(".vmax") && !f.contains('/'))
-                .collect();
-            folders.sort_unstable();
-            folders.dedup();
-            match folders[..] {
-                [folder] => format!("{folder}/"),
-                [] => return Err(bad("the archive holds no scene.json")),
-                _ => return Err(bad("the archive holds more than one scene")),
-            }
-        };
-        Ok(Package::Zip {
-            bytes,
-            entries,
-            prefix,
-        })
+            Ok(Package::Files(unzip(&fs::read(path)?)?))
+        }
     }
 
-    /// `None` when the file does not exist.
-    fn read(&self, name: &str) -> Option<Result<Vec<u8>>> {
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-            return Some(Err(bad(
-                "file names in scene.json must name files at the package root",
-            )));
-        }
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
         match self {
-            Package::Directory(dir) => match fs::read(dir.join(name)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                other => Some(other),
-            },
-            Package::Zip {
-                bytes,
-                entries,
-                prefix,
-            } => entries
-                .get(&format!("{prefix}{name}"))
-                .map(|e| zip_read(bytes, e)),
+            Package::Directory(dir) => fs::read(dir.join(name)).ok(),
+            Package::Files(files) => files.get(name).cloned(),
         }
     }
 }
 
+/// A file name the scene may reference: no folders, not empty, `.` or `..`.
+fn plain(name: Option<&String>) -> Option<&str> {
+    name.map(String::as_str)
+        .filter(|n| !["", ".", ".."].contains(n) && !n.contains(['/', '\\']))
+}
+
 fn png_strip(png: &[u8]) -> Option<Vec<[u8; 4]>> {
-    let rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
-    let mut at = 0;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut at = 8;
     let mut header: Option<&[u8]> = None;
     let mut idat = Vec::new();
-    loop {
-        let len = u32::from_be_bytes(rest.get(at..at + 4)?.try_into().ok()?) as usize;
-        let chunk = rest.get(at + 4..(at + 8).checked_add(len)?)?;
-        let crc = u32::from_be_bytes(rest.get(at + 8 + len..at + 12 + len)?.try_into().ok()?);
-        if crc32(chunk) != crc {
-            return None;
-        }
-        let (kind, body) = chunk.split_at(4);
-        match (kind, header) {
-            (b"IHDR", None) if len == 13 => header = Some(body),
-            (_, None) => return None,
-            (b"IDAT", _) => idat.extend_from_slice(body),
-            (b"IEND", _) => break,
+    while at + 8 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().ok()?) as usize;
+        let body = png.get(at + 8..(at + 12).checked_add(len)?)?;
+        let body = &body[..len];
+        match &png[at + 4..at + 8] {
+            b"IHDR" if len == 13 => header = Some(body),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
             _ => {}
         }
         at += 12 + len;
@@ -337,21 +360,26 @@ fn png_strip(png: &[u8]) -> Option<Vec<[u8; 4]>> {
         2 => 3,
         _ => return None,
     };
-    if height != 1
-        || !(1..=256).contains(&width)
-        || h[8] != 8
-        || h[10] != 0
-        || h[11] != 0
-        || h[12] != 0
-    {
+    if height != 1 || !(1..=256).contains(&width) || h[8] != 8 || h[10..13] != [0, 0, 0] {
         return None;
     }
-    let mut row =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, 1 + width * channels)
-            .ok()?;
-    if row.len() != 1 + width * channels {
+    let need = 1 + width * channels;
+    let mut row = match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, need + 1) {
+        Ok(out) => out,
+        Err(e)
+            if matches!(
+                e.status,
+                TINFLStatus::HasMoreOutput | TINFLStatus::FailedCannotMakeProgress
+            ) =>
+        {
+            e.output
+        }
+        Err(_) => return None,
+    };
+    if row.len() < need {
         return None;
     }
+    row.truncate(need);
     let filter = row.remove(0);
     if filter > 4 {
         return None;
@@ -381,15 +409,12 @@ fn settings_counts(v: &Value) -> bool {
         && matches!(v.get("current"), Some(Value::Int(_)))
         && v.get("name").and_then(Value::as_str).is_some()
         && matches!(v.get("type"), Some(Value::Int(_)))
-        && matches!(
-            v.get("transparency"),
-            Some(Value::Int(_) | Value::Real32(_) | Value::Real64(_))
-        )
+        && plist_number(v.get("transparency")).is_some()
         && v.get("cmt")
             .is_none_or(|c| c.as_str().is_some_and(|c| MIX.contains(&c)))
 }
 
-fn number(v: Option<&Value>) -> Option<f64> {
+fn plist_number(v: Option<&Value>) -> Option<f64> {
     match v? {
         Value::Int(i) => Some(*i as f64),
         Value::Real32(f) => Some(f64::from(*f)),
@@ -399,36 +424,33 @@ fn number(v: Option<&Value>) -> Option<f64> {
 }
 
 fn material(m: &Value) -> Material {
-    let md = m.get("md");
-    let medium = match (
-        number(md.and_then(|d| d.get("t"))),
-        number(md.and_then(|d| d.get("i"))),
-        number(md.and_then(|d| d.get("a"))),
-    ) {
+    let md = |k: &str| plist_number(m.get("md").and_then(|d| d.get(k)));
+    let medium = match (md("t"), md("i"), md("a")) {
         (Some(t), Some(i), Some(a)) => Some([t, i, a]),
         _ => None,
     };
     Material {
         mi: m.get("mi").and_then(Value::as_str).map(str::to_owned),
-        sic: number(m.get("sic")),
-        mc: number(m.get("mc")),
-        rc: number(m.get("rc")),
+        sic: plist_number(m.get("sic")),
+        mc: plist_number(m.get("mc")),
+        rc: plist_number(m.get("rc")),
         shadows: !matches!(m.get("sh"), Some(Value::Bool(false))),
         medium,
         name: m.get("nm").and_then(Value::as_str).map(str::to_owned),
     }
 }
 
-fn palette(package: &Package, pal: &str) -> Palette {
-    let file = |name: &str| package.read(name).and_then(Result::ok);
-    let settings_name = pal
-        .strip_suffix(".png")
-        .map_or(pal.to_owned(), |base| format!("{base}.settings.vmaxpsb"));
-    let png = file(pal);
-    let strip = png.as_deref().and_then(png_strip);
-    let settings = file(&settings_name)
+fn palette(package: &Package, pal: Option<&str>) -> Palette {
+    let png = pal.and_then(|p| package.read(p));
+    let settings = pal
+        .map(|p| {
+            p.strip_suffix(".png")
+                .map_or(p.to_owned(), |base| format!("{base}.settings.vmaxpsb"))
+        })
+        .and_then(|name| package.read(&name))
         .and_then(|b| plist::parse(&b).ok())
         .filter(settings_counts);
+    let strip = png.as_deref().and_then(png_strip);
     let Some(settings) = settings else {
         let (source, colors) = match (strip, png) {
             (Some(c), _) => (PaletteSource::Png, c),
@@ -456,6 +478,7 @@ fn palette(package: &Package, pal: &str) -> Palette {
         .and_then(Value::as_array)
         .unwrap_or(&[])
         .iter()
+        .filter(|m| m.as_dict().is_some())
         .map(material)
         .collect();
     Palette {
@@ -466,27 +489,24 @@ fn palette(package: &Package, pal: &str) -> Palette {
     }
 }
 
-fn contents(package: &Package, data: &str) -> ObjectContents {
-    let bytes = match package.read(data) {
-        None => return ObjectContents::Missing,
-        Some(Err(e)) => return ObjectContents::Error(e.to_string()),
-        Some(Ok(b)) => b,
+fn voxel_scndata(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"VXC\x1a") && bytes.get(4).is_some_and(|t| t & 0xc0 == 0x80) {
+        return true;
+    }
+    bytes.starts_with(b"bvx")
+        && lzfse::decode(bytes, codec::LIMIT)
+            .is_ok_and(|(inflated, _)| !inflated.windows(15).any(|w| w == b"NSKeyedArchiver"))
+}
+
+fn contents(package: &Package, data: Option<&str>) -> ObjectContents {
+    let Some(name) = data else {
+        return ObjectContents::Error("the data file name names no file in the package".into());
     };
-    if data.ends_with(".scndata") {
-        let compact =
-            bytes.starts_with(b"VXC\x1a") && bytes.get(4).is_some_and(|t| t & 0xc0 == 0x80);
-        if !compact {
-            if !bytes.starts_with(b"bvx") {
-                return ObjectContents::Mesh;
-            }
-            match lzfse::decode(&bytes, codec::LIMIT) {
-                Ok((inflated, _)) if inflated.windows(15).any(|w| w == b"NSKeyedArchiver") => {
-                    return ObjectContents::Mesh
-                }
-                Ok(_) => {}
-                Err(e) => return ObjectContents::Error(e.to_string()),
-            }
-        }
+    let Some(bytes) = package.read(name) else {
+        return ObjectContents::Missing;
+    };
+    if name.ends_with(".scndata") && !voxel_scndata(&bytes) {
+        return ObjectContents::Mesh;
     }
     match object::read_contents(&bytes) {
         Ok(c) => ObjectContents::Voxels(Box::new(c)),
@@ -494,168 +514,105 @@ fn contents(package: &Package, data: &str) -> ObjectContents {
     }
 }
 
-fn string(v: &Json, key: &str) -> Option<String> {
-    v.get(key).and_then(Json::as_str).map(str::to_owned)
+fn string(v: Option<&Json>) -> Option<String> {
+    v.and_then(Json::as_str).map(str::to_owned)
 }
 
-fn required(v: &Json, key: &str) -> Result<String> {
-    string(v, key).ok_or_else(|| bad(format!("missing string {key}")))
-}
-
-fn num(v: Option<&Json>, what: &str) -> Result<f64> {
+fn num(v: Option<&Json>) -> Option<f64> {
     v.and_then(Json::as_f64)
-        .ok_or_else(|| bad(format!("{what} is not a number")))
 }
 
-fn vector<const N: usize>(v: Option<&Json>, what: &str) -> Option<Result<[f64; N]>> {
-    let items = v?.as_array().filter(|a| a.len() == N);
-    Some(
-        items
-            .ok_or_else(|| bad(format!("{what} needs {N} numbers")))
-            .and_then(|a| {
-                let mut out = [0.0; N];
-                for (o, x) in out.iter_mut().zip(a) {
-                    *o = num(Some(x), what)?;
-                }
-                Ok(out)
-            }),
-    )
+/// A number equal to an integer, kept as written.
+fn int(v: Option<&Json>) -> Option<Number> {
+    match v? {
+        Json::Number(n) if n.as_f64().is_some_and(|d| d.fract() == 0.0) => Some(n.clone()),
+        _ => None,
+    }
 }
 
-fn transform(v: &Json, euler: bool) -> Result<Transform> {
-    let missing = |k: &str| bad(format!("missing {k}"));
-    let rotation = match vector::<4>(v.get("t_r"), "t_r") {
-        Some(r) => Rotation::AxisAngle(r?),
-        None if euler => {
-            Rotation::Euler(vector::<3>(v.get("t_a"), "t_a").ok_or_else(|| missing("t_r or t_a"))??)
-        }
-        None => return Err(missing("t_r")),
-    };
-    Ok(Transform {
-        translation: vector(v.get("t_p"), "t_p").ok_or_else(|| missing("t_p"))??,
-        rotation,
-        scale: vector(v.get("t_s"), "t_s").ok_or_else(|| missing("t_s"))??,
-    })
+fn vector<const N: usize>(v: Option<&Json>) -> Option<[f64; N]> {
+    let items = v?.as_array().filter(|a| a.len() == N)?;
+    let mut out = [0.0; N];
+    for (o, x) in out.iter_mut().zip(items) {
+        *o = x.as_f64()?;
+    }
+    Some(out)
 }
 
-fn array<'a>(v: &'a Json, key: &str) -> Result<&'a [Json]> {
+fn array<'a>(v: &'a Json, key: &str) -> &'a [Json] {
     v.get(key)
         .and_then(Json::as_array)
-        .map(Vec::as_slice)
-        .ok_or_else(|| bad(format!("missing array {key}")))
+        .map_or(&[], Vec::as_slice)
 }
 
-fn integer(v: Option<&Json>, what: &str) -> Result<i64> {
-    v.and_then(Json::as_i64)
-        .ok_or_else(|| bad(format!("{what} is not an integer")))
-}
-
-fn key_value(v: &Json) -> Result<KeyValue> {
-    let kind = required(v, "kind")?;
-    let payload = v.get(kind.as_str());
-    let component = |p: &Json, axis: &str| num(p.get(axis), "keyframe value");
-    Ok(match (kind.as_str(), payload) {
-        ("vector3", Some(p)) => {
-            KeyValue::Vector3([component(p, "x")?, component(p, "y")?, component(p, "z")?])
+fn key_value(v: Option<&Json>) -> KeyValue {
+    let kind = string(v.and_then(|v| v.get("kind")));
+    let body = kind.as_deref().and_then(|k| v?.get(k));
+    let part = |axis: &str| num(body.and_then(|b| b.get(axis)));
+    match (kind.as_deref(), body) {
+        (Some("vector3"), Some(b)) if b.is_object() => {
+            KeyValue::Vector3([part("x"), part("y"), part("z")])
         }
-        ("quaternion", Some(p)) => KeyValue::Quaternion([
-            component(p, "x")?,
-            component(p, "y")?,
-            component(p, "z")?,
-            component(p, "w")?,
-        ]),
-        ("scalar", p) => KeyValue::Scalar(num(p, "scalar keyframe value")?),
-        ("boolean", p) => KeyValue::Boolean(
-            p.and_then(Json::as_bool)
-                .ok_or_else(|| bad("boolean keyframe value"))?,
-        ),
-        ("vector3" | "quaternion", None) => {
-            return Err(bad("keyframe value without its components"))
+        (Some("quaternion"), Some(b)) if b.is_object() => {
+            KeyValue::Quaternion([part("x"), part("y"), part("z"), part("w")])
         }
+        (Some("scalar"), b) => KeyValue::Scalar(num(b)),
+        (Some("boolean"), Some(Json::Bool(b))) => KeyValue::Boolean(*b),
         _ => KeyValue::Other(kind),
-    })
+    }
 }
 
-fn animation(json: Json) -> Result<Animation> {
-    let clips = match json.get("clips") {
-        None => Vec::new(),
-        Some(_) => array(&json, "clips")?
-            .iter()
-            .map(|c| {
-                let tracks = array(c, "tracks")?
-                    .iter()
-                    .map(|t| {
-                        let keyframes = array(t, "keyframes")?
-                            .iter()
-                            .map(|k| {
-                                Ok(Keyframe {
-                                    time: num(k.get("time"), "time")?,
-                                    interpolation: required(k, "interpolation")?,
-                                    value: key_value(
-                                        k.get("value")
-                                            .ok_or_else(|| bad("keyframe without value"))?,
-                                    )?,
-                                })
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok(Track {
-                            id: required(t, "id")?,
-                            target_id: required(t, "targetID")?,
-                            channel: required(t, "channel")?,
-                            keyframes,
+fn animation(json: Json) -> Animation {
+    let clips = array(&json, "clips")
+        .iter()
+        .map(|c| Clip {
+            id: string(c.get("id")),
+            name: string(c.get("name")),
+            duration: num(c.get("duration")),
+            frame_rate: num(c.get("frameRate")),
+            loop_mode: string(c.get("loopMode")),
+            tracks: array(c, "tracks")
+                .iter()
+                .map(|t| Track {
+                    id: string(t.get("id")),
+                    target_id: string(t.get("targetID")),
+                    channel: string(t.get("channel")),
+                    keyframes: array(t, "keyframes")
+                        .iter()
+                        .map(|k| Keyframe {
+                            time: num(k.get("time")),
+                            interpolation: string(k.get("interpolation")),
+                            value: key_value(k.get("value").filter(|v| v.is_object())),
                         })
-                    })
-                    .collect::<Result<_>>()?;
-                let markers = array(c, "markers")?
-                    .iter()
-                    .map(|m| {
-                        Ok(Marker {
-                            time: num(m.get("time"), "time")?,
-                            name: required(m, "name")?,
-                            color: integer(m.get("color"), "color")?,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                Ok(Clip {
-                    id: required(c, "id")?,
-                    name: required(c, "name")?,
-                    duration: num(c.get("duration"), "duration")?,
-                    frame_rate: num(c.get("frameRate"), "frameRate")?,
-                    loop_mode: required(c, "loopMode")?,
-                    tracks,
-                    markers,
+                        .collect(),
                 })
-            })
-            .collect::<Result<_>>()?,
-    };
-    let scene_composition = match json.get("scene_composition") {
-        None => Vec::new(),
-        Some(_) => array(&json, "scene_composition")?
-            .iter()
-            .map(|p| {
-                Ok(Play {
-                    element_id: required(p, "element_id")?,
-                    clip_id: string(p, "clip_id"),
-                    start_time: p
-                        .get("start_time")
-                        .map_or(Ok(0.0), |v| num(Some(v), "start_time"))?,
-                    playback_speed: p
-                        .get("playback_speed")
-                        .map_or(Ok(1.0), |v| num(Some(v), "playback_speed"))?,
-                    repeat_count: p
-                        .get("repeat_count")
-                        .map(|v| integer(Some(v), "repeat_count"))
-                        .transpose()?,
+                .collect(),
+            markers: array(c, "markers")
+                .iter()
+                .map(|m| Marker {
+                    time: num(m.get("time")),
+                    name: string(m.get("name")),
+                    color: int(m.get("color")),
                 })
-            })
-            .collect::<Result<_>>()?,
-    };
-    Ok(Animation {
-        format_version: integer(json.get("format_version"), "format_version")?,
+                .collect(),
+        })
+        .collect();
+    let scene_composition = array(&json, "scene_composition")
+        .iter()
+        .map(|p| Play {
+            element_id: string(p.get("element_id")),
+            clip_id: string(p.get("clip_id")),
+            start_time: num(p.get("start_time")).unwrap_or(0.0),
+            playback_speed: num(p.get("playback_speed")).unwrap_or(1.0),
+            repeat_count: int(p.get("repeat_count")),
+        })
+        .collect();
+    Animation {
+        format_version: int(json.get("format_version")),
         clips,
         scene_composition,
         json,
-    })
+    }
 }
 
 impl Scene {
@@ -666,59 +623,69 @@ impl Scene {
 
     /// Reads a zipped scene held in memory.
     pub fn from_zip(bytes: Vec<u8>) -> Result<Scene> {
-        Scene::read(&Package::zip(bytes)?)
+        Scene::read(&Package::Files(unzip(&bytes)?))
     }
 
     fn read(package: &Package) -> Result<Scene> {
         let text = package
             .read("scene.json")
-            .ok_or_else(|| bad("missing scene.json"))??;
+            .ok_or_else(|| bad("missing scene.json"))?;
         let json: Json =
             serde_json::from_slice(&text).map_err(|e| bad(format!("scene.json: {e}")))?;
-        let version = integer(json.get("v"), "v")?;
-        let groups = match json.get("groups") {
-            None => Vec::new(),
-            Some(_) => array(&json, "groups")?
-                .iter()
-                .map(|g| {
-                    Ok(Group {
-                        id: required(g, "id")?,
-                        name: string(g, "name"),
-                        parent: string(g, "pid"),
-                        group_type: string(g, "groupType"),
-                        hidden: g.get("h") == Some(&Json::Bool(true)),
-                        transform: transform(g, false)?,
-                    })
-                })
-                .collect::<Result<_>>()?,
-        };
-        let objects = array(&json, "objects")?
+        let version = json.get("v").and_then(Json::as_i64);
+        let groups = array(&json, "groups")
             .iter()
-            .map(|o| {
-                let data = required(o, "data")?;
-                let pal = required(o, "pal")?;
-                Ok(Object {
-                    id: required(o, "id")?,
-                    name: string(o, "n"),
-                    parent: string(o, "pid"),
-                    hist: required(o, "hist")?,
+            .map(|g| Group {
+                id: string(g.get("id")),
+                name: string(g.get("name")),
+                parent: string(g.get("pid")),
+                group_type: string(g.get("groupType")),
+                hidden: g.get("h") == Some(&Json::Bool(true)),
+            })
+            .collect();
+        let raw = array(&json, "objects");
+        let nodes: Vec<(Option<&Json>, &Json)> =
+            if version == Some(2) && raw.first().is_some_and(Json::is_string) {
+                raw.chunks(2)
+                    .map(|p| (p.first(), p.get(1).unwrap_or(&Json::Null)))
+                    .collect()
+            } else {
+                raw.iter().map(|o| (o.get("id"), o)).collect()
+            };
+        let objects = nodes
+            .into_iter()
+            .map(|(id, o)| {
+                let data = string(o.get("data"));
+                let pal = string(o.get("pal"));
+                Object {
+                    id: string(id),
+                    name: string(o.get("n")),
+                    parent: string(o.get("pid")),
+                    hist: string(o.get("hist")),
                     hidden: o.get("h") == Some(&Json::Bool(true)),
-                    transform: transform(o, true)?,
-                    contents: contents(package, &data),
-                    palette: palette(package, &pal),
+                    transform: Transform {
+                        translation: vector(o.get("t_p")),
+                        rotation: match o.get("t_r") {
+                            Some(r) => Rotation::AxisAngle(vector(Some(r))),
+                            None => Rotation::Euler(vector(o.get("t_a"))),
+                        },
+                        scale: vector(o.get("t_s")),
+                    },
+                    contents: contents(package, plain(data.as_ref())),
+                    palette: palette(package, plain(pal.as_ref())),
                     data,
                     pal,
-                })
+                }
             })
-            .collect::<Result<_>>()?;
-        let animation = match package.read("animations.vmaxa") {
-            None => None,
-            Some(bytes) => {
-                let json = serde_json::from_slice(&bytes?)
-                    .map_err(|e| bad(format!("animations.vmaxa: {e}")))?;
-                Some(animation(json)?)
-            }
-        };
+            .collect();
+        let animation =
+            package.read("animations.vmaxa").map(|bytes| {
+                match serde_json::from_slice::<Json>(&bytes) {
+                    Ok(json) if json.is_object() => Ok(animation(json)),
+                    Ok(_) => Err("animations.vmaxa: the root is not an object".to_owned()),
+                    Err(e) => Err(format!("animations.vmaxa: {e}")),
+                }
+            });
         Ok(Scene {
             version,
             groups,
@@ -733,18 +700,22 @@ impl Scene {
         let _ = writeln!(
             out,
             "scene {} objects {} groups {}",
-            self.version,
+            integer(self.version),
             self.objects.len(),
             self.groups.len()
         );
         for (i, g) in self.groups.iter().enumerate() {
+            let kind = g
+                .group_type
+                .as_deref()
+                .filter(|k| ["geometry", "bone"].contains(k))
+                .unwrap_or("group");
             let _ = writeln!(
                 out,
-                "group {i} id {} name {} parent {} type {}",
+                "group {i} id {} name {} parent {} type {kind}",
                 text(&g.id),
-                optional(&g.name),
-                optional(&g.parent),
-                text(g.group_type.as_deref().unwrap_or("group"))
+                text(&g.name),
+                text(&g.parent),
             );
         }
         for (i, o) in self.objects.iter().enumerate() {
@@ -752,22 +723,41 @@ impl Scene {
         }
         match &self.animation {
             None => out.push_str("animation none\n"),
-            Some(a) => animation_lines(&mut out, a),
+            Some(Err(_)) => out.push_str("animation error\n"),
+            Some(Ok(a)) => animation_lines(&mut out, a),
         }
         out
     }
 }
 
-fn text(s: &str) -> String {
-    s.chars().map(|c| if c < ' ' { '?' } else { c }).collect()
+fn text(s: &Option<String>) -> String {
+    s.as_deref().map_or("-".into(), |s| {
+        s.chars().map(|c| if c < ' ' { '?' } else { c }).collect()
+    })
 }
 
-fn optional(s: &Option<String>) -> String {
-    s.as_deref().map_or("-".into(), text)
+fn number(v: Option<f64>) -> String {
+    v.map_or("-".into(), g17)
 }
 
-fn nums(v: &[f64]) -> String {
-    v.iter().map(|&x| g17(x)).collect::<Vec<_>>().join(",")
+fn integer(v: Option<i64>) -> String {
+    v.map_or("-".into(), |v| v.to_string())
+}
+
+/// The exact integer value: `{:.0}` expands an integral double in full.
+fn integral(v: &Option<Number>) -> String {
+    let Some(n) = v else { return "-".into() };
+    match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) => i.to_string(),
+        (_, Some(u)) => u.to_string(),
+        _ => format!("{:.0}", n.as_f64().unwrap_or(0.0) + 0.0),
+    }
+}
+
+fn nums(v: Option<&[f64]>) -> String {
+    v.map_or("-".into(), |v| {
+        v.iter().map(|&x| g17(x)).collect::<Vec<_>>().join(",")
+    })
 }
 
 fn object_lines(out: &mut String, i: usize, o: &Object) {
@@ -775,8 +765,8 @@ fn object_lines(out: &mut String, i: usize, o: &Object) {
         out,
         "object {i} id {} name {} parent {} data {} pal {} hist {} hidden {}",
         text(&o.id),
-        optional(&o.name),
-        optional(&o.parent),
+        text(&o.name),
+        text(&o.parent),
         text(&o.data),
         text(&o.pal),
         text(&o.hist),
@@ -784,20 +774,17 @@ fn object_lines(out: &mut String, i: usize, o: &Object) {
     );
     let t = &o.transform;
     let rotation = match &t.rotation {
-        Rotation::AxisAngle(r) => nums(r),
-        Rotation::Euler(e) => format!("euler {}", nums(e)),
+        Rotation::AxisAngle(r) => nums(r.as_ref().map(|r| &r[..])),
+        Rotation::Euler(e) => format!("euler {}", nums(e.as_ref().map(|e| &e[..]))),
     };
     let _ = writeln!(
         out,
         "object {i} transform {} {rotation} {}",
-        nums(&t.translation),
-        nums(&t.scale)
+        nums(t.translation.as_ref().map(|v| &v[..])),
+        nums(t.scale.as_ref().map(|v| &v[..]))
     );
     let contents = match &o.contents {
-        ObjectContents::Voxels(c) => match (metadata_hash(&c.metadata), c.voxels()) {
-            (Ok(_), Ok(mut v)) => geometry(&mut v),
-            _ => "error".into(),
-        },
+        ObjectContents::Voxels(c) => c.voxels().map_or("error".into(), |mut v| geometry(&mut v)),
         ObjectContents::Mesh => "mesh".into(),
         ObjectContents::Missing => "missing".into(),
         ObjectContents::Error(_) => "error".into(),
@@ -818,24 +805,18 @@ fn object_lines(out: &mut String, i: usize, o: &Object) {
         p.colors.len(),
         sha256_hex(&rgba)
     );
-    if matches!(
-        p.source,
-        PaletteSource::Settings | PaletteSource::SettingsPng
-    ) {
-        for m in &p.materials {
-            let n = |v: Option<f64>| v.map_or("-".into(), g17);
-            let _ = writeln!(
-                out,
-                "object {i} material {} sic {} mc {} rc {} shadows {} medium {} name {}",
-                optional(&m.mi),
-                n(m.sic),
-                n(m.mc),
-                n(m.rc),
-                u8::from(m.shadows),
-                m.medium.map_or("none".into(), |md| nums(&md)),
-                optional(&m.name)
-            );
-        }
+    for m in &p.materials {
+        let _ = writeln!(
+            out,
+            "object {i} material {} sic {} mc {} rc {} shadows {} medium {} name {}",
+            text(&m.mi),
+            number(m.sic),
+            number(m.mc),
+            number(m.rc),
+            u8::from(m.shadows),
+            m.medium.map_or("none".into(), |md| nums(Some(&md))),
+            text(&m.name)
+        );
     }
 }
 
@@ -843,7 +824,7 @@ fn animation_lines(out: &mut String, a: &Animation) {
     let _ = writeln!(
         out,
         "animation {} clips {} plays {}",
-        a.format_version,
+        integral(&a.format_version),
         a.clips.len(),
         a.scene_composition.len()
     );
@@ -853,8 +834,8 @@ fn animation_lines(out: &mut String, a: &Animation) {
             "clip {c} id {} name {} duration {} fps {} loop {} tracks {} markers {}",
             text(&clip.id),
             text(&clip.name),
-            g17(clip.duration),
-            g17(clip.frame_rate),
+            number(clip.duration),
+            number(clip.frame_rate),
             text(&clip.loop_mode),
             clip.tracks.len(),
             clip.markers.len()
@@ -869,17 +850,19 @@ fn animation_lines(out: &mut String, a: &Animation) {
                 track.keyframes.len()
             );
             for (k, key) in track.keyframes.iter().enumerate() {
+                let parts =
+                    |v: &[Option<f64>]| v.iter().map(|&x| number(x)).collect::<Vec<_>>().join(",");
                 let value = match &key.value {
-                    KeyValue::Vector3(v) => format!("vector3 {}", nums(v)),
-                    KeyValue::Quaternion(q) => format!("quaternion {}", nums(q)),
-                    KeyValue::Scalar(s) => format!("scalar {}", g17(*s)),
+                    KeyValue::Vector3(v) => format!("vector3 {}", parts(v)),
+                    KeyValue::Quaternion(q) => format!("quaternion {}", parts(q)),
+                    KeyValue::Scalar(s) => format!("scalar {}", number(*s)),
                     KeyValue::Boolean(b) => format!("boolean {b}"),
                     KeyValue::Other(kind) => format!("{} -", text(kind)),
                 };
                 let _ = writeln!(
                     out,
                     "key {c} {t} {k} time {} interpolation {} value {value}",
-                    g17(key.time),
+                    number(key.time),
                     text(&key.interpolation)
                 );
             }
@@ -888,9 +871,9 @@ fn animation_lines(out: &mut String, a: &Animation) {
             let _ = writeln!(
                 out,
                 "marker {c} {m} time {} name {} color {}",
-                g17(marker.time),
+                number(marker.time),
                 text(&marker.name),
-                marker.color
+                integral(&marker.color)
             );
         }
     }
@@ -899,10 +882,10 @@ fn animation_lines(out: &mut String, a: &Animation) {
             out,
             "play {p} element {} clip {} start {} speed {} repeat {}",
             text(&play.element_id),
-            optional(&play.clip_id),
+            text(&play.clip_id),
             g17(play.start_time),
             g17(play.playback_speed),
-            play.repeat_count.map_or("-".into(), |r| r.to_string())
+            integral(&play.repeat_count)
         );
     }
 }
@@ -957,5 +940,73 @@ mod tests {
         let mut damaged = png(0, &[1, 2, 3, 4], 6);
         damaged[20] ^= 1;
         assert_eq!(png_strip(&damaged), None);
+    }
+
+    fn zip64(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let offset = out.len() as u64;
+            out.extend_from_slice(b"PK\x03\x04\x2d\0\0\0\0\0\0\0\0\0");
+            out.extend_from_slice(&crc32(data).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes().repeat(2));
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02\x2d\0\x2d\0\0\0\0\0\0\0\0\0");
+            central.extend_from_slice(&crc32(data).to_le_bytes());
+            central.extend_from_slice(&[0xff; 8]);
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&28u16.to_le_bytes());
+            central.extend_from_slice(&[0; 10]);
+            central.extend_from_slice(&[0xff; 4]);
+            central.extend_from_slice(name.as_bytes());
+            central.extend_from_slice(&1u16.to_le_bytes());
+            central.extend_from_slice(&24u16.to_le_bytes());
+            for v in [data.len() as u64, data.len() as u64, offset] {
+                central.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let start = out.len() as u64;
+        out.extend_from_slice(&central);
+        let record = out.len() as u64;
+        out.extend_from_slice(b"PK\x06\x06");
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&[0x2d, 0, 0x2d, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for v in [
+            files.len() as u64,
+            files.len() as u64,
+            central.len() as u64,
+            start,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+        out.extend_from_slice(&record.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(
+            b"PK\x05\x06\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\0\0",
+        );
+        out
+    }
+
+    #[test]
+    fn reads_zip64_archives() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Samples/Beacon.vmax");
+        let names = [
+            "scene.json",
+            "contents.vmaxb",
+            "palette.png",
+            "animations.vmaxa",
+        ];
+        let files: Vec<(String, Vec<u8>)> = names
+            .iter()
+            .map(|n| (format!("Beacon.vmax/{n}"), fs::read(dir.join(n)).unwrap()))
+            .collect();
+        let files: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        let zipped = Scene::from_zip(zip64(&files)).unwrap().summary();
+        assert_eq!(zipped, Scene::open(&dir).unwrap().summary());
     }
 }

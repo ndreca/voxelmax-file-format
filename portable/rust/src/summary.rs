@@ -162,20 +162,15 @@ pub fn geometry(voxels: &mut [Voxel]) -> String {
     format!("{} {}", voxels.len(), sha256_hex(listing.as_bytes()))
 }
 
-/// SHA-256 of the canonical metadata dump (interop/vectors/README.md).
-pub fn metadata_hash(metadata: &Value) -> Result<String> {
-    let mut dumped = Vec::new();
-    dump(metadata, &mut dumped)?;
-    Ok(sha256_hex(&dumped))
-}
-
 /// The object summary of interop/vectors/README.md.
 pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
     let mut out = String::new();
     match kind {
         Kind::Contents => {
             let contents = object::read_contents(bytes)?;
-            let hash = metadata_hash(&contents.metadata)?;
+            let mut dumped = Vec::new();
+            dump(&contents.metadata, &mut dumped)?;
+            let hash = sha256_hex(&dumped);
             let _ = writeln!(
                 out,
                 "kind contents\nmetadata {hash}\nsnapshots {}",
