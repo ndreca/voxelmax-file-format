@@ -73,7 +73,7 @@ fn dump(v: &Value, out: &mut Vec<u8>) -> Result<()> {
         Value::String(s) => write_bytes(out, b's', s.as_bytes()),
         Value::Data(d) => write_bytes(out, b'd', d),
         Value::Date(d) => out.extend(format!("t{:016x}", d.to_bits()).bytes()),
-        Value::Null | Value::Fill | Value::Uid(_) => {
+        Value::Null | Value::Uid(_) => {
             return Err(bad("unsupported property list value in metadata"))
         }
     }

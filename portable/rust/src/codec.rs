@@ -74,11 +74,20 @@ pub fn decompress(codec: u8, stored: &[u8], raw: Option<usize>) -> Result<Vec<u8
             (out, _) if out.len() == n => Ok(out),
             _ => Err(bad("LZFSE output differs from the declared length")),
         },
-        (2, None) if stored.len() >= 8 => match lzfse::decode(stored, LIMIT)? {
-            (out, used) if used == stored.len() => Ok(out),
-            _ => Err(bad("bytes after the end of the metadata stream")),
-        },
+        (_, None) => stream(codec, stored, LIMIT),
         _ => Err(bad("unsupported or inconsistent record compression")),
+    }
+}
+
+/// An LZFSE stream without a declared length, inflating to at most `limit`
+/// bytes and ending exactly at the end of `stored`.
+pub fn stream(codec: u8, stored: &[u8], limit: usize) -> Result<Vec<u8>> {
+    if codec != 2 || stored.len() < 8 {
+        return Err(bad("unsupported or inconsistent record compression"));
+    }
+    match lzfse::decode(stored, limit)? {
+        (out, used) if used == stored.len() => Ok(out),
+        _ => Err(bad("bytes after the end of the metadata stream")),
     }
 }
 

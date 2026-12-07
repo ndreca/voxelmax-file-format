@@ -10,7 +10,6 @@ pub const MAX_DEPTH: usize = 100;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
-    Fill,
     Bool(bool),
     /// 1-, 2- and 4-byte integers are unsigned, 8-byte integers signed, and a
     /// 16-byte integer keeps its low 64 bits as an unsigned value.
@@ -123,11 +122,12 @@ impl Value {
 
 struct Parser<'a> {
     bytes: &'a [u8],
-    offsets: Vec<usize>,
+    offsets: Vec<u64>,
     ref_size: usize,
     active: Vec<bool>,
-    scalars: Vec<Option<Value>>,
-    budget: usize,
+    scalars: Vec<Option<(Value, usize)>>,
+    values: usize,
+    payload: usize,
 }
 
 fn be(bytes: &[u8]) -> u64 {
@@ -137,7 +137,8 @@ fn be(bytes: &[u8]) -> u64 {
 /// Parse a binary property list. Shared objects expand into copies that share
 /// their string and data bytes. The expansion (the top value plus every
 /// reference, counted each time it is reached) may not hold more values than
-/// the property list has bytes, and no value may lie deeper than
+/// the property list has bytes, nor more string and data bytes (as stored)
+/// than 64 times its length plus 64 MiB, and no value may lie deeper than
 /// [`MAX_DEPTH`].
 pub fn parse(bytes: &[u8]) -> Result<Value> {
     if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 32 {
@@ -161,22 +162,18 @@ pub fn parse(bytes: &[u8]) -> Result<Value> {
         return Err(bad("invalid property list trailer"));
     }
     let table = table as usize;
-    let offsets = (0..count as usize)
-        .map(|i| {
-            let at = table + i * offset_size;
-            match be(&bytes[at..at + offset_size]) {
-                o if o >= MAGIC.len() as u64 && o < table as u64 => Ok(o as usize),
-                _ => Err(bad("property list offset out of range")),
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let offsets: Vec<u64> = bytes[table..table + count as usize * offset_size]
+        .chunks_exact(offset_size)
+        .map(be)
+        .collect();
     let mut parser = Parser {
         bytes: &bytes[..table],
         active: vec![false; offsets.len()],
         scalars: vec![None; offsets.len()],
         offsets,
         ref_size,
-        budget: bytes.len(),
+        values: bytes.len(),
+        payload: bytes.len().saturating_mul(64).saturating_add(64 << 20),
     };
     parser.object(top as usize, 0)
 }
@@ -220,24 +217,34 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(bad("property list nested too deeply"));
         }
-        if self.budget == 0 {
+        if self.values == 0 {
             return Err(bad(
                 "property list expands to more values than it has bytes",
             ));
         }
-        self.budget -= 1;
-        if let Some(value) = &self.scalars[index] {
-            return Ok(value.clone());
-        }
-        let value = self.decode(index, depth)?;
-        if !matches!(value, Value::Array(_) | Value::Dict(_)) {
-            self.scalars[index] = Some(value.clone());
-        }
+        self.values -= 1;
+        let (value, payload) = match &self.scalars[index] {
+            Some(scalar) => scalar.clone(),
+            None => {
+                let decoded = self.decode(index, depth)?;
+                if !matches!(decoded.0, Value::Array(_) | Value::Dict(_)) {
+                    self.scalars[index] = Some(decoded.clone());
+                }
+                decoded
+            }
+        };
+        self.payload = self.payload.checked_sub(payload).ok_or_else(|| {
+            bad("property list strings and data expand past 64 times its size plus 64 MiB")
+        })?;
         Ok(value)
     }
 
-    fn decode(&mut self, index: usize, depth: usize) -> Result<Value> {
-        let mut at = self.offsets[index];
+    /// The value and, for a string or data, the bytes it is stored in.
+    fn decode(&mut self, index: usize, depth: usize) -> Result<(Value, usize)> {
+        let mut at = usize::try_from(self.offsets[index])
+            .ok()
+            .filter(|&at| at >= MAGIC.len() && at < self.bytes.len())
+            .ok_or_else(|| bad("property list offset out of range"))?;
         let marker = self.take(at, 1)?[0];
         at += 1;
         let value = match marker >> 4 {
@@ -245,7 +252,6 @@ impl Parser<'_> {
                 0x00 => Value::Null,
                 0x08 => Value::Bool(false),
                 0x09 => Value::Bool(true),
-                0x0f => Value::Fill,
                 _ => return Err(bad("unsupported property list marker")),
             },
             1 => {
@@ -265,7 +271,7 @@ impl Parser<'_> {
             3 if marker == 0x33 => Value::Date(f64::from_bits(be(self.take(at, 8)?))),
             4 => {
                 let n = self.length(marker, &mut at)?;
-                Value::Data(self.take(at, n)?.into())
+                return Ok((Value::Data(self.take(at, n)?.into()), n));
             }
             5 => {
                 let n = self.length(marker, &mut at)?;
@@ -273,7 +279,7 @@ impl Parser<'_> {
                 if !raw.is_ascii() {
                     return Err(bad("non-ASCII byte in a property list ASCII string"));
                 }
-                Value::String(String::from_utf8_lossy(raw).into())
+                return Ok((Value::String(String::from_utf8_lossy(raw).into()), n));
             }
             6 => {
                 let n = self.length(marker, &mut at)?;
@@ -284,7 +290,10 @@ impl Parser<'_> {
                     .iter()
                     .map(|u| u16::from_be_bytes(*u))
                     .collect();
-                Value::String(String::from_utf16_lossy(&units).into())
+                return Ok((
+                    Value::String(String::from_utf16_lossy(&units).into()),
+                    raw.len(),
+                ));
             }
             8 => Value::Uid(be(self.take(at, usize::from(marker & 15) + 1)?)),
             0xa => {
@@ -309,7 +318,7 @@ impl Parser<'_> {
             }
             _ => return Err(bad("unsupported property list marker")),
         };
-        Ok(value)
+        Ok((value, 0))
     }
 
     fn pairs(
@@ -403,6 +412,30 @@ mod tests {
         assert!(items
             .iter()
             .all(|i| matches!(i, Value::String(s) if Arc::ptr_eq(s, first))));
+    }
+
+    #[test]
+    fn strings_and_data_expand_within_64_times_the_length_plus_64_mib() {
+        let shared = |count: u32| {
+            let mut objects: Vec<u8> = b"bplist00".to_vec();
+            let mut offsets = vec![objects.len() as u32];
+            objects.extend([0xaf, 0x12]);
+            objects.extend(count.to_be_bytes());
+            objects.extend(std::iter::repeat_n([0, 1], count as usize).flatten());
+            offsets.push(objects.len() as u32);
+            objects.extend([0x6f, 0x12]);
+            objects.extend((1u32 << 15).to_be_bytes());
+            objects.extend([0, b'x'].repeat(1 << 15));
+            let table = objects.len() as u64;
+            objects.extend(offsets.iter().flat_map(|o| o.to_be_bytes()));
+            objects.extend([0, 0, 0, 0, 0, 0, 4, 2]);
+            objects.extend([2u64, 0, table].iter().flat_map(|v| v.to_be_bytes()));
+            parse(&objects)
+        };
+        assert!(shared(1080).is_ok());
+        let error = shared(1200).unwrap_err().to_string();
+        assert!(error.contains("64 MiB"), "{error}");
+        assert!(parse(&plist(&[&[0x0f]], 0)).is_err());
     }
 
     #[test]

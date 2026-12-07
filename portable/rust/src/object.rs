@@ -6,7 +6,7 @@ use crate::cbor::{self, lookup, Cbor, Reader};
 use crate::hash::crc32c;
 use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Result;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -236,22 +236,15 @@ struct Record {
     payload: Vec<u8>,
 }
 
-/// An SDAT record, inflated only when a descriptor first reaches it.
+/// An SDAT or mask record, inflated only when it is first needed.
 struct Run<'a> {
+    code: u8,
     codec: u8,
     stored: &'a [u8],
     raw: Option<usize>,
 }
 
-impl<'a> Run<'a> {
-    fn new(codec: u8, stored: &'a [u8], raw: Option<usize>) -> Result<Self> {
-        let run = Run { codec, stored, raw };
-        if run.size() == 0 || run.size() > RUN_LIMIT {
-            return Err(bad("SDAT length outside 1 byte to 1 MiB"));
-        }
-        Ok(run)
-    }
-
+impl Run<'_> {
     fn size(&self) -> usize {
         self.raw.unwrap_or(self.stored.len())
     }
@@ -262,6 +255,38 @@ impl<'a> Run<'a> {
 }
 
 type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
+
+/// The checks every record passes as it is framed, before anything inflates.
+#[derive(Default)]
+struct Gate {
+    seen: u8,
+    inflated: usize,
+}
+
+impl Gate {
+    fn check(&mut self, code: u8, raw: usize, compressed: bool) -> Result<()> {
+        let group = if code == SMSK { MASK } else { code };
+        if code == SDAT {
+            if raw == 0 || raw > RUN_LIMIT {
+                return Err(bad("SDAT length outside 1 byte to 1 MiB"));
+            }
+        } else if self.seen & 1 << group != 0 {
+            return Err(bad("duplicate META, SIDX or mask record"));
+        }
+        self.seen |= 1 << group;
+        if compressed {
+            self.inflated = self.inflated.saturating_add(raw);
+            if self.inflated > codec::LIMIT {
+                return Err(bad("records inflate past 1 GiB"));
+            }
+        }
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        codec::LIMIT - self.inflated
+    }
+}
 
 fn container(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     if bytes.len() >= 5 && bytes[4] & 0x80 != 0 {
@@ -309,6 +334,7 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
+    let mut gate = Gate::default();
     let mut at = 4;
     loop {
         let start = at;
@@ -351,13 +377,25 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
             }
         } else if kind == Kind::History && code == META {
             return Err(bad("META in a snapshot history file"));
-        } else if code == SDAT {
-            runs.push(Run::new(codec, payload, raw)?);
+        } else if raw.is_none() && codec != 0 {
+            let payload = codec::stream(codec, payload, gate.remaining())?;
+            gate.check(code, payload.len(), true)?;
+            records.push(Record { code, payload });
         } else {
-            records.push(Record {
-                code,
-                payload: codec::decompress(codec, payload, raw)?,
-            });
+            gate.check(code, raw.unwrap_or(size), raw.is_some())?;
+            if matches!(code, SDAT | SMSK | MASK) {
+                runs.push(Run {
+                    code,
+                    codec,
+                    stored: payload,
+                    raw,
+                });
+            } else {
+                records.push(Record {
+                    code,
+                    payload: codec::decompress(codec, payload, raw)?,
+                });
+            }
         }
         if !more {
             break;
@@ -390,6 +428,7 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
+    let mut gate = Gate::default();
     let mut at = 32;
     for _ in 0..count {
         let h = take(bytes, &mut at, 32)?;
@@ -425,13 +464,22 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
         } else {
             return Err(bad("VXC raw record lengths differ"));
         };
-        if code == SDAT {
-            runs.push(Run::new(codec, stored, raw)?);
+        if code == 0 {
             continue;
         }
-        let payload = codec::decompress(codec, stored, raw)?;
-        if code != 0 {
-            records.push(Record { code, payload });
+        gate.check(code, raw_len as usize, raw.is_some())?;
+        if matches!(code, SDAT | SMSK | MASK) {
+            runs.push(Run {
+                code,
+                codec,
+                stored,
+                raw,
+            });
+        } else {
+            records.push(Record {
+                code,
+                payload: codec::decompress(codec, stored, raw)?,
+            });
         }
     }
     Ok((records, runs))
@@ -550,13 +598,9 @@ fn skip(r: &mut Reader, depth: usize) -> Result<()> {
     match tag >> 5 {
         4 => r.items(tag & 31, |r| skip(r, depth + 1)),
         5 => {
-            let mut keys: Vec<Cbor> = Vec::new();
+            let mut seen = HashSet::new();
             r.items(tag & 31, |r| {
-                let key = r.item(depth + 1)?;
-                if keys.contains(&key) {
-                    return Err(bad("duplicate CBOR map key"));
-                }
-                keys.push(key);
+                cbor::new_key(&mut seen, &r.item(depth + 1)?)?;
                 skip(r, depth + 1)
             })
         }
@@ -656,12 +700,12 @@ fn cbor_mask(c: &Cbor) -> Result<Mask> {
     }
 }
 
-fn read_masks(records: &[&Record], count: usize) -> Result<Vec<(Mask, Mask)>> {
+fn read_masks(record: Option<(u8, &[u8])>, count: usize) -> Result<Vec<(Mask, Mask)>> {
     let mut masks = vec![(Mask::Absent, Mask::Absent); count];
-    match records {
-        [] => {}
-        [r] if r.code == SMSK => {
-            let Cbor::Map(entries) = cbor::decode(&r.payload)? else {
+    match record {
+        None => {}
+        Some((SMSK, payload)) => {
+            let Cbor::Map(entries) = cbor::decode(payload)? else {
                 return Err(bad("SMSK is not a map"));
             };
             for (key, pair) in &entries {
@@ -684,9 +728,9 @@ fn read_masks(records: &[&Record], count: usize) -> Result<Vec<(Mask, Mask)>> {
                 masks[ordinal] = (cbor_mask(a)?, cbor_mask(b)?);
             }
         }
-        [r] => {
+        Some((_, payload)) => {
             let mut c = Cursor {
-                bytes: &r.payload,
+                bytes: payload,
                 at: 0,
             };
             let mut previous = (Mask::Absent, Mask::Absent);
@@ -700,11 +744,10 @@ fn read_masks(records: &[&Record], count: usize) -> Result<Vec<(Mask, Mask)>> {
                 previous = (occupied, deselected);
                 *slot = previous.clone();
             }
-            if c.at != r.payload.len() {
+            if c.at != payload.len() {
                 return Err(bad("trailing bytes after the masks"));
             }
         }
-        _ => return Err(bad("more than one mask record")),
     }
     Ok(masks)
 }
@@ -825,15 +868,12 @@ struct Blob {
 }
 
 fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
-    let index: Vec<&Record> = records.iter().filter(|r| r.code == SIDX).collect();
-    let masks: Vec<&Record> = records
-        .iter()
-        .filter(|r| r.code == SMSK || r.code == MASK)
-        .collect();
-    if index.is_empty() && runs.is_empty() && masks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let [index] = index[..] else {
+    let mask = runs.iter().find(|r| r.code != SDAT);
+    let runs: Vec<&Run> = runs.iter().filter(|r| r.code == SDAT).collect();
+    let Some(index) = records.iter().find(|r| r.code == SIDX) else {
+        if runs.is_empty() && mask.is_none() {
+            return Ok(Vec::new());
+        }
         return Err(bad("snapshot data needs exactly one SIDX"));
     };
     let p = &index.payload;
@@ -853,10 +893,16 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
         .map(|_| read_stats(&mut c))
         .collect::<Result<Vec<_>>>()?;
     let extras = read_extensions(&c.bytes[c.at..], n)?;
-    let masks = read_masks(&masks, n)?;
+    let masks = match mask {
+        Some(m) if m.size() > 1024 * (n + 1) => {
+            return Err(bad("layer mask record larger than its snapshots need"))
+        }
+        Some(m) => read_masks(Some((m.code, &m.inflate()?)), n)?,
+        None => read_masks(None, n)?,
+    };
     let mut spans = Vec::with_capacity(runs.len());
     let mut total = 0usize;
-    for r in runs {
+    for r in &runs {
         spans.push(total);
         total += r.size();
     }
@@ -1036,7 +1082,7 @@ fn reencode(v: &mut Value, first: &mut HashMap<(u8, u64), Value>) {
 
 fn foundation_value(v: &Value) -> bool {
     match v {
-        Value::Null | Value::Fill | Value::Uid(_) => false,
+        Value::Null | Value::Uid(_) => false,
         Value::Array(items) => items.iter().all(foundation_value),
         Value::Dict(pairs) => pairs.iter().all(|(_, v)| foundation_value(v)),
         _ => true,
@@ -1045,9 +1091,9 @@ fn foundation_value(v: &Value) -> bool {
 
 fn v1_contents(bytes: &[u8]) -> Result<Contents> {
     let mut root = plist::parse(&v1_plist(bytes)?)?;
-    let pairs = root
-        .as_dict()
-        .ok_or_else(|| bad("object contents is not a dictionary"))?;
+    if root.as_dict().is_none() {
+        return Err(bad("object contents is not a dictionary"));
+    }
     let version = root.get("v").and_then(Value::int_value).unwrap_or(0);
     if version < 4 {
         let arrays = root.get("voxels").and_then(Value::as_array);
@@ -1071,11 +1117,8 @@ fn v1_contents(bytes: &[u8]) -> Result<Contents> {
             snapshots: Vec::new(),
         });
     }
-    if !pairs
-        .iter()
-        .all(|(k, v)| &**k == "snapshots" || foundation_value(v))
-    {
-        return Err(bad("unsupported property list value in object metadata"));
+    if !foundation_value(&root) {
+        return Err(bad("UID or null in the object contents"));
     }
     let snapshots = entries
         .iter()
@@ -1360,9 +1403,7 @@ fn from_plist(v: &Value) -> Result<Cbor> {
                 .collect::<Result<_>>()?,
         ),
         Value::Null => Cbor::Null,
-        Value::Fill | Value::Uid(_) => {
-            return Err(bad("unsupported property list value in a snapshot entry"))
-        }
+        Value::Uid(_) => return Err(bad("unsupported property list value in a snapshot entry")),
     })
 }
 
@@ -1486,21 +1527,58 @@ mod tests {
             .to_string();
             assert!(error.contains("SDAT length"), "{error}");
         }
-        let mut vxc = MAGIC.to_vec();
-        vxc.extend([1, 0, 0, 0]);
-        vxc.extend(b"OSNP");
-        vxc.extend([0; 12]);
-        vxc.extend(1u32.to_le_bytes());
-        vxc.extend(crc32c(&vxc, 0).to_le_bytes());
-        vxc.extend(b"SDAT");
-        vxc.extend((2u32 | 1 << 8).to_le_bytes());
-        vxc.extend(4u64.to_le_bytes());
-        vxc.extend((2 * RUN_LIMIT as u64).to_le_bytes());
-        vxc.extend(crc32c(garbage, 0).to_le_bytes());
-        vxc.extend([0; 4]);
-        vxc.extend(garbage);
-        let error = read_history(&vxc).unwrap_err().to_string();
+        let error = read_history(&vxc(&[(b"SDAT", 2 * RUN_LIMIT)]))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("SDAT length"), "{error}");
+    }
+
+    /// A VXC history of LZ4 records holding garbage: name and declared size.
+    fn vxc(records: &[(&[u8; 4], usize)]) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        out.extend([1, 0, 0, 0]);
+        out.extend(b"OSNP");
+        out.extend([0; 12]);
+        out.extend((records.len() as u32).to_le_bytes());
+        out.extend(crc32c(&out, 0).to_le_bytes());
+        for (name, raw) in records {
+            out.extend(*name);
+            out.extend((2u32 | 1 << 8).to_le_bytes());
+            out.extend(8u64.to_le_bytes());
+            out.extend((*raw as u64).to_le_bytes());
+            out.extend(crc32c(&[0xff; 8], 0).to_le_bytes());
+            out.extend([0; 4]);
+            out.extend([0xff; 8]);
+        }
+        out
+    }
+
+    #[test]
+    fn records_pass_the_gate_before_anything_inflates() {
+        let garbage: &[u8] = &[0xff; 4];
+        let fails = |records: &[(u8, &[u8], Option<usize>)], expected: &str| {
+            let error = read_history(&history(records)).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        };
+        let large = Some(256 << 20);
+        fails(
+            &[(MASK, garbage, large), (SMSK, garbage, large)],
+            "duplicate",
+        );
+        fails(&[(SIDX, &[0; 4], None), (SIDX, &[0; 4], None)], "duplicate");
+        let gib = Some(codec::LIMIT);
+        fails(&[(MASK, garbage, gib), (SIDX, garbage, Some(4))], "1 GiB");
+        fails(
+            &[(MASK, garbage, Some(1025)), (SIDX, &[0; 4], None)],
+            "larger",
+        );
+        fails(&[(MASK, garbage, Some(1024)), (SIDX, &[0; 4], None)], "LZ4");
+        let unknown = vxc(&[
+            (b"JUNK", 512 << 20),
+            (b"JUNK", 512 << 20),
+            (b"JUNK", 512 << 20),
+        ]);
+        assert!(read_history(&unknown).unwrap().is_empty());
     }
 
     fn dict(pairs: &[(&str, Value)]) -> Value {
@@ -1533,6 +1611,19 @@ mod tests {
         for c in [None, Some(-1), Some(4096)] {
             assert!(v1_snapshot(&entry(c)).is_err(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn original_roots_hold_no_uid_or_null() {
+        for bad in [Value::Uid(1), Value::Null] {
+            let entry = dict(&[("s", dict(&[("x", Value::Array(vec![bad]))]))]);
+            let root = dict(&[
+                ("v", Value::Int(4)),
+                ("snapshots", Value::Array(vec![entry])),
+            ]);
+            assert!(!foundation_value(&root));
+        }
+        assert!(foundation_value(&dict(&[("v", Value::Int(4))])));
     }
 
     #[test]
@@ -1576,13 +1667,7 @@ mod tests {
         ] {
             assert!(read_extensions(tail, 2).is_err(), "{tail:?}");
         }
-        let smsk = |payload: &[u8]| {
-            let record = Record {
-                code: SMSK,
-                payload: payload.to_vec(),
-            };
-            read_masks(&[&record], 2)
-        };
+        let smsk = |payload: &[u8]| read_masks(Some((SMSK, payload)), 2);
         assert!(smsk(&[0xa1, 0x01, 0x82, 0xf6, 0x40]).is_ok());
         for key in [&[0xf9, 0x3c, 0x00][..], &[0x80], &[0xa0], &[0x20]] {
             let mut payload = vec![0xa1];
