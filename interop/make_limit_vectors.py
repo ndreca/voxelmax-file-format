@@ -1,0 +1,166 @@
+"""Write the reader-limit vectors in interop/vectors/limits/ (see interop/vectors/README.md, Reader limits).
+
+usage: python3 -I interop/make_limit_vectors.py
+It also writes limits/manifest.txt. Summaries of decodable vectors come from a reader that passes; check them
+against the other readers:
+    python3 -I portable/python/vmax.py history interop/vectors/limits/literal-raw.vxc.vmaxhvsb > \
+        interop/vectors/limits/literal-raw.txt
+"""
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import struct
+
+limits = Path(__file__).resolve().parent / "vectors" / "limits"
+
+
+def crc32c(data, crc=0):
+    crc ^= 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def bplist(objects):
+    """A binary plist from encoded objects; object 0 is the top. References are one byte."""
+    body, offsets = bytearray(b"bplist00"), []
+    for o in objects:
+        offsets.append(len(body))
+        body += o
+    table = len(body)
+    for o in offsets:
+        body += struct.pack(">H", o)
+    return bytes(body + struct.pack(">6xBBQQQ", 2, 1, len(objects), 0, table))
+
+
+def contents_root(extra):
+    """{"snapshots": [], "v": 4, "x": <objects from index 6>}; `extra` builds those objects given the first index."""
+    head = [bytes([0xD3, 1, 2, 3, 4, 5, 6]), b"\x59snapshots", b"\x51v", b"\x51x", b"\xA0", b"\x10\x04"]
+    return bplist(head + extra(6))
+
+
+def nested_arrays(depth):
+    return lambda first: [bytes([0xA1, first + k + 1]) for k in range(depth - 1)] + [b"\xA0"]
+
+
+def shared_arrays(levels):
+    return lambda first: [bytes([0xA2, first + k + 1, first + k + 1]) for k in range(levels)] + [b"\x10\x01"]
+
+
+def varint(n):
+    out = bytearray()
+    while n >= 128:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out + bytes([n]))
+
+
+def compact_history(records):
+    """Compact OSNP framing with every record stored raw; records are (code, payload)."""
+    out = bytearray(b"VXC\x1a")
+    for i, (code, payload) in enumerate(records):
+        more = i + 1 < len(records)
+        header = bytes([0xC0 | code | (0x20 if more else 0)]) + (varint(len(payload)) if more else b"")
+        out += header + payload + struct.pack("<I", crc32c(header, crc32c(payload)))
+    return bytes(out)
+
+
+def descriptor(mode=0, first=0, n=0, occupied=0, offset=0, length=0, crc=0, session=1, chunk=0, kind=0):
+    return struct.pack("<iHBBHHHIII", session, chunk, kind, mode, first, n, occupied, offset, length, crc)
+
+
+def stats(count=0, low=0, high=0):
+    """Snapshot statistics with no optional fields; every vector is the Morton split of its index."""
+    return b"\x00\x00" + b"".join(varint((v << 1) ^ (v >> 63)) for v in (count, 0, 0, low, high, 0, 0))
+
+
+def absent_history(extensions=b"", masks=None):
+    index = struct.pack("<I", 1) + descriptor() + stats() + extensions
+    return compact_history([(2, index)] + ([(4, masks)] if masks is not None else []))
+
+
+def nested_extension(depth):
+    """An extension map whose one value is {"k": [[...]]}, the deepest array at `depth`."""
+    return b"\xA1\x00\xA1\x61k" + b"\x81" * (depth - 2) + b"\x80"
+
+
+def literal_raw_vxc():
+    """VXC framing with raw SIDX and SDAT records: one snapshot of three literal (mode 4) voxels."""
+    voxels = bytes([0, 1, 0, 2, 1, 3])
+    index = struct.pack("<I", 1) + descriptor(4, 10, 3, 3, 0, len(voxels), crc32c(voxels)) + stats(3, 10, 12)
+    records = b""
+    for name, payload in ((b"SIDX", index), (b"SDAT", voxels)):
+        records += struct.pack("<4sIQQII", name, 1, len(payload), len(payload), crc32c(payload), 0)
+        records += payload + bytes(-len(payload) % 8)
+    header = b"VXC\x1a" + struct.pack("<HH4sIQI", 1, 0, b"OSNP", 0, 0, 2)
+    return header + struct.pack("<I", crc32c(header)) + records
+
+
+def entry(ident):
+    zero = [0, 0, 0, 0]
+    return {"s": {"id": ident, "st": {"count": 0, "scount": 0, "min": zero, "max": zero, "smin": zero, "smax": zero,
+                                      "extent": {"o": 0}}}}
+
+
+def history_plist(ident):
+    return plistlib.dumps([entry(ident)], fmt=plistlib.FMT_BINARY)
+
+
+def nested_json(depth):
+    """{"x": [[...]]} with the deepest array at `depth`."""
+    return '{"x": ' + "[" * depth + "]" * depth + "}"
+
+
+def scene(name, manifest, animation=None):
+    path = limits / name
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir()
+    (path / "scene.json").write_text(manifest)
+    if animation is not None:
+        (path / "animations.vmaxa").write_text(animation)
+
+
+MANIFEST = """plist-shared.plist.vmaxb contents error
+plist-depth-100.plist.vmaxb contents plist-depth-100.txt
+plist-depth-101.plist.vmaxb contents error
+cbor-depth-100.compact.vmaxhvsb history cbor-depth-100.txt
+cbor-depth-101.compact.vmaxhvsb history error
+smsk-map-key.compact-smsk.vmaxhvsb history error
+chunk-4095.plist.vmaxhvsb history chunk-4095.txt
+chunk-4096.plist.vmaxhvsb history error
+chunk-missing.plist.vmaxhvsb history error
+literal-raw.vxc.vmaxhvsb history literal-raw.txt
+json-depth-100.vmax scene json-depth-100.txt
+json-depth-101.vmax scene json-depth-101.txt
+scene-depth-101.vmax scene error
+"""
+
+
+def main():
+    limits.mkdir(exist_ok=True)
+    (limits / "manifest.txt").write_text(MANIFEST)
+    files = {
+        "plist-shared.plist.vmaxb": contents_root(shared_arrays(30)),
+        "plist-depth-100.plist.vmaxb": contents_root(nested_arrays(100)),
+        "plist-depth-101.plist.vmaxb": contents_root(nested_arrays(101)),
+        "cbor-depth-100.compact.vmaxhvsb": absent_history(nested_extension(100)),
+        "cbor-depth-101.compact.vmaxhvsb": absent_history(nested_extension(101)),
+        "smsk-map-key.compact-smsk.vmaxhvsb": absent_history(masks=b"\xA1\xA0\x00"),
+        "chunk-4095.plist.vmaxhvsb": history_plist({"c": 4095, "s": 1, "t": 0}),
+        "chunk-4096.plist.vmaxhvsb": history_plist({"c": 4096, "s": 1, "t": 0}),
+        "chunk-missing.plist.vmaxhvsb": history_plist({"s": 1, "t": 0}),
+        "literal-raw.vxc.vmaxhvsb": literal_raw_vxc(),
+    }
+    for name, data in files.items():
+        (limits / name).write_bytes(data)
+    scene("json-depth-100.vmax", '{"v": 6, "objects": []}', nested_json(100))
+    scene("json-depth-101.vmax", '{"v": 6, "objects": []}', nested_json(101))
+    scene("scene-depth-101.vmax", '{"v": 6, "objects": [], "x": ' + "[" * 101 + "]" * 101 + "}")
+
+
+if __name__ == "__main__":
+    main()
