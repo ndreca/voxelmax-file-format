@@ -515,6 +515,9 @@ typedef struct {
 typedef struct { int64_t x, y, z; uint8_t layer, colour; } vmax_voxel;
 
 const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out);
+/* vmax_object_read for a buffer from malloc, which the object then owns instead of copying: it is freed with the
+ * object, or before an error returns. */
+const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vmax_object *out);
 void vmax_object_free(vmax_object *object);
 /* Visit the object's voxels sorted by x, y, z, layer, colour (interop/vectors/README.md).
  * A nonzero return from each stops the walk with an error. */
@@ -3470,23 +3473,35 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
 
 /* Object API */
 
+/* owned, when not NULL, is data from malloc: the object keeps it instead of a copy, and it is freed on every error. */
 static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out, uint64_t room,
-                                    uint64_t *inflated) {
+                                    uint64_t *inflated, uint8_t *owned) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
-    uint8_t *copy;
+    uint8_t *copy = owned;
     const char *error = NULL;
     memset(out, 0, sizeof *out);
     *inflated = 0;
-    if (kind != VMAX_CONTENTS && kind != VMAX_HISTORY) return "unknown object kind";
+    if (kind != VMAX_CONTENTS && kind != VMAX_HISTORY) {
+        free(owned);
+        return "unknown object kind";
+    }
     out->kind = kind;
-    if (!(c.a = vmax_arena_new())) return "out of memory";
+    if (!(c.a = vmax_arena_new())) {
+        free(owned);
+        return "out of memory";
+    }
     c.budget = VMAX_BUDGET;
     c.inflated = 0;
     c.room = room;
     out->owner = c.a;
-    if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) error = "out of memory";
-    else if (size) memcpy(copy, data, size);
+    if (owned && size) {
+        if (!vmax_adopt(c.a, owned)) error = "out of memory";
+    } else {
+        free(owned);
+        if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) error = "out of memory";
+        else if (size) memcpy(copy, data, size);
+    }
     if (error) {
     } else if (size >= 4 && !memcmp(copy, "VXC\032", 4)) {
         if (size >= 5 && (copy[4] >> 6) >= 2) error = vmax_compact(&c, copy, size, kind, &recs);
@@ -3512,7 +3527,12 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
 
 const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, NULL);
+}
+
+const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
+    uint64_t inflated;
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, data);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -4816,10 +4836,14 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
         }
         if (!voxels) o->contents_state = VMAX_CONTENTS_MESH;
     }
-    if (o->contents_state != VMAX_CONTENTS_MESH &&
-        (o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
-                                              c->inflated < VMAX_BUDGET ? VMAX_BUDGET - c->inflated : 0, &file)))
-        o->contents_state = VMAX_CONTENTS_ERROR;
+    if (o->contents_state != VMAX_CONTENTS_MESH) {
+        uint8_t *owned = data == b.p ? b.p : NULL;
+        if (owned) b.p = NULL;
+        if ((o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
+                                                  c->inflated < VMAX_BUDGET ? VMAX_BUDGET - c->inflated : 0, &file,
+                                                  owned)))
+            o->contents_state = VMAX_CONTENTS_ERROR;
+    }
     free(b.p);
     c->inflated += file;
     return c->inflated > VMAX_BUDGET ? "scene data inflates past 1 GiB" : NULL;

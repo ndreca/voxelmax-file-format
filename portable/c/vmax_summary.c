@@ -72,8 +72,7 @@ static const char *summarize(int read, const char *command, const char *path, ch
     }
     if (strcmp(command, "contents") && strcmp(command, "history")) return "unknown command";
     if ((r = vmax_read_file(path, &data, &size))) return r > 0 ? "cannot open the file" : "cannot read the file";
-    error = vmax_object_read(data, size, strcmp(command, "contents") ? VMAX_HISTORY : VMAX_CONTENTS, &object);
-    free(data);
+    error = vmax_object_read_owned(data, size, strcmp(command, "contents") ? VMAX_HISTORY : VMAX_CONTENTS, &object);
     if (error) return error;
     if (read) {
         totals t = {0, 0, 0, 0};
