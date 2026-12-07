@@ -43,10 +43,10 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 import io
-from itertools import chain, compress
+from itertools import accumulate, chain, compress
 import json
 import math
-from operator import itemgetter
+from operator import itemgetter, mul
 import os
 from pathlib import Path
 import re
@@ -1155,14 +1155,24 @@ def _unpack_plane(data, at, end, count):
         _fail("packed plane")
     if bits == 0:
         return bytes(table[:1]) * count, start
-    mask, step = (1 << bits) - 1, 8 // bits
-    out = bytearray(count)
-    for i in range(count):
-        k = (data[start + i // step] >> ((i % step) * bits)) & mask
-        if k >= entries:
-            _fail("packed plane index")
-        out[i] = table[k]
-    return bytes(out), start + encoded
+    packed, step = bytes(data[start:start + encoded]), 8 // bits
+    indices = bytearray(encoded * step)
+    for shift, column in enumerate(_bit_columns(bits)):
+        indices[shift::step] = packed.translate(column)
+    del indices[count:]
+    if indices and max(indices) >= entries:
+        _fail("packed plane index")
+    return bytes(indices.translate(bytes(table) + bytes(256 - entries))), start + encoded
+
+
+@lru_cache(maxsize=None)
+def _bit_columns(bits):
+    """bytes.translate tables giving each `bits`-wide field of a byte, lowest first."""
+    mask = (1 << bits) - 1
+    return [bytes((b >> shift) & mask for b in range(256)) for shift in range(0, 8, bits)]
+
+
+_VOXEL_RUN = re.compile(b"\x01+")
 
 
 def _expand(packed, mode, count, occupied):
@@ -1207,19 +1217,23 @@ def _expand(packed, mode, count, occupied):
     if not sparse:
         out[0::2], out[1::2] = layers, colours
         return bytes(out)
-    k = 0
-    for byte in range(bitmap):
-        bits = packed[byte]
-        while bits:
-            low = bits & -bits
-            index = 8 * byte + low.bit_length() - 1
-            if k >= occupied or index >= count:
-                _fail("snapshot occupancy bitmap")
-            out[2 * index], out[2 * index + 1] = layers[k], colours[k]
-            k += 1
-            bits ^= low
-    if k != occupied:
+    flags, bitmap_bytes = bytearray(8 * bitmap), bytes(packed[:bitmap])
+    for shift, column in enumerate(_bit_columns(1)):
+        flags[shift::8] = bitmap_bytes.translate(column)
+    if flags.count(1, count) or flags.count(1) != occupied:
         _fail("snapshot occupancy bitmap")
+    del flags[count:]
+    if 8 * (flags.count(b"\x00\x01") + flags[0]) < count:
+        out_layers, out_colours, k = bytearray(count), bytearray(count), 0
+        for run in _VOXEL_RUN.finditer(flags):
+            a, b = run.span()
+            out_layers[a:b], out_colours[a:b] = layers[k:k + b - a], colours[k:k + b - a]
+            k += b - a
+    else:
+        ranks = list(map(mul, accumulate(flags), flags))
+        out_layers = bytes(map((b"\0" + layers).__getitem__, ranks))
+        out_colours = bytes(map((b"\0" + colours).__getitem__, ranks))
+    out[0::2], out[1::2] = out_layers, out_colours
     return bytes(out)
 
 
@@ -2456,10 +2470,16 @@ def _read_line(snapshots):
     for s in snapshots:
         count += 1
         if s.voxels:
-            pairs += len(s.voxels) // 2
-            for x, y, z, layer, colour in _snapshot_voxels(s, xs, ys, zs):
-                occupied += 1
-                total += x << 36 | y << 26 | z << 16 | layer << 8 | colour
+            data = bytes(s.voxels)
+            n, colours = len(data) // 2, data[1::2]
+            k = n - colours.count(0)
+            pairs, occupied = pairs + n, occupied + k
+            if k:
+                c, at = s.chunk, slice(s.first, s.first + n)
+                total += ((32 * k * xs[c] + sum(compress(xs[at], colours))) << 36) \
+                    + ((32 * k * ys[c] + sum(compress(ys[at], colours))) << 26) \
+                    + ((32 * k * zs[c] + sum(compress(zs[at], colours))) << 16) \
+                    + (sum(compress(data[0::2], colours)) << 8) + sum(colours)
     return "snapshots %d voxels %d occupied %d sum %d\n" % (count, pairs, occupied, total % (1 << 64))
 
 
