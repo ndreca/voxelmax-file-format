@@ -1,5 +1,6 @@
 import Compression
 import Foundation
+import VXSceneBytes
 
 public enum CodecID: UInt8, Sendable, CaseIterable, CustomStringConvertible {
     case none = 0
@@ -111,6 +112,11 @@ public enum Codec {
         }
         guard let algorithm = codec.algorithm else { throw VXFormatError.unsupported("codec \(codec)") }
         if rawCount == 0 { return Data() }
+        if codec == .lzfse {
+            let out = try lzfse(src, limit: rawCount, reserve: rawCount + Int(VX_LZFSE_SLACK)).data
+            guard out.count == rawCount else { throw VXFormatError.codec("lzfse decoded \(out.count) bytes, expected \(rawCount)") }
+            return out
+        }
         guard let base = src.baseAddress else { throw VXFormatError.codec("empty input") }
         var out = Data(count: rawCount + 64)
         let scratchSize = compression_decode_scratch_buffer_size(algorithm)
@@ -160,43 +166,29 @@ public enum Codec {
         }
     }
 
+    static func lzfse(_ src: UnsafeRawBufferPointer, limit: Int, reserve: Int = 0) throws -> (data: Data, end: Int) {
+        var buffer = reserve > 0 ? malloc(reserve)?.assumingMemoryBound(to: UInt8.self) : nil
+        var capacity = buffer == nil ? 0 : reserve
+        var produced = 0, end = 0
+        let error = vx_lzfse_decode(src.baseAddress?.assumingMemoryBound(to: UInt8.self), src.count, limit, &buffer, &capacity, &produced, &end)
+        guard error == nil, let buffer else {
+            free(buffer)
+            if let error { throw VXFormatError.codec(String(cString: error)) }
+            return (Data(), end)
+        }
+        return (Data(bytesNoCopy: buffer, count: produced, deallocator: .free), end)
+    }
+
     static func inflateMetadata(_ bytes: UnsafeRawBufferPointer) throws -> Data {
-        guard let source = bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count >= 8 else { throw VXFormatError.codec("short metadata stream") }
-        let firstBlock = Int(bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian)
-        var capacity = min(max(256, firstBlock + 1), 1 << 20)
-        guard var base = malloc(capacity) else { throw VXFormatError.codec("metadata allocation") }
-        var owned = true
-        defer { if owned { free(base) } }
-        var stream = compression_stream(dst_ptr: base.assumingMemoryBound(to: UInt8.self), dst_size: 0,
-                                        src_ptr: source, src_size: 0, state: nil)
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
-            throw VXFormatError.codec("metadata stream initialization")
-        }
-        defer { compression_stream_destroy(&stream) }
-        stream.src_ptr = source
-        stream.src_size = bytes.count
-        var used = 0
-        while true {
-            stream.dst_ptr = base.advanced(by: used).assumingMemoryBound(to: UInt8.self)
-            stream.dst_size = capacity - used
-            let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-            used = capacity - stream.dst_size
-            if status == COMPRESSION_STATUS_END {
-                guard used <= maxDecodedRecordBytes, stream.src_size == 0 else { throw VXFormatError.codec("metadata stream length") }
-                owned = false
-                return Data(bytesNoCopy: base, count: used, deallocator: .free)
-            }
-            guard status == COMPRESSION_STATUS_OK, stream.dst_size == 0, capacity <= maxDecodedRecordBytes else {
-                throw VXFormatError.codec("invalid metadata stream")
-            }
-            capacity = min(2 * capacity, maxDecodedRecordBytes + 1)
-            guard let larger = realloc(base, capacity) else { throw VXFormatError.codec("metadata allocation") }
-            base = larger
-        }
+        guard bytes.count >= 8 else { throw VXFormatError.codec("short metadata stream") }
+        let (data, end) = try lzfse(bytes, limit: maxDecodedRecordBytes)
+        guard end == bytes.count else { throw VXFormatError.codec("metadata stream length") }
+        return data
     }
 
     public static func streamDecode(_ data: Data, algorithm: compression_algorithm = COMPRESSION_LZFSE) -> Data? {
-        streamProcess(data, operation: COMPRESSION_STREAM_DECODE, algorithm: algorithm)
+        if algorithm == COMPRESSION_LZFSE { return data.withUnsafeBytes { try? lzfse($0, limit: Int.max / 2).data } }
+        return streamProcess(data, operation: COMPRESSION_STREAM_DECODE, algorithm: algorithm)
     }
 
     public static func streamEncode(_ data: Data, algorithm: compression_algorithm = COMPRESSION_LZFSE) -> Data? {

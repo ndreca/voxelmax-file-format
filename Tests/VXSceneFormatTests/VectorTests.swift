@@ -536,6 +536,8 @@ final class VectorTests: XCTestCase {
         let noStats: [[String: Any]] = [["s": ["id": ["c": 1, "s": 1, "t": 4], "ds": Data([0, 1])]]]
         try add("bad-v1-missing-stats.original.vmaxhvsb", try V1File.lzfse(plist(noStats)), contents: false, valid: false)
         try add("bad-legacy-arrays.original.vmaxb", try V1File.lzfse(plist(["v": 2, "chunks": Data(count: 16)])), contents: true, valid: false)
+        let damaged = directory.appendingPathComponent("reject/bad-lzfse-damaged-block.compact.vmaxhvsb")
+        try add("bad-lzfse-damaged-block.compact.vmaxhvsb", try Data(contentsOf: damaged), contents: false, valid: false)
         return out
     }
 }
