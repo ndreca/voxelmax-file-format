@@ -1,0 +1,19 @@
+kind contents
+metadata a140a6ba014691a9e92790efe9242ca944cf101ae6b244cb5f4d5579e639eed4
+snapshots 3
+snapshot 0 session 2 chunk 1 type 4
+voxels first 1 count 2 bdc6b505699ec73faf2aa3f2078addb252f902b06a0af81f12f6d9e1f8b60b1f
+stats count 2 scount 0 order 5 min 1,0,0,1 max 0,1,0,2 smin 32,32,32,-1 smax -1,-1,-1,-1 emin 1,0,0,1 emax 0,1,0,2 region 0,0,0 1,1,0 0 psum none ecnt 3 spsum none
+masks occupied 5341e6b2646979a70e57653007a1f310169421ec9bdd9f1a5648f75ade005af1 deselected absent
+extras a26173a2627374a26465636e74f9420064656d696e8401000001646e6f7465646b657074617701
+snapshot 1 session 2 chunk 2 type 4
+voxels absent
+stats count 0 scount 0 order 5 min 0,0,0,0 max 0,0,0,0 smin 0,0,0,0 smax 0,0,0,0 emin 0,0,0,0 emax 0,0,0,0 region none psum none ecnt none spsum none
+masks absent
+extras a16173a262647340626964a16178f93800
+snapshot 2 session -2 chunk 3 type 5
+voxels first 4 count 3 958f471f5477894347dcbff396bd76f96a462df65c79f3b9cac58e340cd8a61e
+stats count 3 scount 2 order 5 min 0,0,4,4 max 0,2,4,6 smin 0,0,4,4 smax 0,2,4,6 emin 0,0,4,4 emax 0,2,4,6 region none psum none ecnt none spsum none
+masks absent
+extras a1617ac1f90000
+geometry 4 577473a0120b7a9b237b254cc407e428e88d0c8b2fe77c2233a4e41d9125085d

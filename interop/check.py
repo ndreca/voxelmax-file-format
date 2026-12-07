@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     manifest = root / "portable/rust/Cargo.toml"
     run("cargo", "test", "--locked", "--manifest-path", manifest)
     run("cargo", "build", "--locked", "--manifest-path", manifest, "--example", "inspect")
-    for file in [root / "Samples/Beacon.vmax/contents.vmaxb", *sorted((root/"interop/vectors").glob("*.vmax*"))]:
+    for file in [root / "Samples/Beacon.vmax/contents.vmaxb", *sorted((root/"interop/vectors").glob("*.compact*.vmax*")), root / "interop/vectors/one-voxel.vmaxhvsb"]:
         data = file.read_bytes()
         kind, records = read(data)
         if write(kind, records) != data:

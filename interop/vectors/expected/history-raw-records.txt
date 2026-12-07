@@ -1,0 +1,7 @@
+kind history
+snapshots 1
+snapshot 0 session 1 chunk 0 type 4
+voxels first 0 count 1 4b2871da34670fde248604e0f18fd3e4f7e1e6dfddb85875ce4813a6612953bb
+stats count 1 scount 0 order 5 min 0,0,0,0 max 0,0,0,0 smin 0,0,0,0 smax 0,0,0,0 emin 0,0,0,0 emax 0,0,0,0 region none psum none ecnt none spsum none
+masks absent
+extras none

@@ -1,0 +1,9 @@
+kind contents
+metadata b22d7d0696cbed0728b0c1112d04817a6d4ab970c343b0bbf4dcd5491b4f0d5c
+snapshots 1
+snapshot 0 session 9 chunk 17 type 5
+voxels first 30 count 5 e72dadaed3301ca7143cd1e28ee3d0c821c51f18ea31ba9fa54219c41664df90
+stats count 5 scount 5 order 5 min 8,18,4,30 max 0,2,32,34 smin 8,18,4,30 smax 0,2,32,34 emin 8,18,4,30 emax 0,2,32,34 region none psum none ecnt none spsum none
+masks absent
+extras none
+geometry 5 c8351090530f9db1fa7a8305258aa24efb446ccf481bd3ce4f52ebaf8353ae6b
