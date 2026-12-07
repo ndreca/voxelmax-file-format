@@ -3245,17 +3245,12 @@ static const char *vmax_legacy_voxels(const vmax_value *root, int (*each)(void *
     return error;
 }
 
-static int vmax_u64_cmp(const void *a, const void *b) {
-    uint64_t p = *(const uint64_t *)a, q = *(const uint64_t *)b;
-    return (p > q) - (p < q);
-}
-
-/* The last snapshot of each chunk, one 32-voxel slab of x at a time: chunks
- * sharing an x origin are visited together, so memory stays bounded. */
+/* The last snapshot of each chunk in x, y, z order: the chunks that share an x
+ * origin one x plane at a time, and within a plane the chunks that share a y
+ * origin row by row, so no voxel is sorted or stored. */
 static const char *vmax_snapshot_voxels(const vmax_object *o, int (*each)(void *, const vmax_voxel *), void *context) {
     vmax_chunk_ref *refs;
-    uint64_t *keys = NULL;
-    size_t i, n = 0, group, end, cap = 0, spread[32];
+    size_t i, n = 0, group, end, row, rend, g, spread[32];
     const char *error = NULL;
     if (!o->snapshot_count) return NULL;
     if (!(refs = (vmax_chunk_ref *)malloc(o->snapshot_count * sizeof *refs))) return "out of memory";
@@ -3266,8 +3261,9 @@ static const char *vmax_snapshot_voxels(const vmax_object *o, int (*each)(void *
     qsort(refs, o->snapshot_count, sizeof *refs, vmax_chunk_cmp);
     for (i = 0; i < o->snapshot_count; ++i) {
         const vmax_snapshot *s = &o->snapshots[refs[i].index];
+        uint64_t chunk = (uint64_t)s->chunk;
         if ((i + 1 < o->snapshot_count && refs[i + 1].key == refs[i].key) || s->voxels != VMAX_VOXELS_SPAN) continue;
-        refs[n].key = vmax_unmorton((uint64_t)s->chunk, 4, 0);
+        refs[n].key = vmax_unmorton(chunk, 4, 0) << 8 | vmax_unmorton(chunk, 4, 1) << 4 | vmax_unmorton(chunk, 4, 2);
         refs[n++].index = refs[i].index;
     }
     qsort(refs, n, sizeof *refs, vmax_chunk_cmp);
@@ -3277,54 +3273,37 @@ static const char *vmax_snapshot_voxels(const vmax_object *o, int (*each)(void *
         for (bit = 0; bit < 5; ++bit) spread[i] |= (size_t)((i >> bit) & 1) << (3 * bit);
     }
     for (group = 0; group < n && !error; group = end) {
-        unsigned lx;
-        for (end = group; end < n && refs[end].key == refs[group].key; ++end) {
+        unsigned x;
+        for (end = group; end < n && refs[end].key >> 8 == refs[group].key >> 8; ++end) {
         }
-        if (end - group > VMAX_BUDGET / (1024 * sizeof *keys)) {
-            error = "too many voxels for the reader's budget";
-            break;
-        }
-        if (cap < (end - group) * 1024) {
-            uint64_t *grown = (uint64_t *)realloc(keys, (end - group) * 1024 * sizeof *keys);
-            if (!grown) {
-                error = "out of memory";
-                break;
-            }
-            keys = grown;
-            cap = (end - group) * 1024;
-        }
-        for (lx = 0; lx < 32 && !error; ++lx) {
-            size_t count = 0, k, g;
-            for (g = group; g < end; ++g) {
-                const vmax_snapshot *s = &o->snapshots[refs[g].index];
-                uint64_t cy = 32 * (uint64_t)vmax_unmorton((uint64_t)s->chunk, 4, 1);
-                uint64_t cz = 32 * (uint64_t)vmax_unmorton((uint64_t)s->chunk, 4, 2);
-                unsigned y, z;
-                for (y = 0; y < 32; ++y)
-                    for (z = 0; z < 32; ++z) {
-                        size_t local = spread[lx] | spread[y] << 1 | spread[z] << 2, j;
-                        if (local < s->first || local - s->first >= s->count) continue;
-                        j = local - s->first;
-                        if (s->bytes[2 * j + 1])
-                            keys[count++] = (cy + y) << 25 | (cz + z) << 16 | (uint64_t)s->bytes[2 * j] << 8 | s->bytes[2 * j + 1];
+        for (x = 0; x < 32 && !error; ++x)
+            for (row = group; row < end && !error; row = rend) {
+                unsigned y;
+                for (rend = row; rend < end && refs[rend].key >> 4 == refs[row].key >> 4; ++rend) {
+                }
+                for (y = 0; y < 32 && !error; ++y)
+                    for (g = row; g < rend && !error; ++g) {
+                        const vmax_snapshot *s = &o->snapshots[refs[g].index];
+                        unsigned z;
+                        for (z = 0; z < 32; ++z) {
+                            size_t local = spread[x] | spread[y] << 1 | spread[z] << 2, j;
+                            vmax_voxel v;
+                            if (local < s->first || local - s->first >= s->count) continue;
+                            j = local - s->first;
+                            if (!s->bytes[2 * j + 1]) continue;
+                            v.x = 32 * (refs[g].key >> 8) + x;
+                            v.y = 32 * (refs[g].key >> 4 & 15) + y;
+                            v.z = 32 * (refs[g].key & 15) + z;
+                            v.layer = s->bytes[2 * j];
+                            v.colour = s->bytes[2 * j + 1];
+                            if (each(context, &v)) {
+                                error = "voxel visit stopped";
+                                break;
+                            }
+                        }
                     }
             }
-            qsort(keys, count, sizeof *keys, vmax_u64_cmp);
-            for (k = 0; k < count; ++k) {
-                vmax_voxel v;
-                v.x = 32 * refs[group].key + lx;
-                v.y = (int64_t)(keys[k] >> 25);
-                v.z = (int64_t)(keys[k] >> 16 & 511);
-                v.layer = (uint8_t)(keys[k] >> 8);
-                v.colour = (uint8_t)keys[k];
-                if (each(context, &v)) {
-                    error = "voxel visit stopped";
-                    break;
-                }
-            }
-        }
     }
-    free(keys);
     free(refs);
     return error;
 }
