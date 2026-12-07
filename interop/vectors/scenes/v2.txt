@@ -1,0 +1,10 @@
+scene 2 objects 2 groups 0
+object 0 id O-B name Second parent - data contents1.vmaxb pal palette1.png hist history1.vmaxhb hidden 0
+object 0 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 0 contents 5 c8351090530f9db1fa7a8305258aa24efb446ccf481bd3ce4f52ebaf8353ae6b
+object 0 palette png colors 3 66068b48fba349ed5cdbf0ec77b7bc5d58f68ca9a3044d8413efaed5af23f644
+object 1 id O-A name First parent - data contents.vmaxb pal palette.png hist history.vmaxhb hidden 0
+object 1 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 1 contents 3 03753214fd9210e49f8a729f05f1509d48f02ecf50c28f4a92c584f172be8c2d
+object 1 palette png colors 2 87f8c2abd4d547b09f15db0863cb22576f4764733d8f8555d0c922fe450ddc0e
+animation error

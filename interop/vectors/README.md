@@ -4,7 +4,7 @@ Every implementation in this repository must decode each file here to the same s
 
 ## Files
 
-`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`.
+`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`. `scenes/manifest.txt` lists whole scenes, with role `scene` and a summary next to it: the three Beacon samples, and two synthetic scenes that `interop/make_scene_vectors.py` writes from the object vectors (no artwork). `features.vmax` covers groups, settings and strip palettes, materials, both rotation keys, mesh, missing, unreadable and escaping files, and every animation value kind. `v2.vmax` is a version 2 scene with an unreadable animation file.
 
 | Name | Encoding |
 | --- | --- |
@@ -56,3 +56,32 @@ For an original-encoding file, `extras` is the difference between the generated 
 | Date | `t` and 16 hex digits of the stored double (seconds since 1 January 2001) |
 
 **Geometry.** For object version 4 or more, take for each chunk the last snapshot in file order with that chunk ID. For each pair `j` of its voxel bytes with a nonzero colour byte, the position is 32 × the chunk coordinate (4 bits per axis of the chunk ID) plus the local position of `first + j` (5 bits per axis). For object versions 0–3, read the legacy chunk arrays as in [SPEC §9](../../SPEC.md#legacy-chunk-arrays): the position is the chunk record's x, y and z plus the local position, and a one-byte position has layer 0. Write one line `x y z layer colour` per voxel with the raw layer and colour bytes, sort the lines numerically by those five values, join them with `\n` after each, and hash the result.
+
+## Scene summary
+
+`COMMAND ARGS... scene PATH` reads a scene directory, a `Name.vmax.zip` holding a `Name.vmax/` folder, or a ZIP with `scene.json` at its root, and prints the lines below. Lines end with `\n`. Groups and objects come in `scene.json` array order. `<num>` is a JSON number printed like C `printf("%.17g", value)`. Strings print as raw UTF-8 with each byte below 0x20 replaced by `?`. A missing value, or one of the wrong type, prints `-`.
+
+```text
+scene <v> objects <n> groups <n>
+group <i> id <id> name <name> parent <pid> type <group|geometry|bone>
+object <i> id <id> name <n> parent <pid> data <data> pal <pal> hist <hist> hidden <0|1>
+object <i> transform <t_p x,y,z> <t_r x,y,z,angle | euler t_a x,y,z> <t_s x,y,z>
+object <i> contents <count> <sha256>      the geometry line of the data file's object summary
+                                           or: contents mesh | missing | error
+object <i> palette <source> colors <n> <sha256 of the n×4 RGBA bytes>
+object <i> material <mi> sic <num> mc <num> rc <num> shadows <0|1> medium <t,i,a | none> name <nm>
+animation <format_version> clips <n> plays <n>      or: animation none | animation error
+clip <c> id <id> name <name> duration <num> fps <frameRate> loop <loopMode> tracks <n> markers <n>
+track <c> <t> id <id> target <targetID> channel <channel> keys <n>
+key <c> <t> <k> time <num> interpolation <interpolation> value <kind> <x,y,z | x,y,z,w | num | true | false | ->
+marker <c> <m> time <num> name <name> color <int>
+play <p> element <element_id> clip <clip_id> start <start_time, default 0> speed <playback_speed, default 1> repeat <repeat_count>
+```
+
+Groups print before objects. Each object prints its identity, transform, contents and palette lines, then one material line per `materials` entry in file order. An unknown `groupType` prints `group`. `hidden` is 1 only for `h` true. `transform` prints `t_r` when present, otherwise `euler` and `t_a`. Value kinds are `vector3`, `quaternion`, `scalar` and `boolean`; any other kind prints its name and `-`.
+
+- **Version 2.** `objects` alternates an ID string and an object ([scene.json §11](../../docs/scene-json.md#11-older-scenes)). Objects print in that order, and each takes the ID string before it.
+- **File names.** A `data` or `pal` value that is not a string, is empty, is `.` or `..`, or contains `/` or `\` names no file: contents `error`, and the palette reads as if neither palette file existed.
+- **Contents.** `missing` when the file does not exist, `error` when it does not decode. A `data` name ending in `.scndata` is a mesh unless the file starts with the compact contents header (magic and an `OBJC` tag) or starts with `bvx` and its inflated bytes do not contain `NSKeyedArchiver`.
+- **Palette** ([Reading palettes](../../docs/palette.md#reading)). The settings file is `pal` with `.png` replaced by `.settings.vmaxpsb`. It counts when it is a binary plist dictionary with `indices` (array), `current` (integer), `name` (string), `type` (integer), `transparency` (number) and, if present, an allowed `cmt`. Then: if `colors` is data that does not start with `bplist00` and whose length is a multiple of 4, the colours are its first 255 or fewer entries and the source is `settings`. Otherwise, if the PNG is a usable strip, the colours come from the strip and the source is `settings+png`. Otherwise the source is `settings` with no colours. Without a settings file: a usable strip gives source `png` and its first 255 or fewer pixels; a PNG that is not a usable strip gives `picture`; no PNG gives `default`. A usable strip is a PNG one pixel high and 1–256 wide, 8-bit RGBA or RGB (alpha 255), not interlaced. Materials print only for sources `settings` and `settings+png`: `mi` string, `sic`, `mc` and `rc` numbers, `sh` Boolean (default true), `md` a dictionary whose `t`, `i` and `a` are all numbers (otherwise `none`), and `nm` string.
+- **Animation.** `animations.vmaxa` absent prints `animation none`. One that is not UTF-8 JSON with an object at its root prints `animation error`. The summary checks nothing more: it prints what the file holds, even where Voxel Max would refuse the whole animation ([Animation files](../../docs/animation.md#how-voxel-max-reads-a-sidecar)).

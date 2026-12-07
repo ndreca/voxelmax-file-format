@@ -1,0 +1,48 @@
+scene 6 objects 7 groups 3
+group 0 id G-ROOT name Root parent - type group
+group 1 id G-GEO name Tab?here parent G-ROOT type geometry
+group 2 id G-ODD name - parent - type group
+object 0 id O-SETTINGS name Settings palette parent G-GEO data contents.vmaxb pal palette.png hist history.vmaxhb hidden 0
+object 0 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 0 contents 47389 b3c096f3df7496f6ed066bd13e3fae49bb219385947cb6b59077cc4645d57231
+object 0 palette settings colors 4 5d6f82dae7ea66e8f5ce635251ffb8233abef5f37dcf3c88df86646f2a9c3c20
+object 0 material 1 sic 0 mc 0.25 rc 0.75 shadows 0 medium 1,0.5,2 name Glow
+object 0 material 2 sic 1.5 mc 0 rc 1 shadows 1 medium none name -
+object 1 id O-STRIP name - parent - data contents1.vmaxb pal palette1.png hist history1.vmaxhb hidden 1
+object 1 transform 1,2.5,-3 euler 0.10000000000000001,0.20000000000000001,0.29999999999999999 1,1,1
+object 1 contents 4 fd05991e485849438f815812bff74eab15add304dd0116b27e6c30b9c839e771
+object 1 palette png colors 3 66068b48fba349ed5cdbf0ec77b7bc5d58f68ca9a3044d8413efaed5af23f644
+object 2 id O-MESH name Mesh parent - data mesh2.scndata pal palette2.png hist history2.vmaxhb hidden 0
+object 2 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 2 contents mesh
+object 2 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+object 3 id O-MISSING name Missing parent - data contents3.vmaxb pal palette3.png hist history3.vmaxhb hidden 0
+object 3 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 3 contents missing
+object 3 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+object 4 id O-ESCAPE name Escape parent - data ../contents.vmaxb pal ../palette.png hist history4.vmaxhb hidden 0
+object 4 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 4 contents error
+object 4 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+object 5 id O-BROKEN name Broken parent - data contents5.vmaxb pal palette5.png hist history5.vmaxhb hidden 0
+object 5 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 5 contents error
+object 5 palette settings colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+object 5 material 2 sic 1.5 mc 0 rc 1 shadows 1 medium none name -
+object 6 id O-PICTURE name Picture parent - data contents6.vmaxb pal palette6.png hist history6.vmaxhb hidden 0
+object 6 transform 1,2.5,-3 0,0,1,0.5 1,1,1
+object 6 contents 204399 6070c4539dbebfb663a78d118143c48789bfe4b312cd28b435773dcb20b177d2
+object 6 palette picture colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+animation 1 clips 2 plays 2
+clip 0 id C-1 name All kinds duration 2 fps 30 loop pingPong tracks 2 markers 1
+track 0 0 id T-1 target O-SETTINGS channel position keys 2
+key 0 0 0 time 0 interpolation linear value vector3 1,-2,0.10000000000000001
+key 0 0 1 time 1.25 interpolation step value quaternion 0,0,0,1
+track 0 1 id T-2 target G-GEO channel visibility keys 3
+key 0 1 0 time 0.5 interpolation step value boolean false
+key 0 1 1 time 1 interpolation easeIn value scalar 0.33333333333333331
+key 0 1 2 time 2 interpolation - value colour -
+marker 0 0 time 1 name Middle color 5
+clip 1 id C-2 name - duration 1 fps 24 loop once tracks 0 markers 0
+play 0 element O-SETTINGS clip C-1 start 0.5 speed 2 repeat 3
+play 1 element G-GEO clip C-2 start 0 speed 1 repeat -

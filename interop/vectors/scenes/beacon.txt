@@ -1,0 +1,13 @@
+scene 6 objects 1 groups 0
+object 0 id A2325BD7-897A-58BD-B09C-1E3F1F93D017 name Beacon parent - data contents.vmaxb pal palette.png hist history.vmaxhb hidden 0
+object 0 transform 0,0,0 0,0,1,0 1,1,1
+object 0 contents 524 0e3f5768b86d6ce6bd21974e4d1c2fe26b66297e99877a08b179bfd488aa277d
+object 0 palette png colors 255 2879b7c2bd71bab0f4e8d38b4383876cd7018764d5aaa445743e21259cde59e4
+animation 1 clips 1 plays 1
+clip 0 id 1768E2ED-4EB7-5867-8360-4BBF792F9957 name Beacon lift duration 1 fps 24 loop loop tracks 1 markers 1
+track 0 0 id 57E36F08-9E77-5AD4-9834-08E0074AC82B target A2325BD7-897A-58BD-B09C-1E3F1F93D017 channel position keys 3
+key 0 0 0 time 0 interpolation linear value vector3 0,0,0
+key 0 0 1 time 0.5 interpolation linear value vector3 0,0,3
+key 0 0 2 time 1 interpolation linear value vector3 0,0,0
+marker 0 0 time 0.5 name Apex color 2
+play 0 element A2325BD7-897A-58BD-B09C-1E3F1F93D017 clip 1768E2ED-4EB7-5867-8360-4BBF792F9957 start 0 speed 1 repeat -

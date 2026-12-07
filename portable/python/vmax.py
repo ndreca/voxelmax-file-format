@@ -1,0 +1,2059 @@
+"""Read Voxel Max .vmax scenes: object contents, saved selections, history, palettes and animation.
+
+Python 3.9+, standard library only. SPEC.md and docs/ in this repository define the format.
+
+    import vmax
+    scene = vmax.read_scene("Beacon.vmax")          # a directory, a .vmax.zip or a zipped .vmax
+    for obj in scene.objects:
+        for x, y, z, layer, colour in obj.contents.voxels():
+            ...
+
+The LZFSE decoder is a port of the reference implementation (https://github.com/lzfse/lzfse):
+
+Copyright (c) 2015-2016, Apple Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+following conditions are met:
+
+1.  Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+    disclaimer.
+2.  Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+    following disclaimer in the documentation and/or other materials provided with the distribution.
+3.  Neither the name of the copyright holder(s) nor the names of any contributors may be used to endorse or promote
+    products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+"""
+from dataclasses import dataclass, field
+from hashlib import sha256
+import io
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+import zipfile
+import zlib
+
+__all__ = ["FormatError", "Float32", "Date", "UID", "Stats", "Snapshot", "ObjectContents", "History", "Palette",
+           "Material", "SceneNode", "Scene", "read_contents", "read_history", "read_scene", "plist_loads",
+           "lzfse_decode", "lz4_decode", "crc32c", "contents_summary", "history_summary", "scene_summary"]
+
+MAGIC = b"VXC\x1a"
+PLIST = b"bplist00"
+LIMIT = 1 << 30
+VOXELS_PER_CHUNK = 32768
+
+
+class FormatError(ValueError):
+    """The input is not a valid .vmax file, or uses a feature this reader declines."""
+
+
+def _fail(message):
+    raise FormatError(message)
+
+
+# MARK: CRC-32C (SPEC §4)
+
+def _crc_table():
+    table = []
+    for n in range(256):
+        for _ in range(8):
+            n = (n >> 1) ^ (0x82F63B78 if n & 1 else 0)
+        table.append(n)
+    return table
+
+
+_CRC = _crc_table()
+
+
+def crc32c(data, seed=0):
+    n = seed ^ 0xFFFFFFFF
+    table = _CRC
+    for b in data:
+        n = (n >> 8) ^ table[(n ^ b) & 255]
+    return n ^ 0xFFFFFFFF
+
+
+# MARK: LZ4 raw blocks
+
+def lz4_decode(src, size):
+    """Decode one raw LZ4 block that must expand to exactly `size` bytes."""
+    out = bytearray()
+    i, n = 0, len(src)
+    while True:
+        if i >= n:
+            _fail("truncated LZ4 block")
+        token = src[i]
+        i += 1
+        literal = token >> 4
+        if literal == 15:
+            while True:
+                if i >= n:
+                    _fail("truncated LZ4 length")
+                b = src[i]
+                i += 1
+                literal += b
+                if b != 255:
+                    break
+        if i + literal > n or len(out) + literal > size:
+            _fail("LZ4 literals out of range")
+        out += src[i:i + literal]
+        i += literal
+        if i == n:
+            break
+        if i + 2 > n:
+            _fail("truncated LZ4 offset")
+        offset = src[i] | src[i + 1] << 8
+        i += 2
+        if offset == 0 or offset > len(out):
+            _fail("invalid LZ4 match offset")
+        match = token & 15
+        if match == 15:
+            while True:
+                if i >= n:
+                    _fail("truncated LZ4 length")
+                b = src[i]
+                i += 1
+                match += b
+                if b != 255:
+                    break
+        match += 4
+        if len(out) + match > size:
+            _fail("LZ4 output exceeds its declared size")
+        _copy_match(out, offset, match)
+    if len(out) != size:
+        _fail("LZ4 block size differs from its declared size")
+    return bytes(out)
+
+
+def _copy_match(out, distance, length):
+    start = len(out) - distance
+    if distance >= length:
+        out += out[start:start + length]
+    else:
+        pattern = out[start:]
+        out += (pattern * (length // distance + 1))[:length]
+
+
+# MARK: LZFSE (port of the reference decoder)
+
+_L_BITS = (0,) * 16 + (2, 3, 5, 8)
+_L_BASE = tuple(range(16)) + (16, 20, 28, 60)
+_M_BITS = (0,) * 16 + (3, 5, 8, 11)
+_M_BASE = tuple(range(16)) + (16, 24, 56, 312)
+_D_BITS = tuple(b for b in range(16) for _ in range(4))
+_D_BASE = (0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 108, 124, 156, 188, 220, 252, 316, 380,
+           444, 508, 636, 764, 892, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092, 5116, 6140, 7164, 8188, 10236,
+           12284, 14332, 16380, 20476, 24572, 28668, 32764, 40956, 49148, 57340, 65532, 81916, 98300, 114684, 131068,
+           163836, 196604, 229372)
+_FREQ_NBITS = (2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14) * 2
+_FREQ_VALUE = (0, 2, 1, 4, 0, 3, 1, -1, 0, 2, 1, 5, 0, 3, 1, -1, 0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1)
+_LITERALS_PER_BLOCK = 40000
+_MATCHES_PER_BLOCK = 10000
+
+
+class _Bits:
+    """The FSE input stream: bits are read backwards from the end of a payload."""
+    __slots__ = ("data", "pos", "accum", "count")
+
+    def __init__(self, data, end, n, start):
+        width = 8 if n else 7
+        if end - width < start:
+            _fail("LZFSE bit stream out of range")
+        self.data = data
+        self.pos = end - width
+        self.accum = int.from_bytes(data[self.pos:end], "little")
+        self.count = n + 64 if n else 56
+        if not 56 <= self.count < 64 or self.accum >> self.count:
+            _fail("invalid LZFSE bit stream")
+
+    def flush(self):
+        k = (63 - self.count) & ~7
+        if k:
+            p = self.pos - (k >> 3)
+            if p < 0:
+                _fail("LZFSE bit stream out of range")
+            self.accum = (self.accum << k) | int.from_bytes(self.data[p:self.pos], "little")
+            self.count += k
+            self.pos = p
+
+    def pull(self, n):
+        if n > self.count:
+            _fail("LZFSE bit stream underflow")
+        self.count -= n
+        value = self.accum >> self.count
+        self.accum &= (1 << self.count) - 1
+        return value
+
+
+def _fse_table(nstates, freq, bits=None, base=None):
+    table = [None] * nstates
+    width = nstates.bit_length()
+    at = 0
+    for symbol, f in enumerate(freq):
+        if not f:
+            continue
+        k = width - f.bit_length()
+        j0 = ((2 * nstates) >> k) - f
+        for j in range(f):
+            shift, delta = (k, ((f + j) << k) - nstates) if j < j0 else (k - 1, (j - j0) << (k - 1))
+            table[at] = (shift, symbol, delta) if bits is None else (shift + bits[symbol], bits[symbol], delta, base[symbol])
+            at += 1
+    return table
+
+
+def _lzfse_block(src, i, out, limit):
+    n = len(src)
+    if src[i:i + 4] == b"bvx2":
+        if i + 32 > n:
+            _fail("truncated LZFSE block header")
+        raw, v0, v1, v2 = struct.unpack_from("<IQQQ", src, i + 4)
+        header = v2 & 0xFFFFFFFF
+        if header < 32 or i + header > n:
+            _fail("truncated LZFSE block header")
+        n_literals, literal_payload, n_matches = v0 & 0xFFFFF, (v0 >> 20) & 0xFFFFF, (v0 >> 40) & 0xFFFFF
+        literal_bits = ((v0 >> 60) & 7) - 7
+        literal_states = [(v1 >> (10 * k)) & 0x3FF for k in range(4)]
+        lmd_payload, lmd_bits = (v1 >> 40) & 0xFFFFF, ((v1 >> 60) & 7) - 7
+        l_state, m_state, d_state = (v2 >> 32) & 0x3FF, (v2 >> 42) & 0x3FF, (v2 >> 52) & 0x3FF
+        freq = [0] * 360
+        p, end = i + 32, i + header
+        if p != end:
+            accum = count = 0
+            for k in range(360):
+                while p < end and count + 8 <= 32:
+                    accum |= src[p] << count
+                    count += 8
+                    p += 1
+                b = accum & 31
+                nbits = _FREQ_NBITS[b]
+                if nbits == 8:
+                    freq[k] = 8 + ((accum >> 4) & 0xF)
+                elif nbits == 14:
+                    freq[k] = 24 + ((accum >> 4) & 0x3FF)
+                else:
+                    freq[k] = _FREQ_VALUE[b]
+                if nbits > count:
+                    _fail("invalid LZFSE frequency table")
+                accum >>= nbits
+                count -= nbits
+            if count >= 8 or p != end:
+                _fail("invalid LZFSE frequency table")
+    else:
+        header = 772
+        if i + header > n:
+            _fail("truncated LZFSE block header")
+        raw, _, n_literals, n_matches, literal_payload, lmd_payload, literal_bits = struct.unpack_from("<7i", src, i + 4)
+        literal_states = list(struct.unpack_from("<4H", src, i + 32))
+        lmd_bits, l_state, m_state, d_state = struct.unpack_from("<i3H", src, i + 40)
+        freq = list(struct.unpack_from("<360H", src, i + 50))
+        if min(n_literals, n_matches, literal_payload, lmd_payload) < 0:
+            _fail("invalid LZFSE block header")
+    l_freq, m_freq, d_freq, literal_freq = freq[:20], freq[20:40], freq[40:104], freq[104:]
+    if (n_literals > _LITERALS_PER_BLOCK or n_matches > _MATCHES_PER_BLOCK or max(literal_states) >= 1024
+            or l_state >= 64 or m_state >= 64 or d_state >= 256 or sum(l_freq) > 64 or sum(m_freq) > 64
+            or sum(d_freq) > 256 or sum(literal_freq) > 1024):
+        _fail("invalid LZFSE block header")
+    literal_start = i + header
+    literal_end = literal_start + literal_payload
+    lmd_end = literal_end + lmd_payload
+    if lmd_end > n:
+        _fail("truncated LZFSE block")
+    literal_table = _fse_table(1024, literal_freq)
+    bits = _Bits(src, literal_end, literal_bits, 0)
+    literals = bytearray()
+    states = literal_states
+    try:
+        for _ in range(0, n_literals, 4):
+            bits.flush()
+            for k in range(4):
+                shift, symbol, delta = literal_table[states[k]]
+                states[k] = delta + bits.pull(shift)
+                literals.append(symbol)
+        tables = (_fse_table(64, l_freq, _L_BITS, _L_BASE), _fse_table(64, m_freq, _M_BITS, _M_BASE),
+                  _fse_table(256, d_freq, _D_BITS, _D_BASE))
+        bits = _Bits(src, lmd_end, lmd_bits, literal_end)
+        state = [l_state, m_state, d_state]
+        values = [0, 0, 0]
+        distance = -1
+        cursor = 0
+        block_start = len(out)
+        for _ in range(n_matches):
+            bits.flush()
+            for k in range(3):
+                total, extra, delta, base = tables[k][state[k]]
+                value = bits.pull(total)
+                state[k] = delta + (value >> extra)
+                values[k] = base + (value & ((1 << extra) - 1))
+            length, match, new_distance = values
+            distance = new_distance or distance
+            if cursor + length > len(literals) or distance < 0 or distance > len(out) + length:
+                _fail("invalid LZFSE match")
+            out += literals[cursor:cursor + length]
+            cursor += length
+            if match:
+                if len(out) + match > limit:
+                    _fail("LZFSE output exceeds its limit")
+                _copy_match(out, distance, match)
+            if len(out) > limit:
+                _fail("LZFSE output exceeds its limit")
+    except (TypeError, IndexError):
+        _fail("invalid LZFSE state")
+    if len(out) - block_start != raw:
+        _fail("LZFSE block size differs from its header")
+    return lmd_end
+
+
+def _lzvn_kind(op):
+    if op >= 0xF0:
+        return "lrg_m" if op == 0xF0 else "sml_m"
+    if op >= 0xE0:
+        return "lrg_l" if op == 0xE0 else "sml_l"
+    if 0xA0 <= op < 0xC0:
+        return "med_d"
+    if 0x70 <= op < 0x80 or 0xD0 <= op < 0xE0:
+        return "udef"
+    if op & 7 == 7:
+        return "lrg_d"
+    if op & 7 == 6:
+        return "eos" if op == 6 else "nop" if op in (0x0E, 0x16) else "udef" if op < 0x40 else "pre_d"
+    return "sml_d"
+
+
+_LZVN = tuple(_lzvn_kind(op) for op in range(256))
+
+
+def _lzvn_block(src, i, end, out, raw):
+    target = len(out) + raw
+    distance = 0
+    while True:
+        if i >= end:
+            _fail("LZVN stream has no end marker")
+        op = src[i]
+        kind = _LZVN[op]
+        literal = match = 0
+        if kind == "eos":
+            if i + 8 > end:
+                _fail("truncated LZVN end marker")
+            i += 8
+            break
+        if kind == "nop":
+            i += 1
+            continue
+        if kind == "udef":
+            _fail("undefined LZVN opcode")
+        if kind in ("sml_d", "med_d", "lrg_d", "pre_d"):
+            size = {"sml_d": 2, "med_d": 3, "lrg_d": 3, "pre_d": 1}[kind]
+            literal = (op >> 3) & 3 if kind == "med_d" else op >> 6
+            if i + size + literal > end:
+                _fail("truncated LZVN stream")
+            if kind == "sml_d":
+                match, distance = ((op >> 3) & 7) + 3, (op & 7) << 8 | src[i + 1]
+            elif kind == "med_d":
+                word = src[i + 1] | src[i + 2] << 8
+                match, distance = (((op & 7) << 2) | (word & 3)) + 3, word >> 2
+            elif kind == "lrg_d":
+                match, distance = ((op >> 3) & 7) + 3, src[i + 1] | src[i + 2] << 8
+            else:
+                match = ((op >> 3) & 7) + 3
+            i += size
+        elif kind in ("sml_l", "lrg_l"):
+            size = 1 if kind == "sml_l" else 2
+            if i + size > end:
+                _fail("truncated LZVN stream")
+            literal = op & 15 if kind == "sml_l" else src[i + 1] + 16
+            if i + size + literal > end:
+                _fail("truncated LZVN stream")
+            i += size
+        else:
+            size = 1 if kind == "sml_m" else 2
+            if i + size > end:
+                _fail("truncated LZVN stream")
+            match = op & 15 if kind == "sml_m" else src[i + 1] + 16
+            i += size
+        if len(out) + literal + match > target:
+            _fail("LZVN output exceeds its block size")
+        out += src[i:i + literal]
+        i += literal
+        if match:
+            if distance == 0 or distance > len(out):
+                _fail("invalid LZVN match distance")
+            _copy_match(out, distance, match)
+    if i != end or len(out) != target:
+        _fail("LZVN block sizes differ from its header")
+
+
+def lzfse_decode(src, limit=LIMIT):
+    """Decode an LZFSE stream. Returns the output and the offset just past the end-of-stream block."""
+    out = bytearray()
+    i, n = 0, len(src)
+    while True:
+        if i + 4 > n:
+            _fail("truncated LZFSE stream")
+        magic = bytes(src[i:i + 4])
+        if magic == b"bvx$":
+            return bytes(out), i + 4
+        if magic == b"bvx-":
+            if i + 8 > n:
+                _fail("truncated LZFSE block header")
+            raw, = struct.unpack_from("<I", src, i + 4)
+            i += 8
+            if i + raw > n or len(out) + raw > limit:
+                _fail("LZFSE raw block out of range")
+            out += src[i:i + raw]
+            i += raw
+        elif magic == b"bvxn":
+            if i + 12 > n:
+                _fail("truncated LZFSE block header")
+            raw, payload = struct.unpack_from("<II", src, i + 4)
+            i += 12
+            if i + payload > n or len(out) + raw > limit:
+                _fail("LZVN block out of range")
+            _lzvn_block(src, i, i + payload, out, raw)
+            i += payload
+        elif magic in (b"bvx1", b"bvx2"):
+            i = _lzfse_block(src, i, out, limit)
+        else:
+            _fail("invalid LZFSE block")
+
+
+def _decompress(stored, raw, codec):
+    if raw > LIMIT:
+        _fail("declared raw length exceeds 1 GiB")
+    if codec == 0:
+        if len(stored) != raw:
+            _fail("stored length differs from raw length")
+        return bytes(stored)
+    if raw == 0:
+        return b""
+    if codec == 1:
+        return lz4_decode(stored, raw)
+    if codec == 2:
+        data, _ = lzfse_decode(stored, raw)
+        if len(data) != raw:
+            _fail("LZFSE output differs from its declared size")
+        return data
+    _fail("unsupported codec")
+
+
+# MARK: Binary property lists
+
+class Float32(float):
+    """A 4-byte real in a property list."""
+
+
+class Date(float):
+    """A property list date: seconds since 1 January 2001, 00:00 UTC."""
+
+
+class UID(int):
+    """A keyed-archiver object reference."""
+
+
+def plist_loads(data):
+    """Parse an Apple binary property list (bplist00). Keeps 4-byte and 8-byte reals apart."""
+    data = bytes(data)
+    if len(data) < 40 or not data.startswith(PLIST):
+        _fail("not a binary property list")
+    offset_size, ref_size, count, top, table = struct.unpack_from(">6xBBQQQ", data, len(data) - 32)
+    end = len(data) - 32
+    if not 1 <= offset_size <= 8 or not 1 <= ref_size <= 8 or count < 1 or top >= count or table < 9 \
+            or table + count * offset_size > end:
+        _fail("invalid property list trailer")
+    offsets = [int.from_bytes(data[table + k * offset_size:table + (k + 1) * offset_size], "big") for k in range(count)]
+    cache = {}
+    active = set()
+
+    def need(at, size):
+        if at < 8 or size < 0 or at + size > end:
+            _fail("property list object out of range")
+
+    def length(at, low):
+        if low != 15:
+            return low, at + 1
+        need(at + 1, 1)
+        marker = data[at + 1]
+        if marker >> 4 != 1 or marker & 15 > 3:
+            _fail("invalid property list length")
+        size = 1 << (marker & 15)
+        need(at + 2, size)
+        return int.from_bytes(data[at + 2:at + 2 + size], "big"), at + 2 + size
+
+    def refs(at, n):
+        need(at, n * ref_size)
+        return [int.from_bytes(data[at + k * ref_size:at + (k + 1) * ref_size], "big") for k in range(n)]
+
+    def value(ref, depth):
+        if ref >= count:
+            _fail("property list reference out of range")
+        if ref in cache:
+            return cache[ref]
+        if ref in active or depth > 512:
+            _fail("property list cycle")
+        at = offsets[ref]
+        need(at, 1)
+        marker = data[at]
+        kind, low = marker >> 4, marker & 15
+        if kind == 0:
+            if marker == 0x08:
+                result = False
+            elif marker == 0x09:
+                result = True
+            elif marker == 0x00:
+                result = None
+            else:
+                _fail("invalid property list marker")
+        elif kind == 1:
+            if low > 4:
+                _fail("invalid property list integer")
+            size = 1 << low
+            need(at + 1, size)
+            raw = data[at + 1:at + 1 + size]
+            result = int.from_bytes(raw, "big", signed=size == 8) if size <= 8 else int.from_bytes(raw[8:], "big")
+        elif kind == 2:
+            if low not in (2, 3):
+                _fail("invalid property list real")
+            need(at + 1, 1 << low)
+            result = Float32(struct.unpack_from(">f", data, at + 1)[0]) if low == 2 else struct.unpack_from(">d", data, at + 1)[0]
+        elif marker == 0x33:
+            need(at + 1, 8)
+            result = Date(struct.unpack_from(">d", data, at + 1)[0])
+        elif kind in (4, 5, 6):
+            n, start = length(at, low)
+            size = n * 2 if kind == 6 else n
+            need(start, size)
+            raw = data[start:start + size]
+            if kind == 4:
+                result = raw
+            elif kind == 5:
+                result = raw.decode("latin-1")
+            else:
+                result = raw.decode("utf-16-be", errors="replace")
+        elif kind == 8:
+            need(at + 1, low + 1)
+            result = UID(int.from_bytes(data[at + 1:at + 2 + low], "big"))
+        elif kind in (0xA, 0xD):
+            n, start = length(at, low)
+            active.add(ref)
+            if kind == 0xA:
+                result = [value(r, depth + 1) for r in refs(start, n)]
+            else:
+                keys = refs(start, n)
+                values = refs(start + n * ref_size, n)
+                result = {}
+                for k, v in zip(keys, values):
+                    key = value(k, depth + 1)
+                    if not isinstance(key, str):
+                        _fail("property list dictionary key is not a string")
+                    result[key] = value(v, depth + 1)
+            active.discard(ref)
+            return result
+        else:
+            _fail("unsupported property list object")
+        cache[ref] = result
+        return result
+
+    return value(top, 0)
+
+
+def plist_dump(value):
+    """The canonical dump of a property list value from interop/vectors/README.md."""
+    out = bytearray()
+
+    def put(v):
+        if isinstance(v, bool):
+            out.extend(b"T" if v else b"F")
+        elif isinstance(v, int):
+            out.extend(b"i%d" % v)
+        elif isinstance(v, Float32):
+            out.extend(b"f" + struct.pack(">f", v).hex().encode())
+        elif isinstance(v, Date):
+            out.extend(b"t" + struct.pack(">d", v).hex().encode())
+        elif isinstance(v, float):
+            out.extend(b"r" + struct.pack(">d", v).hex().encode())
+        elif isinstance(v, str):
+            b = v.encode("utf-8", "surrogatepass")
+            out.extend(b"s%d:" % len(b) + b)
+        elif isinstance(v, bytes):
+            out.extend(b"d%d:" % len(v) + v)
+        elif isinstance(v, list):
+            out.extend(b"[")
+            for item in v:
+                put(item)
+                out.extend(b",")
+            out.extend(b"]")
+        elif isinstance(v, dict):
+            out.extend(b"{")
+            for key in sorted(v, key=lambda k: k.encode("utf-8", "surrogatepass")):
+                put(key)
+                out.extend(b"=")
+                put(v[key])
+                out.extend(b",")
+            out.extend(b"}")
+        else:
+            _fail("property list value has no canonical form")
+
+    put(value)
+    return bytes(out)
+
+
+# MARK: CBOR (SPEC §8)
+
+class Tagged:
+    __slots__ = ("tag", "value")
+
+    def __init__(self, tag, value):
+        self.tag, self.value = tag, value
+
+
+def _cbor_head(major, arg, out):
+    m = major << 5
+    if arg < 24:
+        out.append(m | arg)
+    elif arg <= 0xFF:
+        out += bytes((m | 24, arg))
+    elif arg <= 0xFFFF:
+        out.append(m | 25)
+        out += arg.to_bytes(2, "big")
+    elif arg <= 0xFFFFFFFF:
+        out.append(m | 26)
+        out += arg.to_bytes(4, "big")
+    elif arg <= 0xFFFFFFFFFFFFFFFF:
+        out.append(m | 27)
+        out += arg.to_bytes(8, "big")
+    else:
+        _fail("integer too large for CBOR")
+
+
+def _cbor_float(d, out):
+    if math.isnan(d):
+        out += b"\xf9\x7e\x00"
+        return
+    try:
+        half = struct.pack(">e", d)
+        if struct.unpack(">e", half)[0] == d:
+            out += b"\xf9" + half
+            return
+    except OverflowError:
+        pass
+    try:
+        single = struct.pack(">f", d)
+        if struct.unpack(">f", single)[0] == d:
+            out += b"\xfa" + single
+            return
+    except OverflowError:
+        pass
+    out += b"\xfb" + struct.pack(">d", d)
+
+
+def cbor_encode(value):
+    """Encode like the reference encoder: shortest forms, map keys sorted by their encoded bytes."""
+    out = bytearray()
+
+    def put(v):
+        if v is None:
+            out.append(0xF6)
+        elif isinstance(v, bool):
+            out.append(0xF5 if v else 0xF4)
+        elif isinstance(v, int):
+            _cbor_head(0, v, out) if v >= 0 else _cbor_head(1, -1 - v, out)
+        elif isinstance(v, float):
+            _cbor_float(v, out)
+        elif isinstance(v, bytes):
+            _cbor_head(2, len(v), out)
+            out.extend(v)
+        elif isinstance(v, str):
+            b = v.encode("utf-8")
+            _cbor_head(3, len(b), out)
+            out.extend(b)
+        elif isinstance(v, list):
+            _cbor_head(4, len(v), out)
+            for item in v:
+                put(item)
+        elif isinstance(v, dict):
+            pairs = sorted((cbor_encode(k), item) for k, item in v.items())
+            _cbor_head(5, len(pairs), out)
+            for key, item in pairs:
+                out.extend(key)
+                put(item)
+        elif isinstance(v, Tagged):
+            _cbor_head(6, v.tag, out)
+            put(v.value)
+        else:
+            _fail("value has no CBOR form")
+
+    put(value)
+    return bytes(out)
+
+
+class _CBORReader:
+    def __init__(self, data, at=0):
+        self.data, self.at = data, at
+
+    def byte(self):
+        if self.at >= len(self.data):
+            _fail("truncated CBOR")
+        self.at += 1
+        return self.data[self.at - 1]
+
+    def take(self, n):
+        if n > len(self.data) - self.at:
+            _fail("CBOR length exceeds data")
+        self.at += n
+        return self.data[self.at - n:self.at]
+
+    def argument(self, info):
+        if info < 24:
+            return info
+        if info in (24, 25, 26, 27):
+            return int.from_bytes(self.take(1 << (info - 24)), "big")
+        if info == 31:
+            return None
+        _fail("reserved CBOR additional information")
+
+    def at_break(self):
+        return self.at < len(self.data) and self.data[self.at] == 0xFF
+
+    def item(self, depth=0):
+        if depth > 512:
+            _fail("CBOR nesting too deep")
+        head = self.byte()
+        major, info = head >> 5, head & 31
+        if major in (0, 1):
+            n = self.argument(info)
+            if n is None:
+                _fail("indefinite CBOR integer")
+            return n if major == 0 else -1 - n
+        if major in (2, 3):
+            n = self.argument(info)
+            if n is not None:
+                raw = bytes(self.take(n))
+            else:
+                parts = []
+                while not self.at_break():
+                    part = self.item(depth + 1)
+                    if not isinstance(part, bytes if major == 2 else str):
+                        _fail("bad indefinite CBOR string chunk")
+                    parts.append(part if major == 2 else part.encode("utf-8"))
+                self.byte()
+                raw = b"".join(parts)
+            if major == 2:
+                return raw
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                _fail("invalid UTF-8 in CBOR text")
+        if major == 4:
+            n = self.argument(info)
+            items = []
+            if n is not None:
+                if n > len(self.data) - self.at:
+                    _fail("CBOR length exceeds data")
+                for _ in range(n):
+                    items.append(self.item(depth + 1))
+            else:
+                while not self.at_break():
+                    items.append(self.item(depth + 1))
+                self.byte()
+            return items
+        if major == 5:
+            n = self.argument(info)
+            result, seen = {}, set()
+
+            def pair():
+                start = self.at
+                key = self.item(depth + 1)
+                encoded = bytes(self.data[start:self.at])
+                if encoded in seen:
+                    _fail("duplicate CBOR map key")
+                seen.add(encoded)
+                result[key if not isinstance(key, list) else encoded] = self.item(depth + 1)
+
+            if n is not None:
+                if n > len(self.data) - self.at:
+                    _fail("CBOR length exceeds data")
+                for _ in range(n):
+                    pair()
+            else:
+                while not self.at_break():
+                    pair()
+                self.byte()
+            return result
+        if major == 6:
+            n = self.argument(info)
+            if n is None:
+                _fail("indefinite CBOR tag")
+            return Tagged(n, self.item(depth + 1))
+        if info == 20:
+            return False
+        if info == 21:
+            return True
+        if info in (22, 23):
+            return None
+        if info == 24:
+            return Tagged(-1, self.take(1)[0])
+        if info == 25:
+            return struct.unpack(">e", self.take(2))[0]
+        if info == 26:
+            return struct.unpack(">f", self.take(4))[0]
+        if info == 27:
+            return struct.unpack(">d", self.take(8))[0]
+        if info == 31:
+            _fail("unexpected CBOR break")
+        if info < 20:
+            return Tagged(-1, info)
+        _fail("reserved CBOR simple value")
+
+    def items(self, info, body):
+        n = self.argument(info)
+        if n is not None:
+            if n > len(self.data) - self.at:
+                _fail("CBOR length exceeds data")
+            for _ in range(n):
+                body()
+        else:
+            while not self.at_break():
+                body()
+            self.byte()
+
+    def skip(self, depth):
+        if depth > 512:
+            _fail("CBOR nesting too deep")
+        head = self.byte()
+        major, info = head >> 5, head & 31
+        if major == 4:
+            self.items(info, lambda: self.skip(depth + 1))
+        elif major == 5:
+            seen = set()
+
+            def pair():
+                start = self.at
+                self.item(depth + 1)
+                key = bytes(self.data[start:self.at])
+                if key in seen:
+                    _fail("duplicate CBOR map key")
+                seen.add(key)
+                self.skip(depth + 1)
+
+            self.items(info, pair)
+        elif major == 6:
+            if self.argument(info) is None:
+                _fail("indefinite CBOR tag")
+            self.skip(depth + 1)
+        elif major == 2 and info != 31:
+            self.take(self.argument(info))
+        else:
+            self.at -= 1
+            self.item(depth)
+
+
+def cbor_loads(data):
+    reader = _CBORReader(bytes(data))
+    value = reader.item()
+    if reader.at != len(reader.data):
+        _fail("trailing CBOR bytes")
+    return value
+
+
+def _cbor_int_key(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value == math.floor(value) and abs(value) < 9.0e15:
+        return int(value)
+    return None
+
+
+def _extensions(data, count):
+    if not data:
+        return {}
+    reader = _CBORReader(data)
+    head = reader.byte()
+    if head >> 5 != 5:
+        _fail("snapshot extensions are not a CBOR map")
+    fields = {}
+
+    def entry():
+        key = _cbor_int_key(reader.item(1))
+        if key is None or not 0 <= key < count or key in fields or reader.at >= len(data) or data[reader.at] >> 5 != 5:
+            _fail("invalid snapshot extension index")
+        start = reader.at
+        reader.skip(1)
+        fields[key] = bytes(data[start:reader.at])
+
+    reader.items(head & 31, entry)
+    if reader.at != len(data):
+        _fail("trailing snapshot extension bytes")
+    return fields
+
+
+# MARK: Snapshots (SPEC §5-§9)
+
+def _split(w):
+    return (w & 4681, w & 9362, w & 18724, w)
+
+
+@dataclass
+class Stats:
+    count: int
+    selected_count: int
+    min: Tuple[int, int, int, int]
+    max: Tuple[int, int, int, int]
+    selected_min: Tuple[int, int, int, int]
+    selected_max: Tuple[int, int, int, int]
+    extent_min: Tuple[int, int, int, int]
+    extent_max: Tuple[int, int, int, int]
+    extent_order: int
+    extent_region: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int], bool]] = None
+    position_sum: Optional[Tuple[int, int, int]] = None
+    extent_count: Optional[int] = None
+    selected_position_sum: Optional[Tuple[int, int, int]] = None
+
+    def plist(self):
+        """The snapshot entry's `st` dictionary as the reference converter generates it."""
+        extent = {"o": self.extent_order}
+        if self.extent_region:
+            low, high, flat = self.extent_region
+            extent["r"] = {"min": list(low), "max": list(high), **({"f": True} if flat else {})}
+        result = {"count": self.count, "scount": self.selected_count, "min": list(self.min), "max": list(self.max),
+                  "smin": list(self.selected_min), "smax": list(self.selected_max), "extent": extent}
+        if self.extent_min != self.min:
+            result["emin"] = list(self.extent_min)
+        if self.extent_max != self.max:
+            result["emax"] = list(self.extent_max)
+        if self.position_sum is not None:
+            result["psum"] = list(self.position_sum)
+        if self.extent_count is not None:
+            result["ecnt"] = self.extent_count
+        if self.selected_position_sum is not None:
+            result["spsum"] = list(self.selected_position_sum)
+        return result
+
+
+@dataclass
+class Snapshot:
+    """One chunk snapshot. `voxels` is None (absent), b"" (present, empty) or interleaved layer/colour pairs."""
+    session: int
+    chunk: int
+    type: int
+    stats: Stats
+    first: int = 0
+    voxels: Optional[bytes] = None
+    occupied: Optional[bytes] = None
+    deselected: Optional[bytes] = None
+    extras: Optional[bytes] = None
+
+    @property
+    def has_masks(self):
+        return self.occupied is not None or self.deselected is not None
+
+
+class _Reader:
+    def __init__(self, data, at=0):
+        self.data, self.at = data, at
+
+    def take(self, n, what="data"):
+        if n < 0 or n > len(self.data) - self.at:
+            _fail("truncated " + what)
+        self.at += n
+        return self.data[self.at - n:self.at]
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return struct.unpack("<H", self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack("<I", self.take(4))[0]
+
+    def signed(self):
+        u = 0
+        for shift in range(0, 64, 7):
+            b = self.u8()
+            if shift == 63 and b > 1:
+                _fail("snapshot statistic overflow")
+            u |= (b & 127) << shift
+            if b < 128:
+                value = (u >> 1) ^ -(u & 1)
+                return value
+        _fail("unterminated snapshot statistic")
+
+
+def _read_stats(r):
+    flags = r.u16()
+    n = 4 + (flags & 1) + ((flags >> 1) & 1)
+    if flags & 128 or flags >> (8 + n) or (flags & 64 and not flags & 4):
+        _fail("snapshot statistics flags")
+    count, selected, order = r.signed(), r.signed(), r.signed()
+
+    def vector(ordinal):
+        w = r.signed()
+        if not flags & (1 << (8 + ordinal)):
+            return _split(w)
+        return (r.signed(), r.signed(), r.signed(), w)
+
+    low, high, smin, smax = vector(0), vector(1), vector(2), vector(3)
+    emin = vector(4) if flags & 1 else low
+    emax = vector(n - 1) if flags & 2 else high
+    stats = Stats(count, selected, low, high, smin, smax, emin, emax, order)
+    if flags & 4:
+        values = [r.signed() for _ in range(6)]
+        stats.extent_region = (tuple(values[0::2]), tuple(values[1::2]), bool(flags & 64))
+    if flags & 8:
+        stats.position_sum = (r.signed(), r.signed(), r.signed())
+    if flags & 16:
+        stats.extent_count = r.signed()
+    if flags & 32:
+        stats.selected_position_sum = (r.signed(), r.signed(), r.signed())
+    return stats
+
+
+def _unpack_plane(data, at, end, count):
+    if at >= end:
+        _fail("packed plane")
+    entries = data[at]
+    if entries == 0:
+        if end - at - 1 < count:
+            _fail("packed plane")
+        return data[at + 1:at + 1 + count], at + 1 + count
+    if entries > 16 or end - at < 1 + entries:
+        _fail("packed plane")
+    table = data[at + 1:at + 1 + entries]
+    bits = 0 if entries == 1 else 1 if entries == 2 else 2 if entries <= 4 else 4
+    encoded = (count * bits + 7) // 8
+    start = at + 1 + entries
+    if end - start < encoded:
+        _fail("packed plane")
+    if bits == 0:
+        return bytes(table[:1]) * count, start
+    mask, step = (1 << bits) - 1, 8 // bits
+    out = bytearray(count)
+    for i in range(count):
+        k = (data[start + i // step] >> ((i % step) * bits)) & mask
+        if k >= entries:
+            _fail("packed plane index")
+        out[i] = table[k]
+    return bytes(out), start + encoded
+
+
+def _expand(packed, mode, count, occupied):
+    if mode == 4:
+        return bytes(packed)
+    if mode == 5:
+        out = bytearray()
+        i = 0
+        while i < len(packed):
+            token = shift = 0
+            while True:
+                if i == len(packed) or shift > 14:
+                    _fail("invalid voxel pair runs")
+                b = packed[i]
+                i += 1
+                token |= (b & 127) << shift
+                if b < 128:
+                    break
+                shift += 7
+            run = 1 + (token >> 1)
+            if run > count - len(out) // 2:
+                _fail("invalid voxel pair runs")
+            if token & 1:
+                if len(packed) - i < 2:
+                    _fail("invalid voxel pair runs")
+                out += bytes(packed[i:i + 2]) * run
+                i += 2
+            else:
+                out += bytes(2 * run)
+        if len(out) != 2 * count:
+            _fail("invalid voxel pair runs")
+        return bytes(out)
+    sparse = occupied != count
+    bitmap = (count + 7) // 8 if sparse else 0
+    if not bitmap + 2 <= len(packed) <= bitmap + 2 * occupied + 2:
+        _fail("packed snapshot length")
+    layers, at = _unpack_plane(packed, bitmap, len(packed), occupied)
+    colours, at = _unpack_plane(packed, at, len(packed), occupied)
+    if at != len(packed):
+        _fail("packed planes do not fill their slice")
+    out = bytearray(2 * count)
+    if not sparse:
+        out[0::2], out[1::2] = layers, colours
+        return bytes(out)
+    k = 0
+    for byte in range(bitmap):
+        bits = packed[byte]
+        while bits:
+            low = bits & -bits
+            index = 8 * byte + low.bit_length() - 1
+            if k >= occupied or index >= count:
+                _fail("snapshot occupancy bitmap")
+            out[2 * index], out[2 * index + 1] = layers[k], colours[k]
+            k += 1
+            bits ^= low
+    if k != occupied:
+        _fail("snapshot occupancy bitmap")
+    return bytes(out)
+
+
+def _read_mask(r, mode, previous):
+    if mode == 0:
+        return None
+    if mode == 1:
+        return b""
+    if mode == 2:
+        if not previous:
+            _fail("invalid repeated mask")
+        return previous
+    n = r.u8()
+    if n == 255:
+        return bytes(r.take(256, "layer mask"))
+    if n >= 128:
+        _fail("layer mask length")
+    mask = bytearray(256)
+    last = -1
+    for _ in range(n):
+        index, value = r.u8(), r.u8()
+        if index <= last or value == 0:
+            _fail("sparse layer mask")
+        mask[index] = value
+        last = index
+    return bytes(mask)
+
+
+def _masks(records, count):
+    found = [r for r in records if r[0] in ("MASK", "SMSK")]
+    if len(found) > 1:
+        _fail("duplicate layer mask record")
+    if not found:
+        return {}
+    kind, payload = found[0]
+    masks = {}
+    if kind == "SMSK":
+        table = cbor_loads(payload)
+        if not isinstance(table, dict):
+            _fail("SMSK table")
+        for key, pair in table.items():
+            if isinstance(key, bool) or not isinstance(key, int) or not 0 <= key < count:
+                _fail("SMSK snapshot index")
+            if not isinstance(pair, list) or len(pair) != 2 or not all(v is None or isinstance(v, bytes) for v in pair) \
+                    or pair == [None, None] or any(v is not None and len(v) not in (0, 256) for v in pair):
+                _fail("snapshot layer masks")
+            masks[key] = (pair[0], pair[1])
+        return masks
+    r = _Reader(payload)
+    previous = (None, None)
+    for i in range(count):
+        flags = r.u8()
+        if flags >= 16:
+            _fail("layer mask flags")
+        occupied = _read_mask(r, flags & 3, previous[0])
+        deselected = _read_mask(r, flags >> 2, previous[1])
+        previous = (occupied, deselected)
+        if occupied is not None or deselected is not None:
+            masks[i] = previous
+    if r.at != len(payload):
+        _fail("trailing layer mask bytes")
+    return masks
+
+
+def _snapshots(records):
+    """Decode SIDX, SDAT and mask records (already decompressed) into snapshots."""
+    indices = [p for t, p in records if t == "SIDX"]
+    runs = [p for t, p in records if t == "SDAT"]
+    if not indices and not runs and not any(t in ("MASK", "SMSK") for t, _ in records):
+        return []
+    if len(indices) != 1 or len(indices[0]) < 4:
+        _fail("snapshot index")
+    index = indices[0]
+    count, = struct.unpack_from("<I", index)
+    if count > (len(index) - 4) // 26:
+        _fail("snapshot descriptor count")
+    r = _Reader(index, 4 + 26 * count)
+    stats = [_read_stats(r) for _ in range(count)]
+    extras = _extensions(bytes(index[r.at:]), count)
+    masks = _masks(records, count)
+    for run in runs:
+        if not 0 < len(run) <= 1 << 20:
+            _fail("snapshot run length")
+    bounds = []
+    total = 0
+    for run in runs:
+        bounds.append((total, total + len(run)))
+        total += len(run)
+    space = b"".join(runs)
+    blobs = {}
+    expanded = {}
+    following = 0
+    result = []
+    d = _Reader(index, 4)
+    for ordinal in range(count):
+        session = struct.unpack("<i", d.take(4))[0]
+        chunk, kind, mode, first, n, occupied, offset, length, crc = struct.unpack("<HBBHHHIII", d.take(22))
+        empty = mode in (0, 3)
+        if chunk >= 4096 or mode > 5 or occupied > n or first + n > VOXELS_PER_CHUNK or (
+                (n != 0 or (mode != 3 and first != 0) or offset or length or crc) if empty else n == 0):
+            _fail("snapshot descriptor")
+        voxels = None if mode == 0 else b""
+        if not empty:
+            if (mode != 2) != (occupied == n) or length == 0 or (mode == 4 and length != 2 * n):
+                _fail("snapshot occupancy count")
+            if offset in blobs:
+                if blobs[offset] != (n, occupied, length, crc, mode):
+                    _fail("inconsistent snapshot reference")
+            else:
+                if offset != following:
+                    _fail("overlapping or missing snapshot payload")
+                if not any(lo <= offset and offset + length <= hi for lo, hi in bounds):
+                    _fail("snapshot slice outside one SDAT record")
+                following += length
+                blobs[offset] = (n, occupied, length, crc, mode)
+            if offset not in expanded:
+                value = _expand(space[offset:offset + length], mode, n, occupied)
+                if crc32c(value) != crc:
+                    _fail("chunk %d CRC-32C mismatch" % chunk)
+                expanded[offset] = value
+            voxels = expanded[offset]
+        occ, desel = masks.get(ordinal, (None, None))
+        result.append(Snapshot(session, chunk, kind, stats[ordinal], first, voxels, occ, desel, extras.get(ordinal)))
+    if following != total:
+        _fail("unreferenced snapshot payload")
+    return result
+
+
+# MARK: Object file framing (SPEC §3, §4, §10)
+
+_TYPES = ("NONE", "META", "SIDX", "SDAT", "SMSK", "MASK")
+
+
+def _length_varint(r):
+    n = 0
+    for shift in range(0, 35, 7):
+        b = r.u8()
+        n |= (b & 127) << shift
+        if b < 128:
+            if n > LIMIT:
+                _fail("oversized compact record")
+            return n
+    _fail("invalid compact length")
+
+
+def _compact_records(data, expected):
+    kind = {0x80: "OBJC", 0xC0: "OSNP"}.get(data[4] & 0xC0)
+    if kind != expected:
+        _fail("expected container kind %s, found %s" % (expected, kind))
+    known = {"SIDX", "SDAT", "MASK", "SMSK"} | ({"META"} if kind == "OBJC" else set())
+    r = _Reader(data, 4)
+    records = []
+    count = 0
+    while True:
+        start = r.at
+        tag = r.u8()
+        code = tag & 7
+        if tag & 0xC0 != data[4] & 0xC0 or code >= len(_TYPES):
+            _fail("unsupported compact record tag %d" % tag)
+        more = bool(tag & 0x20)
+        codec = (tag >> 3) & 3
+        if codec == 3:
+            _fail("unsupported compact codec")
+        stored = _length_varint(r) if more else None
+        implicit = code == 1 and not more
+        raw = _length_varint(r) if codec and not implicit else None
+        size = stored if stored is not None else len(data) - r.at - 4
+        header_end = r.at
+        payload = r.take(size, "compact payload")
+        checksum = r.u32()
+        if crc32c(data[start:header_end], crc32c(payload)) != checksum:
+            _fail("record %s CRC-32C mismatch" % _TYPES[code])
+        name = _TYPES[code]
+        if code == 0:
+            if count or more or codec or size or kind != "OSNP":
+                _fail("malformed empty file")
+        else:
+            if name not in known:
+                _fail("unknown critical record %s" % name)
+            if codec and raw is None and codec != 2:
+                _fail("compact compression length")
+            if raw is not None:
+                records.append((name, _decompress(payload, raw, codec)))
+            elif codec == 0:
+                records.append((name, bytes(payload)))
+            else:
+                inflated, end = lzfse_decode(payload, LIMIT)
+                if end != len(payload):
+                    _fail("metadata stream length")
+                records.append((name, inflated))
+            count += 1
+        if not more:
+            return records
+
+
+def _vxc_records(data, expected):
+    if len(data) < 32:
+        _fail("truncated container header")
+    major, _, kind, _, _, count, checksum = struct.unpack_from("<HH4sIQII", data, 4)
+    if major > 2:
+        _fail("made with a newer Voxel Max (format major version %d)" % major)
+    if crc32c(data[:28]) != checksum:
+        _fail("container header CRC-32C mismatch")
+    kind = kind.decode("latin-1")
+    if kind != expected:
+        _fail("expected container kind %s, found %s" % (expected, kind))
+    known = {"SIDX", "SDAT", "MASK", "SMSK"} | ({"META"} if kind == "OBJC" else set())
+    r = _Reader(data, 32)
+    if count > (len(data) - 32) // 32:
+        _fail("record count exceeds data")
+    records = []
+    for _ in range(count):
+        name, flags, stored, raw, crc, _ = struct.unpack("<4sIQQII", r.take(32, "record header"))
+        name = name.decode("latin-1")
+        if stored > len(data) - r.at or raw >= 1 << 40:
+            _fail("truncated record %s payload" % name)
+        payload = r.take(stored)
+        r.take(min((8 - stored % 8) % 8, len(data) - r.at))
+        if name not in known and flags & 1:
+            _fail("unknown critical record %s" % name)
+        if crc32c(payload) != crc:
+            _fail("record %s CRC-32C mismatch" % name)
+        codec = (flags >> 8) & 0xFF
+        if codec > 3:
+            _fail("unsupported codec id %d" % codec)
+        if flags & 2:
+            value = _decompress(payload, raw, codec)
+        elif raw != stored:
+            _fail("record %s raw length differs from stored length" % name)
+        else:
+            value = bytes(payload)
+        records.append((name, value))
+    return records
+
+
+def _object_records(data, expected):
+    if len(data) >= 5 and data[4] & 0xC0 in (0x80, 0xC0):
+        return "compact", _compact_records(data, expected)
+    return "vxc", _vxc_records(data, expected)
+
+
+# MARK: Original encoding (SPEC §9)
+
+def _int_value(v, default):
+    """NSNumber.intValue: integers as they are, reals truncated, Booleans 0 or 1."""
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int):
+        return ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
+    if isinstance(v, float) and math.isfinite(v):
+        return int(v)
+    return default
+
+
+def _exact_int(v):
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int) and -(1 << 63) <= v < 1 << 63:
+        return v
+    if isinstance(v, float) and math.isfinite(v) and v == int(v) and -(2 ** 63) <= v < 2 ** 63:
+        return int(v)
+    _fail("snapshot statistic integer")
+
+
+def _exact_vector(v, n):
+    if not isinstance(v, list) or len(v) != n or not all(isinstance(x, (int, float)) for x in v):
+        _fail("snapshot statistic vector")
+    return tuple(_exact_int(x) for x in v)
+
+
+def _v1_stats(st):
+    count, selected = _exact_int(st.get("count")), _exact_int(st.get("scount"))
+    low, high = _exact_vector(st.get("min"), 4), _exact_vector(st.get("max"), 4)
+    smin, smax = _exact_vector(st.get("smin"), 4), _exact_vector(st.get("smax"), 4)
+    emin = _exact_vector(st["emin"], 4) if "emin" in st else low
+    emax = _exact_vector(st["emax"], 4) if "emax" in st else high
+    extent = st.get("extent")
+    if not isinstance(extent, dict):
+        _fail("snapshot extent")
+    stats = Stats(count, selected, low, high, smin, smax, emin, emax, _exact_int(extent.get("o")))
+    if "r" in extent:
+        region = extent["r"]
+        if not isinstance(region, dict) or ("f" in region and not isinstance(region["f"], bool)):
+            _fail("snapshot region")
+        stats.extent_region = (_exact_vector(region.get("min"), 3), _exact_vector(region.get("max"), 3),
+                               region.get("f", False))
+    if "psum" in st:
+        stats.position_sum = _exact_vector(st["psum"], 3)
+    if "ecnt" in st:
+        stats.extent_count = _exact_int(st["ecnt"])
+    if "spsum" in st:
+        stats.selected_position_sum = _exact_vector(st["spsum"], 3)
+    return stats
+
+
+def _from_plist(v):
+    """CBOR.from(plist:) in the reference converter."""
+    if isinstance(v, Date):
+        return Tagged(1, float(v) + 978307200.0)
+    if isinstance(v, (bool, int, float, str, bytes)) or v is None:
+        return v
+    if isinstance(v, list):
+        return [_from_plist(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _from_plist(x) for k, x in v.items()}
+    _fail("property list value has no CBOR form")
+
+
+def _same(a, b):
+    return cbor_encode(a) == cbor_encode(b)
+
+
+def _changes(base, value):
+    if _same(base, value):
+        return None
+    if not isinstance(base, dict) or not isinstance(value, dict):
+        return value
+    fields = {}
+    for key, v in value.items():
+        if key in base:
+            change = _changes(base[key], v)
+            if change is not None:
+                fields[key] = change
+        else:
+            fields[key] = v
+    for key in base:
+        if key not in value:
+            fields[key] = None
+    return fields
+
+
+def _generated(s):
+    storage = {"id": {"s": s.session, "c": s.chunk, "t": s.type}, "st": s.stats.plist()}
+    if s.voxels is not None:
+        storage["ds"] = s.voxels
+    if s.occupied is not None:
+        storage["lc"] = s.occupied
+    if s.deselected is not None:
+        storage["dlc"] = s.deselected
+    return {"s": storage}
+
+
+def _v1_snapshot(entry):
+    if not isinstance(entry, dict) or not isinstance(entry.get("s"), dict):
+        _fail("history snapshot")
+    s = entry["s"]
+    ident, st = s.get("id"), s.get("st")
+    if not isinstance(ident, dict) or not isinstance(st, dict):
+        _fail("snapshot entry")
+    chunk, session, kind = _int_value(ident.get("c"), -1), _int_value(ident.get("s"), 0), _int_value(ident.get("t"), 0)
+    masks = []
+    for key in ("lc", "dlc"):
+        mask = s.get(key)
+        if key in s and not isinstance(mask, bytes):
+            _fail("snapshot %s is not data" % key)
+        if mask is not None and len(mask) not in (0, 256):
+            _fail("snapshot layer mask length")
+        masks.append(mask)
+    stats = _v1_stats(st)
+    count, selected = _int_value(st.get("count"), 0), _int_value(st.get("scount"), 0)
+
+    def w(key):
+        a = st.get(key)
+        if isinstance(a, list) and len(a) == 4 and all(isinstance(x, (int, float)) for x in a):
+            return _int_value(a[3], 0)
+        return None
+
+    first, voxels = 0, None
+    if count < 0 or selected < 0:
+        _fail("invalid file snapshot")
+    if count > 0:
+        upper = VOXELS_PER_CHUNK - 1
+        lo, hi = w("min"), w("max")
+        if lo is None or hi is None or lo < 0 or hi < lo or hi > upper:
+            _fail("invalid file snapshot")
+        elo, ehi = w("emin"), w("emax")
+        elo, ehi = lo if elo is None else elo, hi if ehi is None else ehi
+        if ehi >= elo and (elo < 0 or ehi > upper):
+            _fail("invalid file snapshot")
+        slo, shi = 0, -1
+        if selected > 0:
+            slo, shi = w("smin"), w("smax")
+            if slo is None or shi is None or slo < 0 or shi < slo or shi > upper:
+                _fail("invalid file snapshot")
+        selection = kind == 5
+        expected = (shi - slo + 1 if selected > 0 else 0) if selection else hi - lo + 1
+        ds = s.get("ds") if isinstance(s.get("ds"), bytes) else b""
+        if len(ds) % 2 or len(ds) // 2 != expected:
+            _fail("invalid file snapshot")
+        if expected > 0:
+            first, voxels = (slo if selection else lo), ds
+    snapshot = Snapshot(session, chunk, kind, stats, first, voxels, masks[0], masks[1])
+    change = _changes(_from_plist(_generated(snapshot)), _from_plist(entry))
+    snapshot.extras = None if change is None else cbor_encode(change)
+    return snapshot
+
+
+def _inflate_v1(data):
+    if data.startswith(PLIST):
+        return bytes(data)
+    plist, _ = lzfse_decode(data, LIMIT)
+    if not plist.startswith(PLIST):
+        _fail("expected binary plist")
+    return plist
+
+
+def _has_uid(v):
+    if isinstance(v, UID) or v is None:
+        return True
+    if isinstance(v, list):
+        return any(_has_uid(x) for x in v)
+    if isinstance(v, dict):
+        return any(_has_uid(x) for x in v.values())
+    return False
+
+
+# MARK: Public object API
+
+@dataclass
+class ObjectContents:
+    """Decoded object contents or a saved selection (contents{N}.vmaxb, contents{N}.selection.vmaxb)."""
+    encoding: str
+    metadata: Dict[str, Any]
+    metadata_bytes: bytes
+    snapshots: List[Snapshot]
+
+    @property
+    def version(self):
+        return _int_value(self.metadata.get("v"), 0)
+
+    def voxels(self):
+        """Voxels as (x, y, z, layer byte, colour byte), in object voxel coordinates. Colour byte c is palette index c - 1."""
+        if self.version < 4:
+            return _legacy_voxels(self.metadata)
+        latest = {}
+        for s in self.snapshots:
+            latest[s.chunk] = s
+        cells = []
+        for s in latest.values():
+            if not s.voxels:
+                continue
+            ox, oy, oz = _unmorton(s.chunk, 4)
+            data = s.voxels
+            for j in range(len(data) // 2):
+                colour = data[2 * j + 1]
+                if colour:
+                    x, y, z = _unmorton(s.first + j, 5)
+                    cells.append((32 * ox + x, 32 * oy + y, 32 * oz + z, data[2 * j], colour))
+        return cells
+
+
+@dataclass
+class History:
+    """Decoded active snapshot history (history{N}.vmaxhvsb)."""
+    encoding: str
+    snapshots: List[Snapshot]
+
+
+def _unmorton(index, bits):
+    p = [0, 0, 0]
+    for bit in range(bits):
+        for axis in range(3):
+            p[axis] |= ((index >> (3 * bit + axis)) & 1) << bit
+    return p
+
+
+def _legacy_voxels(root):
+    version = _int_value(root.get("v"), 0)
+    chunks, arrays = root.get("chunks"), root.get("voxels")
+    if not isinstance(chunks, bytes) or not isinstance(arrays, list) or not all(isinstance(a, bytes) for a in arrays) \
+            or len(chunks) != 16 * len(arrays):
+        _fail("legacy voxel arrays")
+    cells = []
+    for i, data in enumerate(arrays):
+        x0, y0, z0, w = struct.unpack_from("<4i", chunks, 16 * i)
+        stride = 2 if version >= 1 and w == 1 else 1
+        if len(data) % stride or len(data) // stride > VOXELS_PER_CHUNK:
+            _fail("legacy chunk size")
+        for local in range(len(data) // stride):
+            colour = data[local * stride + stride - 1]
+            if colour:
+                x, y, z = _unmorton(local, 5)
+                cells.append((x0 + x, y0 + y, z0 + z, data[2 * local] if stride == 2 else 0, colour))
+    return cells
+
+
+def read_contents(data):
+    """Decode an object contents or saved selection file in any encoding."""
+    data = bytes(data)
+    if data.startswith(MAGIC):
+        encoding, records = _object_records(data, "OBJC")
+        metadata = [p for t, p in records if t == "META"]
+        if len(metadata) != 1 or not metadata[0].startswith(PLIST):
+            _fail("object metadata")
+        root = plist_loads(metadata[0])
+        if not isinstance(root, dict):
+            _fail("object metadata")
+        return ObjectContents(encoding, root, metadata[0], _snapshots(records))
+    encoding = "plist" if data.startswith(PLIST) else "original"
+    plist = _inflate_v1(data)
+    root = plist_loads(plist)
+    if not isinstance(root, dict):
+        _fail("object contents")
+    if _int_value(root.get("v"), 0) < 4:
+        if not isinstance(root.get("chunks"), bytes) or not isinstance(root.get("voxels"), list) \
+                or not all(isinstance(a, bytes) for a in root["voxels"]):
+            _fail("legacy voxel arrays")
+        return ObjectContents(encoding, root, plist, [])
+    entries = root.get("snapshots")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        _fail("object snapshots")
+    if not entries:
+        return ObjectContents(encoding, root, plist, [])
+    if _has_uid(root):
+        _fail("unsupported property list value")
+    snapshots = [_v1_snapshot(e) for e in entries]
+    return ObjectContents(encoding, dict(root, snapshots=[]), b"", snapshots)
+
+
+def read_history(data):
+    """Decode an active snapshot history file in any encoding."""
+    data = bytes(data)
+    if data.startswith(MAGIC):
+        encoding, records = _object_records(data, "OSNP")
+        return History(encoding, _snapshots(records))
+    encoding = "plist" if data.startswith(PLIST) else "original"
+    entries = plist_loads(_inflate_v1(data))
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        _fail("snapshot list")
+    return History(encoding, [_v1_snapshot(e) for e in entries])
+
+
+# MARK: Summaries (interop/vectors/README.md)
+
+def _sha(data):
+    return sha256(data).hexdigest()
+
+
+def _vec(v):
+    return ",".join(str(x) for x in v)
+
+
+def _snapshot_lines(snapshots):
+    lines = ["snapshots %d" % len(snapshots)]
+    for i, s in enumerate(snapshots):
+        lines.append("snapshot %d session %d chunk %d type %d" % (i, s.session, s.chunk, s.type))
+        if s.voxels is None:
+            lines.append("voxels absent")
+        elif not s.voxels:
+            lines.append("voxels empty first %d" % s.first)
+        else:
+            lines.append("voxels first %d count %d %s" % (s.first, len(s.voxels) // 2, _sha(s.voxels)))
+        t = s.stats
+        region = "none" if t.extent_region is None else "%s %s %d" % (
+            _vec(t.extent_region[0]), _vec(t.extent_region[1]), t.extent_region[2])
+        opt = lambda v: "none" if v is None else _vec(v)
+        lines.append("stats count %d scount %d order %d min %s max %s smin %s smax %s emin %s emax %s region %s "
+                     "psum %s ecnt %s spsum %s" % (
+                         t.count, t.selected_count, t.extent_order, _vec(t.min), _vec(t.max), _vec(t.selected_min),
+                         _vec(t.selected_max), _vec(t.extent_min), _vec(t.extent_max), region, opt(t.position_sum),
+                         "none" if t.extent_count is None else t.extent_count, opt(t.selected_position_sum)))
+        mask = lambda m: "absent" if m is None else "empty" if not m else _sha(m)
+        lines.append("masks occupied %s deselected %s" % (mask(s.occupied), mask(s.deselected)) if s.has_masks
+                     else "masks absent")
+        lines.append("extras " + (s.extras.hex() if s.extras is not None else "none"))
+    return lines
+
+
+def _geometry(contents):
+    cells = sorted(contents.voxels())
+    return "%d %s" % (len(cells), _sha("".join("%d %d %d %d %d\n" % c for c in cells).encode()))
+
+
+def contents_summary(contents):
+    lines = ["kind contents", "metadata " + _sha(plist_dump(contents.metadata))]
+    lines += _snapshot_lines(contents.snapshots)
+    lines.append("geometry " + _geometry(contents))
+    return "\n".join(lines) + "\n"
+
+
+def history_summary(history):
+    return "\n".join(["kind history"] + _snapshot_lines(history.snapshots)) + "\n"
+
+
+# MARK: Palettes (docs/palette.md)
+
+_MIX_TYPES = {"n", "r", "v", "w", "p", "ng", "rg", "vg", "wg", "pg", "nd", "rd", "vd", "wd", "pd",
+              "ndg", "rdg", "vdg", "wdg", "pdg", "u", "dg", "dr"}
+
+
+def png_strip(data):
+    """Pixels of a 1-pixel-high palette strip PNG as RGBA bytes, or None if the image is not a usable strip."""
+    if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    at, header, idat = 8, None, bytearray()
+    while at + 8 <= len(data):
+        size, tag = struct.unpack_from(">I4s", data, at)
+        if at + 12 + size > len(data):
+            return None
+        body = data[at + 8:at + 8 + size]
+        if tag == b"IHDR" and len(body) == 13:
+            header = struct.unpack(">IIBBBBB", body)
+        elif tag == b"IDAT":
+            idat += body
+        elif tag == b"IEND":
+            break
+        at += 12 + size
+    if header is None:
+        return None
+    width, height, depth, colour, compression, filtering, interlace = header
+    if height != 1 or not 1 <= width <= 256 or depth != 8 or colour not in (2, 6) or compression or filtering or interlace:
+        return None
+    channels = 4 if colour == 6 else 3
+    try:
+        row = zlib.decompressobj().decompress(bytes(idat), 1 + width * channels + 1)
+    except zlib.error:
+        return None
+    if len(row) < 1 + width * channels:
+        return None
+    kind, line = row[0], bytearray(row[1:1 + width * channels])
+    if kind > 4:
+        return None
+    for i in range(len(line)):
+        left = line[i - channels] if i >= channels else 0
+        if kind in (1, 4):
+            line[i] = (line[i] + left) & 255
+        elif kind == 3:
+            line[i] = (line[i] + left // 2) & 255
+    if channels == 4:
+        return bytes(line)
+    return b"".join(bytes(line[i:i + 3]) + b"\xff" for i in range(0, len(line), 3))
+
+
+@dataclass
+class Material:
+    layer: str
+    self_illumination: float
+    metalness: float
+    roughness: float
+    shadows: bool = True
+    medium: Optional[Tuple[float, float, float]] = None
+    name: Optional[str] = None
+
+
+@dataclass
+class Palette:
+    """`source` is settings, settings+png, png, picture or default. `colors` holds (r, g, b, a) per palette index."""
+    source: str
+    colors: List[Tuple[int, int, int, int]]
+    materials: List[Material]
+    settings: Optional[Dict[str, Any]] = None
+
+
+def _number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _settings_ok(s):
+    return (isinstance(s, dict) and isinstance(s.get("indices"), list) and _is_int(s.get("current"))
+            and isinstance(s.get("name"), str) and _is_int(s.get("type")) and _number(s.get("transparency"))
+            and ("cmt" not in s or s["cmt"] in _MIX_TYPES))
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _materials(settings):
+    result = []
+    for entry in settings.get("materials") or []:
+        if not isinstance(entry, dict):
+            continue
+        medium = entry.get("md")
+        result.append(Material(entry.get("mi"), entry.get("sic"), entry.get("mc"), entry.get("rc"), entry.get("sh", True),
+                               (medium.get("t"), medium.get("i"), medium.get("a")) if isinstance(medium, dict) else None,
+                               entry.get("nm")))
+    return result
+
+
+def read_palette(settings_bytes, png_bytes):
+    settings = None
+    if settings_bytes is not None:
+        try:
+            parsed = plist_loads(settings_bytes)
+            settings = parsed if _settings_ok(parsed) else None
+        except FormatError:
+            settings = None
+    strip = png_strip(png_bytes) if png_bytes is not None else None
+    split = lambda rgba: [tuple(rgba[i:i + 4]) for i in range(0, min(len(rgba), 1020), 4)]
+    if settings is not None:
+        colors = settings.get("colors")
+        if isinstance(colors, bytes) and not colors.startswith(PLIST) and len(colors) % 4 == 0:
+            return Palette("settings", split(colors), _materials(settings), settings)
+        if strip is not None:
+            return Palette("settings+png", split(strip), _materials(settings), settings)
+        return Palette("settings", [], _materials(settings), settings)
+    if strip is not None:
+        return Palette("png", split(strip), [])
+    return Palette("picture" if png_bytes is not None else "default", [], [])
+
+
+# MARK: Scenes (docs/scene-json.md, docs/animation.md, docs/compatibility.md)
+
+@dataclass
+class SceneNode:
+    """An object (with `data`) or a group from scene.json. `fields` keeps every key as read."""
+    id: str
+    name: Optional[str]
+    parent: Optional[str]
+    hidden: bool
+    fields: Dict[str, Any]
+    contents: Optional[ObjectContents] = None
+    contents_status: str = "missing"
+    palette: Optional[Palette] = None
+
+    @property
+    def is_object(self):
+        return "data" in self.fields
+
+    def file(self, key):
+        return self.fields.get(key)
+
+
+@dataclass
+class Scene:
+    version: int
+    objects: List[SceneNode]
+    groups: List[SceneNode]
+    animation: Optional[Dict[str, Any]]
+    manifest: Dict[str, Any]
+    files: Dict[str, bytes] = field(repr=False, default_factory=dict)
+    animation_error: bool = False
+
+
+def _package_files(path):
+    path = Path(path)
+    if path.is_dir():
+        return {str(p.relative_to(path)).replace("\\", "/"): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    data = path.read_bytes()
+    if not data.startswith(b"PK\x03\x04"):
+        _fail("not a scene directory or ZIP archive")
+    files = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = [n for n in archive.namelist() if not n.endswith("/")]
+            roots = {n.split("/", 1)[0] for n in names if "/" in n and n.split("/", 1)[0].endswith(".vmax")}
+            prefix = ""
+            if "scene.json" not in names and roots:
+                prefix = sorted(roots)[0] + "/"
+            for n in names:
+                if n.startswith(prefix) and not n.startswith("__MACOSX/"):
+                    files[n[len(prefix):]] = archive.read(n)
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, ValueError, OSError) as error:
+        _fail("invalid ZIP archive: %s" % error)
+    return files
+
+
+def _node(raw, is_object):
+    if not isinstance(raw, dict) or not isinstance(raw.get("id"), str):
+        _fail("scene node without id")
+    name = raw.get("n" if is_object else "name")
+    return SceneNode(raw["id"], name if isinstance(name, str) else None,
+                     raw.get("pid") if isinstance(raw.get("pid"), str) else None, raw.get("h") is True, raw)
+
+
+def _voxel_scndata(data):
+    if data.startswith(MAGIC) and len(data) >= 5 and data[4] & 0xC0 == 0x80:
+        return True
+    if data.startswith(b"bvx"):
+        try:
+            return b"NSKeyedArchiver" not in lzfse_decode(data, LIMIT)[0]
+        except FormatError:
+            return False
+    return False
+
+
+def _plain(name):
+    """A file name the scene may reference: no directories, not empty, not . or .."""
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name
+
+
+def _json(data, name):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        _fail("%s is not valid JSON: %s" % (name, error))
+
+
+def read_scene(path):
+    """Read a .vmax directory, a Name.vmax.zip or a single-file zipped .vmax."""
+    files = _package_files(path)
+    if "scene.json" not in files:
+        _fail("scene.json is missing")
+    manifest = _json(files["scene.json"], "scene.json")
+    if not isinstance(manifest, dict) or not _is_int(manifest.get("v")) or not isinstance(manifest.get("objects"), list):
+        _fail("scene.json needs v and objects")
+    raw_objects = manifest["objects"]
+    if manifest["v"] == 2 and raw_objects and isinstance(raw_objects[0], str):
+        if len(raw_objects) % 2 or not all(isinstance(k, str) and isinstance(o, dict)
+                                           for k, o in zip(raw_objects[0::2], raw_objects[1::2])):
+            _fail("version 2 objects must alternate an ID string and an object")
+        raw_objects = [dict(o, id=k) for k, o in zip(raw_objects[0::2], raw_objects[1::2])]
+    objects = [_node(o, True) for o in raw_objects]
+    raw_groups = manifest.get("groups", [])
+    if not isinstance(raw_groups, list):
+        _fail("scene.json groups is not an array")
+    groups = [_node(g, False) for g in raw_groups]
+    for obj in objects:
+        name = obj.file("data")
+        data = files.get(name) if _plain(name) else None
+        if not _plain(name):
+            obj.contents_status = "error"
+        elif data is None:
+            obj.contents_status = "missing"
+        elif name.endswith(".scndata") and not _voxel_scndata(data):
+            obj.contents_status = "mesh"
+        else:
+            try:
+                obj.contents = read_contents(data)
+                obj.contents_status = "ok"
+            except FormatError:
+                obj.contents_status = "error"
+        pal = obj.file("pal") if _plain(obj.file("pal")) else None
+        settings = pal[:-4] + ".settings.vmaxpsb" if pal and pal.endswith(".png") else pal
+        obj.palette = read_palette(files.get(settings), files.get(pal))
+    animation, broken = None, False
+    if "animations.vmaxa" in files:
+        try:
+            animation = _json(files["animations.vmaxa"], "animations.vmaxa")
+        except FormatError:
+            pass
+        broken = not isinstance(animation, dict)
+        animation = None if broken else animation
+    return Scene(manifest["v"], objects, groups, animation, manifest, files, broken)
+
+
+def _g(v):
+    return "%.17g" % v
+
+
+def _text(v):
+    if not isinstance(v, str):
+        return "-"
+    return "".join("?" if ord(c) < 0x20 else c for c in v)
+
+
+def _nums(v, n):
+    if not isinstance(v, list) or len(v) != n or not all(_number(x) for x in v):
+        return "-"
+    return ",".join(_g(x) for x in v)
+
+
+def _int_text(v):
+    if _number(v) and v == int(v):
+        return str(int(v))
+    return "-"
+
+
+def scene_summary(scene):
+    lines = ["scene %d objects %d groups %d" % (scene.version, len(scene.objects), len(scene.groups))]
+    for i, g in enumerate(scene.groups):
+        kind = g.fields.get("groupType")
+        lines.append("group %d id %s name %s parent %s type %s" % (
+            i, _text(g.id), _text(g.name), _text(g.parent), kind if kind in ("geometry", "bone") else "group"))
+    for i, o in enumerate(scene.objects):
+        f = o.fields
+        lines.append("object %d id %s name %s parent %s data %s pal %s hist %s hidden %d" % (
+            i, _text(o.id), _text(o.name), _text(o.parent), _text(f.get("data")), _text(f.get("pal")),
+            _text(f.get("hist")), 1 if o.hidden else 0))
+        rotation = _nums(f.get("t_r"), 4) if "t_r" in f else "euler " + _nums(f.get("t_a"), 3)
+        lines.append("object %d transform %s %s %s" % (i, _nums(f.get("t_p"), 3), rotation, _nums(f.get("t_s"), 3)))
+        contents = o.contents_status
+        if contents == "ok":
+            try:
+                contents = _geometry(o.contents)
+            except FormatError:
+                contents = "error"
+        lines.append("object %d contents %s" % (i, contents))
+        p = o.palette
+        rgba = b"".join(bytes(c) for c in p.colors)
+        lines.append("object %d palette %s colors %d %s" % (i, p.source, len(p.colors), _sha(rgba)))
+        for m in p.materials:
+            medium = "none" if m.medium is None or not all(_number(x) for x in m.medium) else ",".join(_g(x) for x in m.medium)
+            num = lambda v: _g(v) if _number(v) else "-"
+            lines.append("object %d material %s sic %s mc %s rc %s shadows %d medium %s name %s" % (
+                i, _text(m.layer), num(m.self_illumination), num(m.metalness), num(m.roughness),
+                0 if m.shadows is False else 1, medium, _text(m.name)))
+    a = scene.animation
+    if scene.animation_error:
+        lines.append("animation error")
+    elif not isinstance(a, dict):
+        lines.append("animation none")
+    else:
+        clips = a.get("clips") if isinstance(a.get("clips"), list) else []
+        plays = a.get("scene_composition") if isinstance(a.get("scene_composition"), list) else []
+        lines.append("animation %s clips %d plays %d" % (_int_text(a.get("format_version")), len(clips), len(plays)))
+        num = lambda v, default=None: _g(v) if _number(v) else (_g(default) if default is not None else "-")
+        for c, clip in enumerate(clips):
+            clip = clip if isinstance(clip, dict) else {}
+            tracks = clip.get("tracks") if isinstance(clip.get("tracks"), list) else []
+            markers = clip.get("markers") if isinstance(clip.get("markers"), list) else []
+            lines.append("clip %d id %s name %s duration %s fps %s loop %s tracks %d markers %d" % (
+                c, _text(clip.get("id")), _text(clip.get("name")), num(clip.get("duration")), num(clip.get("frameRate")),
+                _text(clip.get("loopMode")), len(tracks), len(markers)))
+            for t, track in enumerate(tracks):
+                track = track if isinstance(track, dict) else {}
+                keys = track.get("keyframes") if isinstance(track.get("keyframes"), list) else []
+                lines.append("track %d %d id %s target %s channel %s keys %d" % (
+                    c, t, _text(track.get("id")), _text(track.get("targetID")), _text(track.get("channel")), len(keys)))
+                for k, key in enumerate(keys):
+                    key = key if isinstance(key, dict) else {}
+                    value = key.get("value") if isinstance(key.get("value"), dict) else {}
+                    kind = value.get("kind")
+                    body = value.get(kind) if isinstance(kind, str) else None
+                    if kind in ("vector3", "quaternion") and isinstance(body, dict):
+                        axes = "xyz" if kind == "vector3" else "xyzw"
+                        shown = ",".join(num(body.get(a)) for a in axes)
+                    elif kind == "scalar":
+                        shown = num(body)
+                    elif kind == "boolean" and isinstance(body, bool):
+                        shown = "true" if body else "false"
+                    else:
+                        shown = "-"
+                    lines.append("key %d %d %d time %s interpolation %s value %s %s" % (
+                        c, t, k, num(key.get("time")), _text(key.get("interpolation")), _text(kind), shown))
+            for m, marker in enumerate(markers):
+                marker = marker if isinstance(marker, dict) else {}
+                lines.append("marker %d %d time %s name %s color %s" % (
+                    c, m, num(marker.get("time")), _text(marker.get("name")), _int_text(marker.get("color"))))
+        for p, play in enumerate(plays):
+            play = play if isinstance(play, dict) else {}
+            lines.append("play %d element %s clip %s start %s speed %s repeat %s" % (
+                p, _text(play.get("element_id")), _text(play.get("clip_id")), num(play.get("start_time"), 0),
+                num(play.get("playback_speed"), 1), _int_text(play.get("repeat_count"))))
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
+        sys.stderr.write("usage: vmax.py (contents|history) FILE | vmax.py scene PATH\n")
+        return 2
+    try:
+        if argv[0] == "scene":
+            text = scene_summary(read_scene(argv[1]))
+        else:
+            data = Path(argv[1]).read_bytes()
+            text = contents_summary(read_contents(data)) if argv[0] == "contents" else history_summary(read_history(data))
+    except (FormatError, OSError, ValueError, zipfile.BadZipFile) as error:
+        sys.stderr.write("%s: %s\n" % (argv[1], error))
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

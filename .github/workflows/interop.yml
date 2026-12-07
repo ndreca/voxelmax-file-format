@@ -15,6 +15,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --manifest-path portable/rust/Cargo.toml -- -D warnings
       - run: python3 -I interop/check.py
       - run: python3 -I interop/samples.py
+      - run: python3 -I interop/vectors.py python3 -I portable/python/vmax.py
   apple:
     runs-on: macos-latest
     steps:

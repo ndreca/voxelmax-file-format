@@ -1,0 +1,281 @@
+{
+  "v": 6,
+  "objects": [
+    {
+      "id": "O-SETTINGS",
+      "n": "Settings palette",
+      "data": "contents.vmaxb",
+      "pal": "palette.png",
+      "hist": "history.vmaxhb",
+      "ind": [
+        0,
+        0,
+        0
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "pid": "G-GEO",
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    {
+      "id": "O-STRIP",
+      "n": null,
+      "data": "contents1.vmaxb",
+      "pal": "palette1.png",
+      "hist": "history1.vmaxhb",
+      "ind": [
+        0,
+        0,
+        1
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "h": true,
+      "t_a": [
+        0.1,
+        0.2,
+        0.3
+      ]
+    },
+    {
+      "id": "O-MESH",
+      "n": "Mesh",
+      "data": "mesh2.scndata",
+      "pal": "palette2.png",
+      "hist": "history2.vmaxhb",
+      "ind": [
+        0,
+        0,
+        2
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    {
+      "id": "O-MISSING",
+      "n": "Missing",
+      "data": "contents3.vmaxb",
+      "pal": "palette3.png",
+      "hist": "history3.vmaxhb",
+      "ind": [
+        0,
+        0,
+        3
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    {
+      "id": "O-ESCAPE",
+      "n": "Escape",
+      "data": "../contents.vmaxb",
+      "pal": "../palette.png",
+      "hist": "history4.vmaxhb",
+      "ind": [
+        0,
+        0,
+        4
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    {
+      "id": "O-BROKEN",
+      "n": "Broken",
+      "data": "contents5.vmaxb",
+      "pal": "palette5.png",
+      "hist": "history5.vmaxhb",
+      "ind": [
+        0,
+        0,
+        5
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    },
+    {
+      "id": "O-PICTURE",
+      "n": "Picture",
+      "data": "contents6.vmaxb",
+      "pal": "palette6.png",
+      "hist": "history6.vmaxhb",
+      "ind": [
+        0,
+        0,
+        6
+      ],
+      "t_p": [
+        1,
+        2.5,
+        -3
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ],
+      "t_r": [
+        0,
+        0,
+        1,
+        0.5
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "G-ROOT",
+      "name": "Root",
+      "ind": [
+        0,
+        1,
+        0
+      ],
+      "t_p": [
+        0,
+        0,
+        0
+      ],
+      "t_r": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "t_s": [
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "id": "G-GEO",
+      "name": "Tab\there",
+      "pid": "G-ROOT",
+      "groupType": "geometry",
+      "ind": [
+        0,
+        1,
+        1
+      ],
+      "t_p": [
+        0,
+        0,
+        0
+      ],
+      "t_r": [
+        0,
+        1,
+        0,
+        1.5707963267948966
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "id": "G-ODD",
+      "groupType": "unknown",
+      "ind": [
+        0,
+        1,
+        2
+      ],
+      "t_p": [
+        0,
+        0,
+        0
+      ],
+      "t_r": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "t_s": [
+        1,
+        1,
+        1
+      ]
+    }
+  ]
+}

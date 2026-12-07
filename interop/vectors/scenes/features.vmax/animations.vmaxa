@@ -1,0 +1,108 @@
+{
+  "format_version": 1,
+  "clips": [
+    {
+      "id": "C-1",
+      "name": "All kinds",
+      "duration": 2,
+      "frameRate": 30,
+      "loopMode": "pingPong",
+      "tracks": [
+        {
+          "id": "T-1",
+          "targetID": "O-SETTINGS",
+          "channel": "position",
+          "keyframes": [
+            {
+              "time": 0,
+              "interpolation": "linear",
+              "value": {
+                "kind": "vector3",
+                "vector3": {
+                  "x": 1,
+                  "y": -2,
+                  "z": 0.1
+                }
+              }
+            },
+            {
+              "time": 1.25,
+              "interpolation": "step",
+              "value": {
+                "kind": "quaternion",
+                "quaternion": {
+                  "x": 0,
+                  "y": 0,
+                  "z": 0,
+                  "w": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "T-2",
+          "targetID": "G-GEO",
+          "channel": "visibility",
+          "keyframes": [
+            {
+              "time": 0.5,
+              "interpolation": "step",
+              "value": {
+                "kind": "boolean",
+                "boolean": false
+              }
+            },
+            {
+              "time": 1,
+              "interpolation": "easeIn",
+              "value": {
+                "kind": "scalar",
+                "scalar": 0.3333333333333333
+              }
+            },
+            {
+              "time": 2,
+              "value": {
+                "kind": "colour",
+                "colour": [
+                  1,
+                  2,
+                  3
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "markers": [
+        {
+          "time": 1,
+          "name": "Middle",
+          "color": 5
+        }
+      ]
+    },
+    {
+      "id": "C-2",
+      "duration": 1,
+      "frameRate": 24,
+      "loopMode": "once",
+      "tracks": [],
+      "markers": []
+    }
+  ],
+  "scene_composition": [
+    {
+      "element_id": "O-SETTINGS",
+      "clip_id": "C-1",
+      "start_time": 0.5,
+      "playback_speed": 2,
+      "repeat_count": 3
+    },
+    {
+      "element_id": "G-GEO",
+      "clip_id": "C-2"
+    }
+  ]
+}
