@@ -30,6 +30,7 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSE
 WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 import io
@@ -38,6 +39,7 @@ import math
 from pathlib import Path
 import struct
 import sys
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 import zlib
@@ -49,6 +51,7 @@ __all__ = ["FormatError", "Float32", "Date", "UID", "Stats", "Snapshot", "Object
 MAGIC = b"VXC\x1a"
 PLIST = b"bplist00"
 LIMIT = 1 << 30
+MAX_DEPTH = 100
 VOXELS_PER_CHUNK = 32768
 
 
@@ -469,7 +472,7 @@ def plist_loads(data):
             or table + count * offset_size > end:
         _fail("invalid property list trailer")
     offsets = [int.from_bytes(data[table + k * offset_size:table + (k + 1) * offset_size], "big") for k in range(count)]
-    cache = {}
+    cache, sizes, heights = {}, {}, {}
     active = set()
 
     def need(at, size):
@@ -494,10 +497,12 @@ def plist_loads(data):
     def value(ref, depth):
         if ref >= count:
             _fail("property list reference out of range")
+        if ref in active:
+            _fail("property list cycle")
+        if depth + heights.get(ref, 0) > MAX_DEPTH:
+            _fail("property list nested too deeply")
         if ref in cache:
             return cache[ref]
-        if ref in active or depth > 512:
-            _fail("property list cycle")
         at = offsets[ref]
         need(at, 1)
         marker = data[at]
@@ -544,18 +549,22 @@ def plist_loads(data):
             n, start = length(at, low)
             active.add(ref)
             if kind == 0xA:
-                result = [value(r, depth + 1) for r in refs(start, n)]
+                children = refs(start, n)
+                result = [value(r, depth + 1) for r in children]
             else:
                 keys = refs(start, n)
-                values = refs(start + n * ref_size, n)
+                children = keys + refs(start + n * ref_size, n)
                 result = {}
-                for k, v in zip(keys, values):
+                for k, v in zip(keys, children[n:]):
                     key = value(k, depth + 1)
                     if not isinstance(key, str):
                         _fail("property list dictionary key is not a string")
                     result[key] = value(v, depth + 1)
             active.discard(ref)
-            return result
+            sizes[ref] = 1 + sum(sizes.get(r, 1) for r in children)
+            heights[ref] = 1 + max((heights.get(r, 0) for r in children), default=-1)
+            if sizes[ref] > len(data):
+                _fail("property list expands to more values than it has bytes")
         else:
             _fail("unsupported property list object")
         cache[ref] = result
@@ -723,7 +732,7 @@ class _CBORReader:
         return self.at < len(self.data) and self.data[self.at] == 0xFF
 
     def item(self, depth=0):
-        if depth > 512:
+        if depth > MAX_DEPTH:
             _fail("CBOR nesting too deep")
         head = self.byte()
         major, info = head >> 5, head & 31
@@ -775,7 +784,7 @@ class _CBORReader:
                 if encoded in seen:
                     _fail("duplicate CBOR map key")
                 seen.add(encoded)
-                result[key if not isinstance(key, list) else encoded] = self.item(depth + 1)
+                result[(encoded,) if isinstance(key, (list, dict)) else key] = self.item(depth + 1)
 
             if n is not None:
                 if n > len(self.data) - self.at:
@@ -825,7 +834,7 @@ class _CBORReader:
             self.byte()
 
     def skip(self, depth):
-        if depth > 512:
+        if depth > MAX_DEPTH:
             _fail("CBOR nesting too deep")
         head = self.byte()
         major, info = head >> 5, head & 31
@@ -1165,6 +1174,19 @@ def _masks(records, count):
     return masks
 
 
+class _Run:
+    """An SDAT payload, decompressed when a snapshot first reaches it."""
+    __slots__ = ("stored", "size", "codec", "data")
+
+    def __init__(self, stored, size, codec):
+        self.stored, self.size, self.codec, self.data = stored, size, codec, None
+
+    def bytes(self):
+        if self.data is None:
+            self.data = _decompress(self.stored, self.size, self.codec)
+        return self.data
+
+
 def _snapshots(records):
     """Decode SIDX, SDAT and mask records (already decompressed) into snapshots."""
     indices = [p for t, p in records if t == "SIDX"]
@@ -1181,15 +1203,11 @@ def _snapshots(records):
     stats = [_read_stats(r) for _ in range(count)]
     extras = _extensions(bytes(index[r.at:]), count)
     masks = _masks(records, count)
-    for run in runs:
-        if not 0 < len(run) <= 1 << 20:
-            _fail("snapshot run length")
     bounds = []
     total = 0
     for run in runs:
-        bounds.append((total, total + len(run)))
-        total += len(run)
-    space = b"".join(runs)
+        bounds.append((total, total + run.size, run))
+        total += run.size
     blobs = {}
     expanded = {}
     following = 0
@@ -1212,12 +1230,12 @@ def _snapshots(records):
             else:
                 if offset != following:
                     _fail("overlapping or missing snapshot payload")
-                if not any(lo <= offset and offset + length <= hi for lo, hi in bounds):
+                lo, run = next(((lo, r) for lo, hi, r in bounds if lo <= offset and offset + length <= hi), (0, None))
+                if run is None:
                     _fail("snapshot slice outside one SDAT record")
                 following += length
                 blobs[offset] = (n, occupied, length, crc, mode)
-            if offset not in expanded:
-                value = _expand(space[offset:offset + length], mode, n, occupied)
+                value = _expand(run.bytes()[offset - lo:offset - lo + length], mode, n, occupied)
                 if crc32c(value) != crc:
                     _fail("chunk %d CRC-32C mismatch" % chunk)
                 expanded[offset] = value
@@ -1282,7 +1300,11 @@ def _compact_records(data, expected):
                 _fail("unknown critical record %s" % name)
             if codec and raw is None and codec != 2:
                 _fail("compact compression length")
-            if raw is not None:
+            if name == "SDAT":
+                if not 0 < (size if raw is None else raw) <= 1 << 20:
+                    _fail("snapshot run length")
+                records.append((name, _Run(bytes(payload), size if raw is None else raw, codec)))
+            elif raw is not None:
                 records.append((name, _decompress(payload, raw, codec)))
             elif codec == 0:
                 records.append((name, bytes(payload)))
@@ -1326,10 +1348,14 @@ def _vxc_records(data, expected):
         codec = (flags >> 8) & 0xFF
         if codec > 3:
             _fail("unsupported codec id %d" % codec)
-        if flags & 2:
-            value = _decompress(payload, raw, codec)
-        elif raw != stored:
+        if name == "SDAT" and not 0 < raw <= 1 << 20:
+            _fail("snapshot run length")
+        if not flags & 2 and raw != stored:
             _fail("record %s raw length differs from stored length" % name)
+        if name == "SDAT":
+            value = _Run(bytes(payload), raw, codec if flags & 2 else 0)
+        elif flags & 2:
+            value = _decompress(payload, raw, codec)
         else:
             value = bytes(payload)
         records.append((name, value))
@@ -1451,6 +1477,8 @@ def _v1_snapshot(entry):
     if not isinstance(ident, dict) or not isinstance(st, dict):
         _fail("snapshot entry")
     chunk, session, kind = _int_value(ident.get("c"), -1), _int_value(ident.get("s"), 0), _int_value(ident.get("t"), 0)
+    if not 0 <= chunk < 4096:
+        _fail("snapshot chunk")
     masks = []
     for key in ("lc", "dlc"):
         mask = s.get(key)
@@ -1617,7 +1645,28 @@ def read_contents(data):
     if _has_uid(root):
         _fail("unsupported property list value")
     snapshots = [_v1_snapshot(e) for e in entries]
-    return ObjectContents(encoding, dict(root, snapshots=[]), b"", snapshots)
+    return ObjectContents(encoding, _reencoded(dict(root, snapshots=[])), b"", snapshots)
+
+
+def _reencoded(root):
+    """The root as Swift's PropertyListEncoder writes it again. The encoder writes each value once, so walking keys
+    in sorted order, keys before values: a number or date equal to an earlier one of its type takes the earlier value
+    (a later -0.0 becomes 0.0), and a string canonically equivalent to an earlier one takes its form."""
+    first = {}
+
+    def visit(v):
+        if isinstance(v, dict):
+            keys = sorted(v, key=lambda k: unicodedata.normalize("NFC", k))
+            return dict(zip([visit(k) for k in keys], [visit(v[k]) for k in keys]))
+        if isinstance(v, list):
+            return [visit(x) for x in v]
+        if isinstance(v, str):
+            return first.setdefault(("s", unicodedata.normalize("NFC", v)), v)
+        if isinstance(v, float) and v == v:
+            return first.setdefault((type(v), v + 0.0), v)
+        return v
+
+    return visit(root)
 
 
 def read_history(data):
@@ -1770,7 +1819,8 @@ def _is_int(v):
 
 def _materials(settings):
     result = []
-    for entry in settings.get("materials") or []:
+    entries = settings.get("materials")
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         medium = entry.get("md")
@@ -1831,31 +1881,65 @@ class Scene:
     groups: List[SceneNode]
     animation: Optional[Dict[str, Any]]
     manifest: Dict[str, Any]
-    files: Dict[str, bytes] = field(repr=False, default_factory=dict)
+    files: Mapping = field(repr=False, default_factory=dict)
     animation_error: bool = False
+
+
+class _Package(Mapping):
+    """The files of a scene package, each read when first used; at most 1 GiB in total."""
+
+    def __init__(self, sizes, read):
+        self._sizes, self._read, self._files, self._used = sizes, read, {}, 0
+
+    def __getitem__(self, name):
+        if name not in self._files:
+            if self._sizes[name] > LIMIT - self._used:
+                _fail("scene files exceed 1 GiB")
+            data = self._read(name)
+            self._used += len(data)
+            self._files[name] = data
+        return self._files[name]
+
+    def __contains__(self, name):
+        return name in self._sizes
+
+    def __iter__(self):
+        return iter(self._sizes)
+
+    def __len__(self):
+        return len(self._sizes)
+
+
+_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, ValueError, OSError)
 
 
 def _package_files(path):
     path = Path(path)
     if path.is_dir():
-        return {str(p.relative_to(path)).replace("\\", "/"): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+        sizes = {str(p.relative_to(path)).replace("\\", "/"): p.stat().st_size for p in path.rglob("*") if p.is_file()}
+        return _Package(sizes, lambda name: (path / name).read_bytes())
     data = path.read_bytes()
     if not data.startswith(b"PK\x03\x04"):
         _fail("not a scene directory or ZIP archive")
-    files = {}
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = [n for n in archive.namelist() if not n.endswith("/")]
-            roots = {n.split("/", 1)[0] for n in names if "/" in n and n.split("/", 1)[0].endswith(".vmax")}
-            prefix = ""
-            if "scene.json" not in names and roots:
-                prefix = sorted(roots)[0] + "/"
-            for n in names:
-                if n.startswith(prefix) and not n.startswith("__MACOSX/"):
-                    files[n[len(prefix):]] = archive.read(n)
-    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, ValueError, OSError) as error:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        names = [i for i in archive.infolist() if not i.filename.endswith("/")]
+    except _ZIP_ERRORS as error:
         _fail("invalid ZIP archive: %s" % error)
-    return files
+    roots = {i.filename.split("/", 1)[0] for i in names if "/" in i.filename and i.filename.split("/", 1)[0].endswith(".vmax")}
+    prefix = ""
+    if not any(i.filename == "scene.json" for i in names) and roots:
+        prefix = sorted(roots)[0] + "/"
+    entries = {i.filename[len(prefix):]: i for i in names
+               if i.filename.startswith(prefix) and not i.filename.startswith("__MACOSX/")}
+
+    def read(name):
+        try:
+            return archive.read(entries[name])
+        except _ZIP_ERRORS as error:
+            _fail("invalid ZIP entry %s: %s" % (name, error))
+
+    return _Package({n: i.file_size for n, i in entries.items()}, read)
 
 
 def _node(raw, is_object):
@@ -1884,9 +1968,19 @@ def _plain(name):
 
 def _json(data, name):
     try:
-        return json.loads(data.decode("utf-8"))
+        value = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError) as error:
         _fail("%s is not valid JSON: %s" % (name, error))
+    stack = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            _fail("%s is nested too deeply" % name)
+        if isinstance(v, dict):
+            stack.extend((x, depth + 1) for pair in v.items() for x in pair)
+        elif isinstance(v, list):
+            stack.extend((x, depth + 1) for x in v)
+    return value
 
 
 def read_scene(path):

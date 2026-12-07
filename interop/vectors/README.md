@@ -4,7 +4,7 @@ Every implementation in this repository must decode each file here to the same s
 
 ## Files
 
-`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`. `scenes/manifest.txt` lists whole scenes, with role `scene` and a summary next to it: the three Beacon samples, and two synthetic scenes that `interop/make_scene_vectors.py` writes from the object vectors (no artwork). `features.vmax` covers groups, settings and strip palettes, materials, both rotation keys, mesh, missing, unreadable and escaping files, and every animation value kind. `v2.vmax` is a version 2 scene with an unreadable animation file.
+`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`. `scenes/manifest.txt` lists whole scenes, with role `scene` and a summary next to it: the three Beacon samples, and two synthetic scenes that `interop/make_scene_vectors.py` writes from the object vectors (no artwork). `features.vmax` covers groups, settings and strip palettes, materials, both rotation keys, mesh, missing, unreadable and escaping files, and every animation value kind. `v2.vmax` is a version 2 scene with an unreadable animation file. `limits/manifest.txt` lists the [reader limits](#reader-limits) vectors, with their summaries next to them: `interop/make_limit_vectors.py` writes them, and the Swift tests do not read them. `interop/hostile.py COMMAND ARGS...` runs a reader over generated compression bombs and deeply nested input, and fails any run that takes more than 20 seconds or 256 MiB.
 
 | Name | Encoding |
 | --- | --- |
@@ -42,7 +42,7 @@ The four lines from `voxels` to `extras` follow every `snapshot` line. `region` 
 
 For an original-encoding file, `extras` is the difference between the generated snapshot entry and the stored one, as [SPEC §8](../../SPEC.md#8-masks-and-conversion-extensions) defines it. It is encoded the way the reference encoder does it: CBOR maps sorted by encoded key bytes, shortest integer and float forms.
 
-**Metadata.** Hash the canonical dump of the object metadata property list. For a compact file that is the `META` payload. For an original-encoding file it is the root dictionary, with `snapshots` holding an empty array when the object version is 4 or more. The dump is a byte string:
+**Metadata.** Hash the canonical dump of the object metadata property list. For a compact file that is the `META` payload. For an original-encoding file it is the root dictionary, with `snapshots` holding an empty array when the object version is 4 or more. When that array was not already empty, the reference encoder writes the root again and stores each equal value once, so walk the dictionary depth first, each dictionary's keys in sorted order, keys before values: a real equal (`==`) to an earlier real of the same size, or a date equal to an earlier date, takes the earlier value, so a `-0.0` after a `0.0` becomes `0.0`. NaN never matches. The Python reader also merges strings that are canonically equivalent (equal after Unicode NFC); the Rust and C readers do not. The dump is a byte string:
 
 | Value | Dump |
 | --- | --- |
@@ -59,7 +59,7 @@ For an original-encoding file, `extras` is the difference between the generated 
 
 ## Scene summary
 
-`COMMAND ARGS... scene PATH` reads a scene directory, a `Name.vmax.zip` holding a `Name.vmax/` folder, or a ZIP with `scene.json` at its root, and prints the lines below. Lines end with `\n`. Groups and objects come in `scene.json` array order. `<num>` is a JSON number printed like C `printf("%.17g", value)`. Strings print as raw UTF-8 with each byte below 0x20 replaced by `?`. A missing value, or one of the wrong type, prints `-`.
+`COMMAND ARGS... scene PATH` reads a scene directory, a `Name.vmax.zip` holding a `Name.vmax/` folder, or a ZIP with `scene.json` at its root, and prints the lines below. Lines end with `\n`. Groups and objects come in `scene.json` array order. `<num>` is a JSON number printed like C `printf("%.17g", value)`. Strings print as raw UTF-8 with each byte below 0x20 replaced by `?`. A missing value, or one of the wrong type, prints `-`, except for the structure: `scene.json` must be a JSON object with an integer `v` and an `objects` array, `groups` (when present) an array, and every object and group a JSON object with a string `id`. Otherwise the scene is an error.
 
 ```text
 scene <v> objects <n> groups <n>
@@ -80,8 +80,19 @@ play <p> element <element_id> clip <clip_id> start <start_time, default 0> speed
 
 Groups print before objects. Each object prints its identity, transform, contents and palette lines, then one material line per `materials` entry in file order. An unknown `groupType` prints `group`. `hidden` is 1 only for `h` true. `transform` prints `t_r` when present, otherwise `euler` and `t_a`. Value kinds are `vector3`, `quaternion`, `scalar` and `boolean`; any other kind prints its name and `-`.
 
-- **Version 2.** `objects` alternates an ID string and an object ([scene.json §11](../../docs/scene-json.md#11-older-scenes)). Objects print in that order, and each takes the ID string before it.
+- **Version 2.** `objects` alternates an ID string and an object ([scene.json §11](../../docs/scene-json.md#11-older-scenes)). Objects print in that order, and each takes the ID string before it. Anything else after a first ID string, including a lone ID at the end, is an error.
 - **File names.** A `data` or `pal` value that is not a string, is empty, is `.` or `..`, or contains `/` or `\` names no file: contents `error`, and the palette reads as if neither palette file existed.
-- **Contents.** `missing` when the file does not exist, `error` when it does not decode. A `data` name ending in `.scndata` is a mesh unless the file starts with the compact contents header (magic and an `OBJC` tag) or starts with `bvx` and its inflated bytes do not contain `NSKeyedArchiver`.
+- **Contents.** `missing` when the file does not exist, `error` when it does not decode. A reader reads only the files the scene names (`scene.json`, `data`, `pal`, the settings file and `animations.vmaxa`). A `data` name ending in `.scndata` is a mesh unless the file starts with the compact contents header (magic and an `OBJC` tag) or starts with `bvx` and its inflated bytes do not contain `NSKeyedArchiver`.
 - **Palette** ([Reading palettes](../../docs/palette.md#reading)). The settings file is `pal` with `.png` replaced by `.settings.vmaxpsb`. It counts when it is a binary plist dictionary with `indices` (array), `current` (integer), `name` (string), `type` (integer), `transparency` (number) and, if present, an allowed `cmt`. Then: if `colors` is data that does not start with `bplist00` and whose length is a multiple of 4, the colours are its first 255 or fewer entries and the source is `settings`. Otherwise, if the PNG is a usable strip, the colours come from the strip and the source is `settings+png`. Otherwise the source is `settings` with no colours. Without a settings file: a usable strip gives source `png` and its first 255 or fewer pixels; a PNG that is not a usable strip gives `picture`; no PNG gives `default`. A usable strip is a PNG one pixel high and 1–256 wide, 8-bit RGBA or RGB (alpha 255), not interlaced. Materials print only for sources `settings` and `settings+png`: `mi` string, `sic`, `mc` and `rc` numbers, `sh` Boolean (default true), `md` a dictionary whose `t`, `i` and `a` are all numbers (otherwise `none`), and `nm` string.
 - **Animation.** `animations.vmaxa` absent prints `animation none`. One that is not UTF-8 JSON with an object at its root prints `animation error`. The summary checks nothing more: it prints what the file holds, even where Voxel Max would refuse the whole animation ([Animation files](../../docs/animation.md#how-voxel-max-reads-a-sidecar)).
+
+## Reader limits
+
+The portable readers refuse input that would take unbounded time or memory. The Swift reference is not bound by these rules. `limits/` has a vector for each.
+
+- **Shared property list values.** A binary plist can refer to one object many times. Readers decode each object once. The top value plus every reference, counting the references inside a shared object again each time it is reached, may not exceed the plist's length in bytes.
+- **Nesting.** In a property list, CBOR item or JSON text the top value is at depth 0, and the elements of an array or dictionary, the keys of a dictionary, the content of a CBOR tag and the chunks of an indefinite-length CBOR string are one deeper. A value deeper than 100 is an error. A shared plist object counts at the depth of each place it is reached. An animation file nested too deeply prints `animation error`, a `scene.json` nested too deeply makes the scene an error.
+- **Snapshot runs.** Readers check that an `SDAT` record declares 1 to 1 MiB of decompressed bytes before decompressing it, and decompress a run only when a descriptor first uses it, so runs that nothing uses fail the file unread.
+- **Scene packages.** Readers read a package file only when the scene uses it, and refuse a scene once the files read reach 1 GiB, using the sizes a ZIP declares before inflating. An unreadable entry the scene does not use does not fail the scene.
+- **Original-encoding chunk IDs.** A snapshot entry's chunk ID `c` must be 0–4095; a missing ID is an error.
+- **CBOR map keys.** A map key may be any CBOR value, but `SMSK` table keys and `SIDX` extension keys must be integers, as in the compact encoding (an integral float below 9×10¹⁵ counts as that integer).

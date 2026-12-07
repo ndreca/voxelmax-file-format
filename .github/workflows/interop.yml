@@ -16,6 +16,7 @@ jobs:
       - run: python3 -I interop/check.py
       - run: python3 -I interop/samples.py
       - run: python3 -I interop/vectors.py python3 -I portable/python/vmax.py
+      - run: python3 -I interop/hostile.py python3 -I portable/python/vmax.py
       - run: python3 -I interop/c_reader.py
   apple:
     runs-on: macos-latest
