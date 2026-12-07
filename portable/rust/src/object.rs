@@ -9,6 +9,7 @@ use crate::{bad, codec, lzfse};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Result};
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -82,7 +83,42 @@ pub struct Snapshot {
     pub deselected: Mask,
     /// The snapshot's CBOR map from the SIDX extension tail; for the original
     /// encoding, the difference between the generated and the stored entry.
-    pub extras: Option<Vec<u8>>,
+    pub extras: Option<Extras>,
+}
+
+/// The bytes of [`Snapshot::extras`], sharing the SIDX record they were read from.
+#[derive(Clone)]
+pub struct Extras {
+    record: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Deref for Extras {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.record[self.range.clone()]
+    }
+}
+
+impl From<Vec<u8>> for Extras {
+    fn from(bytes: Vec<u8>) -> Extras {
+        Extras {
+            range: 0..bytes.len(),
+            record: Arc::new(bytes),
+        }
+    }
+}
+
+impl PartialEq for Extras {
+    fn eq(&self, other: &Extras) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for Extras {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,14 +161,14 @@ pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents
     }
     Ok(Contents {
         metadata,
-        snapshots: snapshots(&records, &runs)?,
+        snapshots: snapshots(records, &runs)?,
     })
 }
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
         let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
-        return snapshots(&records, &runs);
+        return snapshots(records, &runs);
     }
     let root = plist::parse(&v1_plist(bytes)?)?;
     let entries = root
@@ -715,7 +751,7 @@ fn int_value(c: &Cbor) -> Option<i64> {
     }
 }
 
-fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>> {
+fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Range<usize>>>> {
     let mut fields = vec![None; count];
     if tail.is_empty() {
         return Ok(fields);
@@ -734,7 +770,7 @@ fn read_extensions(tail: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>> {
         };
         let start = r.at;
         skip(r, 1)?;
-        fields[key] = Some(r.bytes[start..r.at].to_vec());
+        fields[key] = Some(start..r.at);
         Ok(())
     })?;
     if r.remaining() != 0 {
@@ -951,16 +987,17 @@ struct Blob {
     mode: u8,
 }
 
-fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
+fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
     let mask = runs.iter().find(|r| r.code != SDAT);
     let runs: Vec<&Run> = runs.iter().filter(|r| r.code == SDAT).collect();
-    let Some(index) = records.iter().find(|r| r.code == SIDX) else {
+    let Some(index) = records.into_iter().find(|r| r.code == SIDX) else {
         if runs.is_empty() && mask.is_none() {
             return Ok(Vec::new());
         }
         return Err(bad("snapshot data needs exactly one SIDX"));
     };
-    let p = &index.payload;
+    let sidx = Arc::new(index.payload);
+    let p = &sidx;
     if p.len() < 4 {
         return Err(bad("truncated SIDX"));
     }
@@ -976,7 +1013,8 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
     let stats = (0..n)
         .map(|_| read_stats(&mut c))
         .collect::<Result<Vec<_>>>()?;
-    let extras = read_extensions(&c.bytes[c.at..], n)?;
+    let tail = 4 + n * DESCRIPTOR + c.at;
+    let extras = read_extensions(&p[tail..], n)?;
     let masks = match mask {
         Some(m) if m.size() > 1024 * (n + 1) => {
             return Err(bad("layer mask record larger than its snapshots need"))
@@ -1119,7 +1157,10 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
                 stats,
                 occupied,
                 deselected,
-                extras,
+                extras: extras.map(|r| Extras {
+                    record: sidx.clone(),
+                    range: tail + r.start..tail + r.end,
+                }),
             }
         })
         .collect();
@@ -1402,7 +1443,7 @@ fn v1_snapshot(entry: &Value) -> Result<Snapshot> {
         extras: None,
     };
     snapshot.extras =
-        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c));
+        changes(&generated(&snapshot), &from_plist(entry)?).map(|c| cbor::encoded(&c).into());
     Ok(snapshot)
 }
 
@@ -1818,7 +1859,7 @@ mod tests {
     #[test]
     fn extension_and_mask_keys_are_integers() {
         let fields = read_extensions(&[0xa1, 0xf9, 0x3c, 0x00, 0xa0], 2).unwrap();
-        assert_eq!(fields, vec![None, Some(vec![0xa0])]);
+        assert_eq!(fields, vec![None, Some(4..5)]);
         for tail in [
             &[0xa1, 0xf9, 0x3e, 0x00, 0xa0][..],
             &[0xa1, 0x80, 0xa0],
