@@ -846,6 +846,7 @@ fn read_masks(record: Option<(u8, &[u8])>, count: usize) -> Result<Vec<(Mask, Ma
     Ok(masks)
 }
 
+/// Unpacks plane H of zeroed pairs, layers (0) before colours (1); returns the bytes read.
 fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<usize> {
     let count = out.len();
     let k = usize::from(*input.first()?);
@@ -890,6 +891,8 @@ fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<u
                 top = top.max(index);
             }
         }
+    } else if H == 0 {
+        out.fill([table[0], 0]);
     } else {
         out.iter_mut().for_each(|o| o[H] = table[0]);
     }
