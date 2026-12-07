@@ -150,14 +150,24 @@ impl Contents {
             .unwrap_or(0)
     }
 
-    /// Voxels with a nonzero colour: from the legacy chunk arrays below
-    /// version 4, otherwise from the last snapshot of each chunk.
+    /// Voxels with a nonzero colour, in x, y, z order: from the legacy chunk
+    /// arrays below version 4, otherwise from the last snapshot of each chunk.
     pub fn voxels(&self) -> Result<Vec<Voxel>> {
+        let mut cells = Vec::new();
+        self.each_voxel(|v| cells.push(v))?;
+        Ok(cells)
+    }
+
+    /// The voxels of [`Contents::voxels`], one at a time.
+    pub fn each_voxel(&self, each: impl FnMut(Voxel)) -> Result<()> {
         if self.version() < 4 {
-            legacy_voxels(&self.metadata)
+            let mut cells = legacy_voxels(&self.metadata)?;
+            cells.sort_unstable();
+            cells.into_iter().for_each(each);
         } else {
-            Ok(snapshot_voxels(&self.snapshots))
+            snapshot_voxels(&self.snapshots, each);
         }
+        Ok(())
     }
 }
 
@@ -171,31 +181,53 @@ fn unmorton(index: i64, bits: u32) -> [i64; 3] {
     p
 }
 
-pub fn snapshot_voxels(snapshots: &[Snapshot]) -> Vec<Voxel> {
+/// The voxels of the last snapshot of each chunk, in x, y, z order: the
+/// chunks that share an x origin one x plane at a time, row by row.
+pub fn snapshot_voxels(snapshots: &[Snapshot], mut each: impl FnMut(Voxel)) {
     let mut latest: HashMap<i64, &Snapshot> = HashMap::new();
     for s in snapshots {
         latest.insert(s.chunk, s);
     }
-    let mut cells = Vec::new();
-    for s in latest.values() {
-        let Voxels::Span { first, bytes } = &s.voxels else {
-            continue;
-        };
-        let origin = unmorton(s.chunk, 4).map(|v| v * 32);
-        for (j, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            if pair[1] != 0 {
-                let p = unmorton(i64::from(*first) + j as i64, 5);
-                cells.push(Voxel {
-                    x: origin[0] + p[0],
-                    y: origin[1] + p[1],
-                    z: origin[2] + p[2],
-                    layer: pair[0],
-                    colour: pair[1],
-                });
+    let mut chunks: Vec<_> = latest
+        .values()
+        .filter_map(|s| match &s.voxels {
+            Voxels::Span { first, bytes } => Some((
+                unmorton(s.chunk, 4).map(|v| v * 32),
+                usize::from(*first),
+                &bytes[..],
+            )),
+            _ => None,
+        })
+        .filter(|c| c.2.as_chunks::<2>().0.iter().any(|p| p[1] != 0))
+        .collect();
+    chunks.sort_unstable_by_key(|c| c.0);
+    let spread: [usize; 32] =
+        std::array::from_fn(|v| (0..5).map(|b| (v >> b & 1) << (3 * b)).sum());
+    for slab in chunks.chunk_by(|a, b| a.0[0] == b.0[0]) {
+        for x in 0..32 {
+            for row in slab.chunk_by(|a, b| a.0[1] == b.0[1]) {
+                for y in 0..32 {
+                    for &(origin, first, bytes) in row {
+                        for z in 0..32 {
+                            let local = spread[x] | spread[y] << 1 | spread[z] << 2;
+                            let pair = local
+                                .checked_sub(first)
+                                .and_then(|j| bytes.get(2 * j..2 * j + 2));
+                            if let Some(&[layer, colour]) = pair.filter(|p| p[1] != 0) {
+                                each(Voxel {
+                                    x: origin[0] + x as i64,
+                                    y: origin[1] + y as i64,
+                                    z: origin[2] + z as i64,
+                                    layer,
+                                    colour,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    cells
 }
 
 fn legacy_voxels(root: &Value) -> Result<Vec<Voxel>> {

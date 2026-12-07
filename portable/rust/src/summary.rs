@@ -1,7 +1,7 @@
 //! Text summaries compared across implementations: the object summary of
 //! interop/vectors/README.md and the scene summary of the portable reader contract.
-use crate::hash::sha256_hex;
-use crate::object::{self, Kind, Mask, Snapshot, Voxel, Voxels};
+use crate::hash::{sha256_hex, Sha256};
+use crate::object::{self, Contents, Kind, Mask, Snapshot, Voxels};
 use crate::plist::Value;
 use crate::{bad, scene};
 use std::collections::HashMap;
@@ -160,13 +160,20 @@ fn snapshot_lines(out: &mut String, i: usize, s: &Snapshot, hashes: &mut Hashes)
 }
 
 /// The `geometry <count> <sha256>` value: sorted `x y z layer colour` lines.
-pub fn geometry(voxels: &mut [Voxel]) -> String {
-    voxels.sort();
-    let listing: String = voxels
-        .iter()
-        .map(|v| format!("{} {} {} {} {}\n", v.x, v.y, v.z, v.layer, v.colour))
-        .collect();
-    format!("{} {}", voxels.len(), sha256_hex(listing.as_bytes()))
+pub fn geometry(contents: &Contents) -> Result<String> {
+    let mut sha = Sha256::default();
+    let mut lines = String::new();
+    let mut count = 0usize;
+    contents.each_voxel(|v| {
+        let _ = writeln!(lines, "{} {} {} {} {}", v.x, v.y, v.z, v.layer, v.colour);
+        count += 1;
+        if lines.len() >= 1 << 16 {
+            sha.update(lines.as_bytes());
+            lines.clear();
+        }
+    })?;
+    sha.update(lines.as_bytes());
+    Ok(format!("{count} {}", sha.hex()))
 }
 
 /// The object summary of interop/vectors/README.md.
@@ -187,7 +194,7 @@ pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
             for (i, s) in contents.snapshots.iter().enumerate() {
                 snapshot_lines(&mut out, i, s, &mut hashes);
             }
-            let _ = writeln!(out, "geometry {}", geometry(&mut contents.voxels()?));
+            let _ = writeln!(out, "geometry {}", geometry(&contents)?);
         }
         Kind::History => {
             let snapshots = object::read_history(bytes)?;
