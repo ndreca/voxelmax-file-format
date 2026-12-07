@@ -97,7 +97,14 @@ The LZFSE encoder is the open-source reference `lzfse_encode_buffer` given unlim
 
 On 220 generated inputs of 4 KiB to 600 KiB, this matches Apple byte for byte on every input.
 
-**LZVN** (`_lzvn_encode`). The open-source reference `lzvn_encode_buffer`. It matches Apple on 339 of 400 generated inputs under 4 KiB; on the rest, Apple chooses different matches. Writers here produce the reference's bytes, and every reader accepts both.
+**Streamed LZFSE** (`lzfse_encode(data, stream=True)`, `_lzfse_passes`). Swift compresses with `compression_stream` instead of `compression_encode_buffer` in three places: original-encoding files, `META` records, and the records of a compact contents file with more than 8 snapshots whose metadata is 4,096 bytes or more, when the record is no larger than the run limit. Both give the same bytes for inputs of up to 786,432 bytes (3 × 2¹⁸). Past that, the stream encoder searches for matches in passes over a window of 786,432 bytes:
+- While input remains beyond the window, a pass searches the positions up to 400 bytes before the window's end. Matches end at least 8 bytes before the window's end, and extend backwards only to positions after the window's start.
+- The next window starts 262,144 bytes before the position where that pass stopped, and holds 786,432 bytes or the rest of the input.
+- The last window searches up to 8 bytes before the end of the input, as `compression_encode_buffer` does.
+
+Everything else, including the hash table and the blocks, carries over from pass to pass. This matches Apple's `compression_stream` byte for byte on 43 generated inputs of 700 KB to 2.6 MB, on a generated 1.6 MB history (`interop/convert.py`), and on every original-encoding conversion of the app's sample scenes but one. Apple's encoder can also move its window when a block fills just before a long match, which this model does not do: from 7 MB of input on, a stream can then differ from Swift's. The one exception is the largest object file in the sample scenes, a 32 MB property list, whose streams part at 8.1 MB. Every reader accepts both.
+
+**LZVN** (`_lzvn_encode`). The open-source reference `lzvn_encode_buffer` with a 16-bit hash table: h = (((v mod 2²⁴) × 4161) >> 10) mod 2¹⁶, 4 entries per hash. This matches Apple on 999 of 1,000 generated inputs under 4 KiB. On the rest, Apple chooses a different match; every reader accepts both.
 
 **LZ4** (`lz4_encode`). A greedy encoder producing an LZ4 raw block, which `compression_decode_buffer` with `COMPRESSION_LZ4_RAW` decodes:
 - The hash table has 4,096 entries, each holding the last position seen. All entries start empty.
@@ -109,6 +116,17 @@ On 220 generated inputs of 4 KiB to 600 KiB, this matches Apple byte for byte on
 - The remaining bytes end the block as literals.
 - Token, length and offset bytes follow the LZ4 block format.
 
+## Command line and scenes
+
+Every writer's command line takes the same arguments (`convert_scene` in Python):
+
+- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. On a refusal it exits 1 with a message and leaves no OUT.
+- `convert-scene (compact|original) IN_DIR OUT_DIR` writes a converted copy of a scene directory. OUT_DIR must not exist.
+  - It converts every `contents{N}.vmaxb`, `contents{N}.selection.vmaxb` and `history{N}.vmaxhvsb`, and every `contents{N}.scndata` that holds voxel contents ([history](history.md#imported-meshes-and-textures)). It leaves a file as it is when it is empty or already in the target encoding: compact for compact, not compact for original. A file that does not read refuses the scene.
+  - It copies every other file byte for byte, and refuses an object file that is a link.
+  - Then it changes only the digits of `v` in `scene.json`, the value of the top-level key `v`: to compact, 3, 4 and 5 become 6; to original, 6 becomes 5. It refuses any `v` outside 0–6, and below 3 for compact.
+  - It builds the copy in a temporary directory beside OUT_DIR and renames it at the end, so a refusal leaves no OUT_DIR.
+
 ## Checking a writer
 
-Run `python3 -I interop/vectors.py COMMAND` for the reader vectors. Then convert every vector to all three encodings and compare with the expected bytes: the conversion vectors and their checker are added with the first writer. On macOS, also read every output with Swift `vmax-object (contents|history) read`.
+Run `python3 -I interop/vectors.py COMMAND` for the reader vectors. Then run `python3 -I interop/convert.py COMMAND`: it converts every vector to all three encodings and compares each output with the expected bytes in `interop/vectors/converted/`, checks every A to B to A round trip, and converts a scene. On macOS, `python3 -I interop/convert.py --swift VMAX_OBJECT COMMAND` also compares with Swift's `vmax-object` and reads every output with it.
