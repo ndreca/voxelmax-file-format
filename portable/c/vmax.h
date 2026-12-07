@@ -580,6 +580,11 @@ int vmax_read_file(const char *path, uint8_t **data, size_t *size);
 #include <unistd.h>
 #define VMAX_POSIX 1
 #endif
+/* Define VMAX_APPLE_COMPRESSION and link -lcompression to decode LZFSE records of declared size with Apple's codec.
+ * A stream it does not decode to exactly that size goes to the portable decoder, which accepts it or names the error. */
+#ifdef VMAX_APPLE_COMPRESSION
+#include <compression.h>
+#endif
 
 /* Cap on output whose size the input does not fix in advance: inflated
  * metadata and original files, voxel expansion, archive entries. */
@@ -2416,6 +2421,13 @@ static const char *vmax_decompress(vmax_ctx *c, const uint8_t *src, size_t n, ui
         return vmax_lz4(src, n, p, (size_t)raw);
     } else {
         vmax_buf b = {0, 0, 0};
+#ifdef VMAX_APPLE_COMPRESSION
+        if (!(b.p = (uint8_t *)malloc((size_t)raw + 1))) return "out of memory";
+        b.cap = (size_t)raw + 1;
+        if ((b.n = compression_decode_buffer(b.p, b.cap, src, n, NULL, COMPRESSION_LZFSE)) == raw)
+            return vmax_keep(c, &b, out, out_n);
+        b.n = 0;
+#endif
         if ((error = vmax_lzfse(src, n, &b, (size_t)raw)) || (b.n != raw && (error = "LZFSE stream shorter than declared"))) {
             free(b.p);
             return error;
