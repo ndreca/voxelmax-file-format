@@ -20,6 +20,8 @@ real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt
 cp437-name.vmax.zip scene cp437-name.txt
 utf8-unflagged-name.vmax.zip scene utf8-unflagged-name.txt
+zip-count-high.vmax.zip scene error
+zip-size-high.vmax.zip scene error
 nonfinite.vmax scene error
 nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt

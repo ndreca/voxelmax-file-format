@@ -6,8 +6,9 @@ use crate::cbor::{self, lookup, Cbor, Reader};
 use crate::hash::crc32c;
 use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::Result;
+use std::io::{ErrorKind, Result};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -102,10 +103,15 @@ pub struct Voxel {
 }
 
 pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
+    read_contents_in(bytes, &Budget::default())
+}
+
+/// Reads object contents, charging what inflates to `budget`.
+pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents> {
     if !bytes.starts_with(MAGIC) {
-        return v1_contents(bytes);
+        return v1_contents(bytes, budget);
     }
-    let (records, runs) = container(bytes, Kind::Contents)?;
+    let (records, runs) = container(bytes, Kind::Contents, budget)?;
     let metas: Vec<&Record> = records.iter().filter(|r| r.code == META).collect();
     let [meta] = metas[..] else {
         return Err(bad("object metadata must be one META record"));
@@ -125,7 +131,7 @@ pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
-        let (records, runs) = container(bytes, Kind::History)?;
+        let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
         return snapshots(&records, &runs);
     }
     let root = plist::parse(&v1_plist(bytes)?)?;
@@ -258,14 +264,47 @@ impl Run<'_> {
 
 type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
 
-/// The checks every record passes as it is framed, before anything inflates.
+/// Bytes inflated from a scene's object data files, which share 1 GiB.
 #[derive(Default)]
-struct Gate {
-    seen: u8,
-    inflated: usize,
+pub(crate) struct Budget(Cell<usize>);
+
+impl Budget {
+    pub(crate) fn take(&self, n: usize) -> Result<()> {
+        self.0.set(self.0.get().saturating_add(n));
+        if self.spent() {
+            return Err(bad("scene data inflates past 1 GiB"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn spent(&self) -> bool {
+        self.0.get() > codec::LIMIT
+    }
+
+    /// Runs `inflate` with `limit` lowered to what the scene has left. If it
+    /// stops at that lower limit, the budget is spent and the scene refused.
+    pub(crate) fn within<T>(
+        &self,
+        limit: usize,
+        inflate: impl FnOnce(usize) -> Result<T>,
+    ) -> Result<T> {
+        let cap = limit.min(codec::LIMIT.saturating_sub(self.0.get()));
+        inflate(cap).inspect_err(|e| {
+            if cap < limit && e.kind() == ErrorKind::OutOfMemory {
+                self.0.set(codec::LIMIT + 1);
+            }
+        })
+    }
 }
 
-impl Gate {
+/// The checks every record passes as it is framed, before anything inflates.
+struct Gate<'b> {
+    seen: u8,
+    inflated: usize,
+    budget: &'b Budget,
+}
+
+impl Gate<'_> {
     fn check(&mut self, code: u8, raw: usize, compressed: bool) -> Result<()> {
         let group = if code == SMSK { MASK } else { code };
         if code == SDAT {
@@ -281,6 +320,7 @@ impl Gate {
             if self.inflated > codec::LIMIT {
                 return Err(bad("records inflate past 1 GiB"));
             }
+            self.budget.take(raw)?;
         }
         Ok(())
     }
@@ -290,11 +330,11 @@ impl Gate {
     }
 }
 
-fn container(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn container<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     if bytes.len() >= 5 && bytes[4] & 0x80 != 0 {
-        compact(bytes, kind)
+        compact(bytes, kind, budget)
     } else {
-        fixed_headers(bytes, kind)
+        fixed_headers(bytes, kind, budget)
     }
 }
 
@@ -329,14 +369,18 @@ fn length(bytes: &[u8], at: &mut usize) -> Result<usize> {
     Err(bad("record length varint longer than five bytes"))
 }
 
-fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn compact<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     let prefix = if kind == Kind::Contents { 0x80 } else { 0xc0 };
     if bytes[4] & 0xc0 != prefix {
         return Err(bad("object file kind differs from its role"));
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
-    let mut gate = Gate::default();
+    let mut gate = Gate {
+        seen: 0,
+        inflated: 0,
+        budget,
+    };
     let mut at = 4;
     loop {
         let start = at;
@@ -380,7 +424,9 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
         } else if kind == Kind::History && code == META {
             return Err(bad("META in a snapshot history file"));
         } else if raw.is_none() && codec != 0 {
-            let payload = codec::stream(codec, payload, gate.remaining())?;
+            let payload = gate
+                .budget
+                .within(gate.remaining(), |cap| codec::stream(codec, payload, cap))?;
             gate.check(code, payload.len(), true)?;
             records.push(Record { code, payload });
         } else {
@@ -406,7 +452,7 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     Ok((records, runs))
 }
 
-fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn fixed_headers<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     if bytes.len() < 32 {
         return Err(bad("truncated VXC header"));
     }
@@ -430,7 +476,11 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
-    let mut gate = Gate::default();
+    let mut gate = Gate {
+        seen: 0,
+        inflated: 0,
+        budget,
+    };
     let mut at = 32;
     for _ in 0..count {
         let h = take(bytes, &mut at, 32)?;
@@ -1050,8 +1100,13 @@ pub fn v1_plist(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.starts_with(plist::MAGIC) {
         return Ok(bytes.to_vec());
     }
-    match lzfse::decode(bytes, codec::LIMIT) {
+    inflate_plist(bytes, codec::LIMIT)
+}
+
+fn inflate_plist(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+    match lzfse::decode(bytes, limit) {
         Ok((out, _)) if out.starts_with(plist::MAGIC) => Ok(out),
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => Err(e),
         _ => Err(bad("expected an LZFSE-compressed binary property list")),
     }
 }
@@ -1091,8 +1146,18 @@ fn foundation_value(v: &Value) -> bool {
     }
 }
 
-fn v1_contents(bytes: &[u8]) -> Result<Contents> {
-    let mut root = plist::parse(&v1_plist(bytes)?)?;
+fn v1_contents(bytes: &[u8], budget: &Budget) -> Result<Contents> {
+    if bytes.starts_with(plist::MAGIC) {
+        return plist_contents(bytes);
+    }
+    let plist = budget.within(codec::LIMIT, |cap| inflate_plist(bytes, cap))?;
+    budget.take(plist.len())?;
+    plist_contents(&plist)
+}
+
+/// Object contents from their binary property list.
+pub(crate) fn plist_contents(plist: &[u8]) -> Result<Contents> {
+    let mut root = plist::parse(plist)?;
     if root.as_dict().is_none() {
         return Err(bad("object contents is not a dictionary"));
     }
@@ -1443,6 +1508,17 @@ fn changes(base: &Cbor, value: &Cbor) -> Option<Cbor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_stop_at_what_the_scene_has_left() {
+        let stream = include_bytes!("../../../interop/vectors/contents-many.original.vmaxb");
+        let fresh = Budget::default();
+        assert!(read_contents_in(stream, &fresh).is_ok() && !fresh.spent());
+        let nearly = Budget::default();
+        nearly.0.set(codec::LIMIT - 16);
+        assert!(read_contents_in(stream, &nearly).is_err());
+        assert!(nearly.spent() && nearly.0.get() == codec::LIMIT + 1);
+    }
 
     #[test]
     fn worked_record_stream() {

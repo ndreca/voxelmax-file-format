@@ -3,8 +3,8 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, and scene
-files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
+compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a scene
+whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
 expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
 """
 import json
@@ -93,6 +93,13 @@ def vxc_unknown(count, size):
     return header + struct.pack("<I", crc32c(header)) + records
 
 
+def declared_runs(count):
+    """Contents declaring `count` LZ4 SDAT runs of 1 MiB, each a 1-byte payload that nothing uses, so nothing inflates."""
+    meta = record(0x80, 1, plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY))
+    runs = b"".join(record(0x80, 3, b"\x00", 1 << 20) for _ in range(count))
+    return b"VXC\x1a" + meta + runs + record(0x80, 2, struct.pack("<I", 0), final=True)
+
+
 def shared_string(root, size, count):
     """`root` with key x holding `count` references to one string of `size` bytes."""
     return plistlib.dumps(dict(root, x=["a" * size] * count), fmt=plistlib.FMT_BINARY)
@@ -146,6 +153,13 @@ def cases(directory):
     objects = [{"id": "o%d" % k, "data": "c.vmaxb"} for k in range(1000)]
     (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
     yield "scene", scene.name, None, "summary"
+    scene = directory / "Budget-16x96mib.vmax"
+    scene.mkdir()
+    for k in range(16):
+        (scene / ("c%d.vmaxb" % k)).write_bytes(declared_runs(96))
+    objects = [{"id": "o%d" % k, "data": "c%d.vmaxb" % k} for k in range(16)]
+    (scene / "scene.json").write_text(json.dumps({"v": 3, "objects": objects}))
+    yield "scene", scene.name, None, "error"
     if hasattr(os, "mkfifo"):
         for name, make in (("Fifo.vmax", os.mkfifo), ("Zero.vmax", lambda path: os.symlink("/dev/zero", path))):
             scene = directory / name
