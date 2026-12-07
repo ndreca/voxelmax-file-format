@@ -4,7 +4,7 @@ This specification describes what the `VXSceneFormat` package in this repository
 
 ## 1. Scene directory
 
-A scene is a directory ending in `.vmax`. It can also arrive as a ZIP archive, and each Voxel Max release opens a known range of versions; see [compatibility and zipped scenes](docs/compatibility.md). Start with `scene.json`. Its references identify the files used by each object. Index zero uses `contents.vmaxb`. Index one uses `contents1.vmaxb`. Gaps are normal. Instances can share a contents file. Preserve such references when rewriting a scene.
+A scene is a directory ending in `.vmax`. It can also arrive as a ZIP archive, whose entry names are UTF-8 only when general-purpose flag bit 11 is set, and code page 437 otherwise. Each Voxel Max release opens a known range of versions; see [compatibility and zipped scenes](docs/compatibility.md). Start with `scene.json`. Its references identify the files used by each object. Index zero uses `contents.vmaxb`. Index one uses `contents1.vmaxb`. Gaps are normal. Instances can share a contents file. Preserve such references when rewriting a scene.
 
 | File | Contents |
 | --- | --- |
@@ -199,6 +199,8 @@ Each entry is a dictionary with key `s` holding **another dictionary**, the stor
 | `extent` | Dictionary. `o` is the integer order. Optional `r` is a region with `min` and `max` (each three signed integers), and optional boolean `f` (flat, default false). |
 | `psum`, `spsum` | Optional arrays of three signed 64-bit position sums for the extent and selection, respectively. |
 | `ecnt` | Optional signed integer extent count. |
+
+Voxel Max reads these integers with `NSNumber.intValue`, and readers do the same. An integer wraps to signed 64 bits, so `2^64 - 1` reads as -1. A Boolean reads as 0 or 1. A real is truncated toward zero and clamped to the signed 64-bit range, infinities included, and NaN reads as 0. The SIDX extension map still records the stored value.
 
 When `count > 0`, use the inclusive range `min.w ... max.w` for an ordinary snapshot. Use `smin.w ... smax.w` for type 5 when `scount > 0`. A type 5 snapshot with no selection has no voxel span. Otherwise `ds` must contain exactly twice the inclusive span length in bytes. Bounds for a nonempty span lie in 0–32,767. The length includes holes and can exceed `st.count`. When `count = 0` the reference converter creates no typed voxel buffer. It can retain fields present in the input, including an explicit empty `ds`, in the extension map.
 
