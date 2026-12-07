@@ -539,7 +539,9 @@ def plist_loads(data):
             if kind == 4:
                 result = raw
             elif kind == 5:
-                result = raw.decode("latin-1")
+                if not raw.isascii():
+                    _fail("property list ASCII string holds a byte above 0x7F")
+                result = raw.decode("ascii")
             else:
                 result = raw.decode("utf-16-be", errors="replace")
         elif kind == 8:
@@ -557,8 +559,8 @@ def plist_loads(data):
                 result = {}
                 for k, v in zip(keys, children[n:]):
                     key = value(k, depth + 1)
-                    if not isinstance(key, str):
-                        _fail("property list dictionary key is not a string")
+                    if not isinstance(key, str) or key in result:
+                        _fail("property list dictionary key is not a string or repeats")
                     result[key] = value(v, depth + 1)
             active.discard(ref)
             sizes[ref] = 1 + sum(sizes.get(r, 1) for r in children)
@@ -1723,7 +1725,34 @@ def _geometry(contents):
     return "%d %s" % (len(cells), _sha("".join("%d %d %d %d %d\n" % c for c in cells).encode()))
 
 
+def _dump_size(root):
+    """The length of plist_dump(root), counting each shared object once per place it is reached."""
+    sizes = {}
+
+    def size(v):
+        if id(v) not in sizes:
+            if isinstance(v, bool):
+                n = 1
+            elif isinstance(v, int):
+                n = len("i%d" % v)
+            elif isinstance(v, float):
+                n = 9 if isinstance(v, Float32) else 17
+            elif isinstance(v, (str, bytes)):
+                b = len(v.encode("utf-8", "surrogatepass")) if isinstance(v, str) else len(v)
+                n = len("s%d:" % b) + b
+            elif isinstance(v, list):
+                n = 2 + sum(size(x) + 1 for x in v)
+            else:
+                n = 2 + sum(size(k) + size(x) + 2 for k, x in v.items())
+            sizes[id(v)] = (n, v)
+        return sizes[id(v)][0]
+
+    return size(root)
+
+
 def contents_summary(contents):
+    if _dump_size(contents.metadata) > LIMIT:
+        _fail("metadata dump exceeds 1 GiB")
     lines = ["kind contents", "metadata " + _sha(plist_dump(contents.metadata))]
     lines += _snapshot_lines(contents.snapshots)
     lines.append("geometry " + _geometry(contents))
@@ -1989,7 +2018,8 @@ def read_scene(path):
     if "scene.json" not in files:
         _fail("scene.json is missing")
     manifest = _json(files["scene.json"], "scene.json")
-    if not isinstance(manifest, dict) or not _is_int(manifest.get("v")) or not isinstance(manifest.get("objects"), list):
+    if not isinstance(manifest, dict) or not _is_int(manifest.get("v")) or not -(1 << 63) <= manifest["v"] < 1 << 63 \
+            or not isinstance(manifest.get("objects"), list):
         _fail("scene.json needs v and objects")
     raw_objects = manifest["objects"]
     if manifest["v"] == 2 and raw_objects and isinstance(raw_objects[0], str):

@@ -3,8 +3,9 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, shared and deeply nested values. Every run must finish within 20 seconds and 256 MiB, and give
-the expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
+compression bombs, shared and deeply nested values, and a metadata dump of 125 GB. Every run must finish within
+20 seconds and 256 MiB, and give the expected result: an error (non-zero exit, nothing on standard output) or, for a
+scene, a summary.
 """
 import struct
 import subprocess
@@ -53,6 +54,16 @@ def cases(directory):
     yield "history", "sdat-1gib.vmaxhvsb", sdat_bomb(1, 1 << 30), "error"
     yield "history", "sdat-300-unused.vmaxhvsb", sdat_bomb(300, 1 << 20), "error"
     yield "contents", "plist-shared-60.vmaxb", contents_root(shared_arrays(60)), "error"
+    text = b"\x5F\x12" + struct.pack(">I", 500000) + b"a" * 500000
+    refs = b"\xAF\x12" + struct.pack(">I", 250000) + b"\x07" * 250000
+    objects = [bytes([0xD3, 1, 2, 3, 4, 5, 6]), b"\x59snapshots", b"\x51v", b"\x51x", b"\xA0", b"\x10\x04", refs, text]
+    body, offsets = bytearray(b"bplist00"), []
+    for o in objects:
+        offsets.append(len(body))
+        body += o
+    table = len(body)
+    body += b"".join(struct.pack(">I", o) for o in offsets) + struct.pack(">6xBBQQQ", 4, 1, len(objects), 0, table)
+    yield "contents", "metadata-dump-125gb.vmaxb", bytes(body), "error"
     deep = [bytes([0xA1]) + struct.pack(">H", k + 1) for k in range(20000)] + [b"\xA0"]
     body, offsets = bytearray(b"bplist00"), []
     for o in deep:

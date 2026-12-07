@@ -4,7 +4,7 @@ Every implementation in this repository must decode each file here to the same s
 
 ## Files
 
-`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`. `scenes/manifest.txt` lists whole scenes, with role `scene` and a summary next to it: the three Beacon samples, and two synthetic scenes that `interop/make_scene_vectors.py` writes from the object vectors (no artwork). `features.vmax` covers groups, settings and strip palettes, materials, both rotation keys, mesh, missing, unreadable and escaping files, and every animation value kind. `v2.vmax` is a version 2 scene with an unreadable animation file. `limits/manifest.txt` lists the [reader limits](#reader-limits) vectors, with their summaries next to them: `interop/make_limit_vectors.py` writes them, and the Swift tests do not read them. `interop/hostile.py COMMAND ARGS...` runs a reader over generated compression bombs and deeply nested input, and fails any run that takes more than 20 seconds or 256 MiB.
+`manifest.txt` has one line per vector: the path, the file role (`contents` or `history`), and either a summary file in `expected/` or `error`. `scenes/manifest.txt` lists whole scenes, with role `scene` and a summary next to it: the three Beacon samples, and two synthetic scenes that `interop/make_scene_vectors.py` writes from the object vectors (no artwork). `features.vmax` covers groups, settings and strip palettes, materials, both rotation keys, mesh, missing, unreadable and escaping files, and every animation value kind. `v2.vmax` is a version 2 scene with an unreadable animation file. `limits/manifest.txt` lists the [reader limits](#reader-limits) vectors, with their summaries next to them: `interop/make_limit_vectors.py` writes them, and the Swift tests do not read them. `interop/hostile.py COMMAND ARGS...` runs a reader over generated compression bombs, deeply nested input and a 125 GB metadata dump, and fails any run that takes more than 20 seconds or 256 MiB.
 
 | Name | Encoding |
 | --- | --- |
@@ -55,6 +55,8 @@ For an original-encoding file, `extras` is the difference between the generated 
 | Data | `d`, the byte count, `:`, the bytes |
 | Date | `t` and 16 hex digits of the stored double (seconds since 1 January 2001) |
 
+A dump longer than 1 GiB (a shared string or data counts once for each place it is reached) makes the summary an error.
+
 **Geometry.** For object version 4 or more, take for each chunk the last snapshot in file order with that chunk ID. For each pair `j` of its voxel bytes with a nonzero colour byte, the position is 32 × the chunk coordinate (4 bits per axis of the chunk ID) plus the local position of `first + j` (5 bits per axis). For object versions 0–3, read the legacy chunk arrays as in [SPEC §9](../../SPEC.md#legacy-chunk-arrays): the position is the chunk record's x, y and z plus the local position, and a one-byte position has layer 0. Write one line `x y z layer colour` per voxel with the raw layer and colour bytes, sort the lines numerically by those five values, join them with `\n` after each, and hash the result.
 
 ## Scene summary
@@ -94,5 +96,7 @@ The portable readers refuse input that would take unbounded time or memory. The 
 - **Nesting.** In a property list, CBOR item or JSON text the top value is at depth 0, and the elements of an array or dictionary, the keys of a dictionary, the content of a CBOR tag and the chunks of an indefinite-length CBOR string are one deeper. A value deeper than 100 is an error. A shared plist object counts at the depth of each place it is reached. An animation file nested too deeply prints `animation error`, a `scene.json` nested too deeply makes the scene an error.
 - **Snapshot runs.** Readers check that an `SDAT` record declares 1 to 1 MiB of decompressed bytes before decompressing it, and decompress a run only when a descriptor first uses it, so runs that nothing uses fail the file unread.
 - **Scene packages.** Readers read a package file only when the scene uses it, and refuse a scene once the files read reach 1 GiB, using the sizes a ZIP declares before inflating. An unreadable entry the scene does not use does not fail the scene.
+- **Property list values.** An ASCII string (marker `0x5`) must hold only bytes below 0x80. A dictionary may not repeat a key. The fill marker `0x0F` is an error. The original-encoding root of an object version 4 or later, snapshot entries included, may not hold a UID or the null marker `0x00`.
+- **Scene version.** `v` must fit in a signed 64-bit integer.
 - **Original-encoding chunk IDs.** A snapshot entry's chunk ID `c` must be 0–4095; a missing ID is an error.
 - **CBOR map keys.** A map key may be any CBOR value, but `SMSK` table keys and `SIDX` extension keys must be integers, as in the compact encoding (an integral float below 9×10¹⁵ counts as that integer).
