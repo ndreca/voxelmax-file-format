@@ -6,6 +6,7 @@ use crate::cbor::{self, lookup, Cbor, Reader};
 use crate::hash::crc32c;
 use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Result};
@@ -288,13 +289,18 @@ struct Run<'a> {
     raw: Option<usize>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn size(&self) -> usize {
         self.raw.unwrap_or(self.stored.len())
     }
 
-    fn inflate(&self) -> Result<Vec<u8>> {
-        codec::decompress(self.codec, self.stored, self.raw)
+    fn inflate(&self) -> Result<Cow<'a, [u8]>> {
+        match (self.codec, self.raw) {
+            (0, raw) if raw.is_none_or(|n| n == self.stored.len() && n <= codec::LIMIT) => {
+                Ok(Cow::Borrowed(self.stored))
+            }
+            _ => codec::decompress(self.codec, self.stored, self.raw).map(Cow::Owned),
+        }
     }
 }
 
@@ -1079,7 +1085,7 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
     if next_offset != total {
         return Err(bad("unreferenced snapshot payload"));
     }
-    let mut inflated: Option<(usize, Vec<u8>)> = None;
+    let mut inflated: Option<(usize, Cow<[u8]>)> = None;
     let expanded = blobs
         .iter()
         .map(|b| {
