@@ -167,6 +167,16 @@ final class VectorTests: XCTestCase {
         XCTAssertGreaterThan(checked, 50)
     }
 
+    func testSnapshotsTheOriginalEncodingCannotHoldAreNotWritten() throws {
+        for name in ["history-dense-planes", "history-sparse-planes", "history-pair-runs", "history-mask-example"] {
+            let compact = try Data(contentsOf: Self.directory.appendingPathComponent("\(name).compact.vmaxhvsb"))
+            XCTAssertNoThrow(try ObjectSnapshotsFile.decode(compact), name)
+            for encoding in [ObjectTranscoder.Encoding.original, .binaryPlist] {
+                XCTAssertThrowsError(try ObjectTranscoder.convert(compact, kind: .history, to: encoding), "\(name) \(encoding)")
+            }
+        }
+    }
+
     func testWriteVectors() throws {
         guard ProcessInfo.processInfo.environment["VXSCENE_WRITE_VECTORS"] == "1" else { throw XCTSkip("set VXSCENE_WRITE_VECTORS=1 to regenerate") }
         let vectors = try Self.build()
