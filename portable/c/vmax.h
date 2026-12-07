@@ -1055,7 +1055,7 @@ static uint64_t vmax_fse_pull(vmax_fse_in *s, int n) {
     }
     s->bits -= n;
     result = s->accum >> s->bits;
-    s->accum &= s->bits ? (UINT64_MAX >> (64 - s->bits)) : 0;
+    s->accum &= (UINT64_C(1) << s->bits) - 1;
     return result;
 }
 
