@@ -640,7 +640,9 @@ fn contents(
     let compact = bytes.starts_with(b"VXC\x1a") && bytes.get(4).is_some_and(|t| t & 0xc0 == 0x80);
     let read = if name.ends_with(".scndata") && !compact {
         match scndata_plist(&bytes, budget) {
-            Some(plist) => plist.and_then(|p| object::plist_contents(&p)),
+            Some(plist) => {
+                plist.and_then(|p| object::plist_contents(plist::parse_shared(&Arc::new(p))?))
+            }
             None => return Ok(ObjectContents::Mesh),
         }
     } else {

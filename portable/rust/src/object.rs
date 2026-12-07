@@ -6,10 +6,11 @@ use crate::cbor::{self, lookup, Cbor, Reader};
 use crate::hash::crc32c;
 use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Result};
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
@@ -36,7 +37,7 @@ pub enum Voxels {
     Empty { first: u16 },
     /// Interleaved layer and colour bytes for local indexes `first..`,
     /// shared between snapshots that use the same stored bytes.
-    Span { first: u16, bytes: Arc<[u8]> },
+    Span { first: u16, bytes: plist::Bytes },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,39 +88,7 @@ pub struct Snapshot {
 }
 
 /// The bytes of [`Snapshot::extras`], sharing the SIDX record they were read from.
-#[derive(Clone)]
-pub struct Extras {
-    record: Arc<Vec<u8>>,
-    range: Range<usize>,
-}
-
-impl Deref for Extras {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.record[self.range.clone()]
-    }
-}
-
-impl From<Vec<u8>> for Extras {
-    fn from(bytes: Vec<u8>) -> Extras {
-        Extras {
-            range: 0..bytes.len(),
-            record: Arc::new(bytes),
-        }
-    }
-}
-
-impl PartialEq for Extras {
-    fn eq(&self, other: &Extras) -> bool {
-        **self == **other
-    }
-}
-
-impl std::fmt::Debug for Extras {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        (**self).fmt(f)
-    }
-}
+pub type Extras = plist::Bytes;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents {
@@ -170,7 +139,7 @@ pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
         let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
         return snapshots(records, &runs);
     }
-    let root = plist::parse_array(&v1_plist(bytes)?)?;
+    let root = plist::parse_array(&Arc::new(v1_plist(bytes)?))?;
     let entries = root
         .as_array()
         .ok_or_else(|| bad("snapshot history is not an array"))?;
@@ -320,13 +289,18 @@ struct Run<'a> {
     raw: Option<usize>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn size(&self) -> usize {
         self.raw.unwrap_or(self.stored.len())
     }
 
-    fn inflate(&self) -> Result<Vec<u8>> {
-        codec::decompress(self.codec, self.stored, self.raw)
+    fn inflate(&self) -> Result<Cow<'a, [u8]>> {
+        match (self.codec, self.raw) {
+            (0, raw) if raw.is_none_or(|n| n == self.stored.len() && n <= codec::LIMIT) => {
+                Ok(Cow::Borrowed(self.stored))
+            }
+            _ => codec::decompress(self.codec, self.stored, self.raw).map(Cow::Owned),
+        }
     }
 }
 
@@ -872,16 +846,21 @@ fn read_masks(record: Option<(u8, &[u8])>, count: usize) -> Result<Vec<(Mask, Ma
     Ok(masks)
 }
 
-fn unpacked_plane(input: &[u8], count: usize, out: &mut Vec<u8>) -> Option<usize> {
+/// Unpacks plane H of zeroed pairs, layers (0) before colours (1); returns the bytes read.
+fn unpacked_plane<const H: usize>(input: &[u8], out: &mut [[u8; 2]]) -> Option<usize> {
+    let count = out.len();
     let k = usize::from(*input.first()?);
     if k == 0 {
-        out.extend_from_slice(input.get(1..1 + count)?);
+        for (o, &v) in out.iter_mut().zip(input.get(1..1 + count)?) {
+            o[H] = v;
+        }
         return Some(1 + count);
     }
     if k > 16 || input.len() < 1 + k {
         return None;
     }
-    let table = &input[1..1 + k];
+    let mut table = [0; 16];
+    table[..k].copy_from_slice(&input[1..1 + k]);
     let bits = match k {
         1 => 0,
         2 => 1,
@@ -890,59 +869,83 @@ fn unpacked_plane(input: &[u8], count: usize, out: &mut Vec<u8>) -> Option<usize
     };
     let encoded = (count * bits).div_ceil(8);
     let packed = input.get(1 + k..1 + k + encoded)?;
-    match 8usize.checked_div(bits) {
-        None => out.extend(std::iter::repeat_n(table[0], count)),
-        Some(per_byte) => {
-            for i in 0..count {
-                let index = usize::from(packed[i / per_byte] >> ((i % per_byte) * bits))
-                    & ((1 << bits) - 1);
-                out.push(*table.get(index)?);
+    let mut top = 0;
+    if bits == 4 {
+        let (twos, rest) = out.as_chunks_mut::<2>();
+        let (whole, tail) = packed.split_at(twos.len());
+        top = whole.iter().fold(0, |m, &b| m.max(b & 15).max(b >> 4));
+        for (o, &b) in twos.iter_mut().zip(whole) {
+            o[0][H] = table[usize::from(b & 15)];
+            o[1][H] = table[usize::from(b >> 4)];
+        }
+        if let ([o], [b]) = (rest, tail) {
+            o[H] = table[usize::from(b & 15)];
+            top = top.max(b & 15);
+        }
+    } else if bits > 0 {
+        let mask = (1 << bits) - 1;
+        for (group, &b) in out.chunks_mut(8 / bits).zip(packed) {
+            for (j, o) in group.iter_mut().enumerate() {
+                let index = b >> (j * bits) & mask;
+                o[H] = table[usize::from(index)];
+                top = top.max(index);
             }
         }
+    } else if H == 0 {
+        out.fill([table[0], 0]);
+    } else {
+        out.iter_mut().for_each(|o| o[H] = table[0]);
     }
-    Some(1 + k + encoded)
+    (usize::from(top) < k).then_some(1 + k + encoded)
 }
 
-fn unpack(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
+fn unpack(data: &[u8], occupied: usize, out: &mut [[u8; 2]]) -> Option<()> {
+    let count = out.len();
     let sparse = occupied != count;
     let bitmap_len = if sparse { count.div_ceil(8) } else { 0 };
     if data.len() < bitmap_len + 2 || data.len() > bitmap_len + 2 * occupied + 2 {
         return None;
     }
-    let planes = &data[bitmap_len..];
-    let mut values = Vec::with_capacity(2 * occupied);
-    let layers = unpacked_plane(planes, occupied, &mut values)?;
-    let colours = unpacked_plane(&planes[layers..], occupied, &mut values)?;
+    let (bitmap, planes) = data.split_at(bitmap_len);
+    let mut values = vec![[0; 2]; if sparse { occupied } else { 0 }];
+    let target = if sparse {
+        &mut values[..]
+    } else {
+        &mut out[..]
+    };
+    let layers = unpacked_plane::<0>(planes, target)?;
+    let colours = unpacked_plane::<1>(&planes[layers..], target)?;
     if layers + colours != planes.len() {
         return None;
     }
-    let mut pairs = vec![0u8; 2 * count];
-    if !sparse {
-        for i in 0..count {
-            pairs[2 * i] = values[i];
-            pairs[2 * i + 1] = values[count + i];
-        }
-        return Some(pairs);
-    }
     let mut next = 0;
-    for (byte, &bits) in data[..bitmap_len].iter().enumerate() {
-        for bit in 0..8 {
-            if bits & (1 << bit) != 0 {
-                let index = 8 * byte + bit;
-                if next >= occupied || index >= count {
-                    return None;
-                }
-                pairs[2 * index] = values[next];
-                pairs[2 * index + 1] = values[occupied + next];
-                next += 1;
+    for (byte, &bits) in bitmap.iter().enumerate() {
+        let at = 8 * byte;
+        if bits == 0xff {
+            if let (Some(o), Some(v)) = (out.get_mut(at..at + 8), values.get(next..next + 8)) {
+                o.copy_from_slice(v);
+                next += 8;
+                continue;
             }
         }
+        let mut rest = bits;
+        while rest != 0 {
+            let (Some(o), Some(&v)) = (
+                out.get_mut(at + rest.trailing_zeros() as usize),
+                values.get(next),
+            ) else {
+                return None;
+            };
+            *o = v;
+            next += 1;
+            rest &= rest - 1;
+        }
     }
-    (next == occupied).then_some(pairs)
+    (!sparse || next == occupied).then_some(())
 }
 
-fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(2 * count);
+fn pair_runs(input: &[u8], out: &mut [[u8; 2]]) -> Option<()> {
+    let mut used = 0;
     let mut i = 0;
     while i < input.len() {
         let mut token = 0usize;
@@ -960,7 +963,7 @@ fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
             shift += 7;
         }
         let run = 1 + (token >> 1);
-        if run > count - out.len() / 2 {
+        if run > out.len() - used {
             return None;
         }
         let pair = if token & 1 != 0 {
@@ -970,11 +973,23 @@ fn pair_runs(input: &[u8], count: usize) -> Option<Vec<u8>> {
         } else {
             [0, 0]
         };
-        for _ in 0..run {
-            out.extend_from_slice(&pair);
-        }
+        out[used..used + run].fill(pair);
+        used += run;
     }
-    (out.len() == 2 * count).then_some(out)
+    (used == out.len()).then_some(())
+}
+
+fn voxel_pairs(mode: u8, packed: &[u8], count: usize, occupied: usize) -> Option<plist::Bytes> {
+    if mode == 4 {
+        return Some(packed.to_vec().into());
+    }
+    let mut pairs = vec![0u8; 2 * count];
+    let out = pairs.as_chunks_mut::<2>().0;
+    match mode {
+        5 => pair_runs(packed, out),
+        _ => unpack(packed, occupied, out),
+    }
+    .map(|()| pairs.into())
 }
 
 struct Blob {
@@ -1111,7 +1126,7 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
     if next_offset != total {
         return Err(bad("unreferenced snapshot payload"));
     }
-    let mut inflated: Option<(usize, Vec<u8>)> = None;
+    let mut inflated: Option<(usize, Cow<[u8]>)> = None;
     let expanded = blobs
         .iter()
         .map(|b| {
@@ -1122,16 +1137,12 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
                 .as_ref()
                 .and_then(|(_, run)| run.get(b.start..b.start + b.length))
                 .ok_or_else(|| bad("snapshot slice outside one SDAT"))?;
-            let value = match b.mode {
-                4 => Some(packed.to_vec()),
-                5 => pair_runs(packed, b.count),
-                _ => unpack(packed, b.count, b.occupied),
-            }
-            .ok_or_else(|| bad("invalid packed voxels"))?;
+            let value = voxel_pairs(b.mode, packed, b.count, b.occupied)
+                .ok_or_else(|| bad("invalid packed voxels"))?;
             if crc32c(&value, 0) != b.crc {
                 return Err(bad("voxel checksum mismatch"));
             }
-            Ok(Arc::<[u8]>::from(value))
+            Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;
     let snapshots = entries
@@ -1157,10 +1168,7 @@ fn snapshots(records: Vec<Record>, runs: &[Run]) -> Result<Vec<Snapshot>> {
                 stats,
                 occupied,
                 deselected,
-                extras: extras.map(|r| Extras {
-                    record: sidx.clone(),
-                    range: tail + r.start..tail + r.end,
-                }),
+                extras: extras.map(|r| Extras::new(sidx.clone(), tail + r.start..tail + r.end)),
             }
         })
         .collect();
@@ -1221,16 +1229,15 @@ fn foundation_value(v: &Value) -> bool {
 
 fn v1_contents(bytes: &[u8], budget: &Budget) -> Result<Contents> {
     if bytes.starts_with(plist::MAGIC) {
-        return plist_contents(bytes);
+        return plist_contents(plist::parse(bytes)?);
     }
     let plist = budget.within(codec::LIMIT, |cap| inflate_plist(bytes, cap))?;
     budget.take(plist.len())?;
-    plist_contents(&plist)
+    plist_contents(plist::parse_shared(&Arc::new(plist))?)
 }
 
 /// Object contents from their binary property list.
-pub(crate) fn plist_contents(plist: &[u8]) -> Result<Contents> {
-    let mut root = plist::parse(plist)?;
+pub(crate) fn plist_contents(mut root: Value) -> Result<Contents> {
     if root.as_dict().is_none() {
         return Err(bad("object contents is not a dictionary"));
     }
@@ -1397,7 +1404,7 @@ fn v1_voxels(s: &Value, st: &Value, snapshot_type: i64) -> Option<Voxels> {
     };
     let ds = match s.get("ds") {
         Some(Value::Data(d)) => d.clone(),
-        _ => Arc::from([]),
+        _ => Vec::new().into(),
     };
     if !ds.len().is_multiple_of(2) || (ds.len() / 2) as i64 != expected {
         return None;
@@ -1611,7 +1618,7 @@ mod tests {
             s[0].voxels,
             Voxels::Span {
                 first: 0,
-                bytes: Arc::from([2, 9])
+                bytes: vec![2, 9].into()
             }
         );
         let mut damaged = bytes.clone();
@@ -1624,18 +1631,146 @@ mod tests {
 
     #[test]
     fn plane_and_run_expansion() {
-        assert_eq!(unpack(&[1, 2, 1, 9], 2, 2), Some(vec![2, 9, 2, 9]));
+        let pairs = |mode, packed: &[u8], count, occupied| {
+            voxel_pairs(mode, packed, count, occupied).map(|p| p.to_vec())
+        };
+        assert_eq!(pairs(1, &[1, 2, 1, 9], 2, 2), Some(vec![2, 9, 2, 9]));
         assert_eq!(
-            unpack(&[0b101, 1, 2, 1, 9], 3, 2),
+            pairs(2, &[0b101, 1, 2, 1, 9], 3, 2),
             Some(vec![2, 9, 0, 0, 2, 9])
         );
-        assert_eq!(unpack(&[0b111, 1, 2, 1, 9], 3, 2), None);
-        assert_eq!(unpack(&[1, 2, 0b10, 1, 9], 2, 2), None);
+        assert_eq!(pairs(2, &[0b111, 1, 2, 1, 9], 3, 2), None);
+        assert_eq!(pairs(2, &[1, 2, 0b10, 1, 9], 2, 2), None);
         assert_eq!(
-            pair_runs(&[2, 3, 4, 9], 4),
+            pairs(5, &[2, 3, 4, 9], 4, 4),
             Some(vec![0, 0, 0, 0, 4, 9, 4, 9])
         );
-        assert_eq!(pair_runs(&[8], 4), None);
+        assert_eq!(pairs(5, &[8], 4, 4), None);
+    }
+
+    /// SPEC §8 decoded one voxel at a time.
+    fn unpack_each(data: &[u8], count: usize, occupied: usize) -> Option<Vec<u8>> {
+        let bitmap = if occupied != count {
+            count.div_ceil(8)
+        } else {
+            0
+        };
+        if data.len() < bitmap + 2 || data.len() > bitmap + 2 * occupied + 2 {
+            return None;
+        }
+        let mut at = bitmap;
+        let mut planes = [Vec::new(), Vec::new()];
+        for plane in &mut planes {
+            let k = usize::from(*data.get(at)?);
+            let table = data.get(at + 1..at + 1 + k).filter(|_| k <= 16)?;
+            at += 1 + k;
+            let bits = [8, 0, 1, 2, 2, 4][k.min(5)];
+            for i in 0..occupied {
+                if bits == 0 {
+                    plane.push(table[0]);
+                    continue;
+                }
+                let byte = usize::from(*data.get(at + i * bits / 8)?);
+                let index = (byte >> (i * bits % 8)) & (255 >> (8 - bits));
+                plane.push(if k == 0 {
+                    byte as u8
+                } else {
+                    *table.get(index)?
+                });
+            }
+            at += (occupied * bits).div_ceil(8);
+        }
+        if at != data.len() {
+            return None;
+        }
+        let mut pairs = vec![0; 2 * count];
+        let mut next = 0;
+        for index in 0..8 * count.div_ceil(8) {
+            let set = if bitmap == 0 {
+                index < count
+            } else {
+                (data[index / 8] >> (index % 8)) & 1 != 0
+            };
+            if set {
+                if next >= occupied || index >= count {
+                    return None;
+                }
+                pairs[2 * index] = planes[0][next];
+                pairs[2 * index + 1] = planes[1][next];
+                next += 1;
+            }
+        }
+        (next == occupied).then_some(pairs)
+    }
+
+    #[test]
+    fn unpacking_matches_a_voxel_at_a_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut sparse_with_full_bytes = [0; 17];
+        for _ in 0..40_000 {
+            let count = 1 + random(70);
+            let mut data: Vec<u8> = (0..count.div_ceil(8))
+                .map(|_| [0, 0xff, random(256) as u8][random(3)])
+                .collect();
+            if random(8) != 0 && count % 8 != 0 {
+                *data.last_mut().unwrap() &= (1u8 << (count % 8)) - 1;
+            }
+            let mut occupied: usize = data.iter().map(|b| b.count_ones() as usize).sum();
+            if occupied == count || random(4) == 0 {
+                data.clear();
+                occupied = count;
+            }
+            let occupied = match random(16) {
+                0 => occupied + 1,
+                1 => occupied.saturating_sub(1),
+                _ => occupied,
+            };
+            let full = occupied != count && data.contains(&0xff);
+            let ks = [0, 1].map(|_| [0, 1, 2, 3, 4, 5, 9, 16][random(8)]);
+            for k in ks {
+                data.push(k as u8);
+                data.extend((0..k).map(|_| random(256) as u8));
+                let bits = [8, 0, 1, 2, 2, 4][k.min(5)];
+                let mut packed = vec![0u8; (occupied * bits).div_ceil(8)];
+                for i in (0..occupied).filter(|_| bits > 0) {
+                    let limit = if k == 0 || random(64) == 0 {
+                        1 << bits
+                    } else {
+                        k
+                    };
+                    packed[i * bits / 8] |= (random(limit) << (i * bits % 8)) as u8;
+                }
+                data.extend(packed);
+            }
+            match random(16) {
+                0 => drop(data.pop()),
+                1 => data.push(random(256) as u8),
+                _ => {}
+            }
+            let expected = unpack_each(&data, count, occupied);
+            assert_eq!(
+                voxel_pairs(1, &data, count, occupied).as_deref(),
+                expected.as_deref(),
+                "{data:?} {count} {occupied}"
+            );
+            if full && expected.is_some() {
+                for k in ks {
+                    sparse_with_full_bytes[k] += 1;
+                }
+            }
+        }
+        for k in [0, 1, 2, 3, 5, 16] {
+            assert!(
+                sparse_with_full_bytes[k] > 100,
+                "{sparse_with_full_bytes:?}"
+            );
+        }
     }
 
     fn varint(mut n: usize, out: &mut Vec<u8>) {
@@ -1721,7 +1856,7 @@ mod tests {
         }
         sidx.extend([0; 27]);
         let s = read_history(&history(&[(SDAT, &[0; 4], None), (SIDX, &sidx, None)])).unwrap();
-        let spans: Vec<&Arc<[u8]>> = s
+        let spans: Vec<&plist::Bytes> = s
             .iter()
             .filter_map(|s| match &s.voxels {
                 Voxels::Span { bytes, .. } => Some(bytes),
@@ -1729,7 +1864,7 @@ mod tests {
             })
             .collect();
         assert_eq!(spans.len(), 3);
-        assert!(spans.iter().all(|b| Arc::ptr_eq(b, spans[0])));
+        assert!(spans.iter().all(|b| b.as_ptr() == spans[0].as_ptr()));
     }
 
     #[test]

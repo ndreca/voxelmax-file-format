@@ -3,7 +3,8 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a scene
+compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a 144 MiB
+property list data value, a scene
 whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
 expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
 """
@@ -116,6 +117,31 @@ def zip_bomb(path):
                     entry.write(block)
 
 
+def plist_data(size):
+    """Original-encoding contents whose plist holds `size` zero bytes as one data value, in an LZFSE stream of one
+    LZVN block, so a reader that copies the value needs twice its size."""
+    plist = plistlib.dumps({"pad": bytes(size), "snapshots": [], "v": 4}, fmt=plistlib.FMT_BINARY)
+    start = plist.index(b"\x4f\x12" + struct.pack(">I", size)) + 6
+    out = bytearray()
+
+    def literal(data):
+        for i in range(0, len(data), 271):
+            part = data[i:i + 271]
+            out.extend(bytes([0xE0, len(part) - 16]) if len(part) >= 16 else bytes([0xE0 | len(part)]))
+            out.extend(part)
+
+    literal(plist[:start])
+    out.extend(b"\x40\x01\x00")
+    left = size - 4
+    while left:
+        n = min(left, 271)
+        out.extend(bytes([0xF0, n - 16]) if n >= 16 else bytes([0xF0 | n]))
+        left -= n
+    literal(plist[start + size:])
+    out.extend(b"\x06" + bytes(7))
+    return b"bvxn" + struct.pack("<II", len(plist), len(out)) + bytes(out) + b"bvx$"
+
+
 def cases(directory):
     yield "history", "sdat-1gib.vmaxhvsb", sdat_bomb(1, 1 << 30), "error"
     yield "history", "sdat-300-unused.vmaxhvsb", sdat_bomb(300, 1 << 20), "error"
@@ -126,6 +152,7 @@ def cases(directory):
     masks = lz4_records(0xC0, 5, 4, 256 << 20, (2, struct.pack("<I", 0)))
     yield "history", "mask-4x256mib.vmaxhvsb", masks, "error"
     yield "history", "vxc-unknown-3x512mib.vmaxhvsb", vxc_unknown(3, 512 << 20), "summary"
+    yield "contents", "plist-data-144mib.vmaxb", plist_data(144 << 20), "summary"
     deep = [bytes([0xA1]) + struct.pack(">H", k + 1) for k in range(20000)] + [b"\xA0"]
     body, offsets = bytearray(b"bplist00"), []
     for o in deep:

@@ -45,35 +45,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn dump(v: &Value, out: &mut Vec<u8>) -> Result<()> {
+fn dump(v: &Value, out: &mut Sha256) -> Result<()> {
     match v {
         Value::Dict(pairs) => {
             let mut sorted: Vec<_> = pairs.iter().collect();
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            out.push(b'{');
+            out.update(b"{");
             for (k, v) in sorted {
                 write_bytes(out, b's', k.as_bytes());
-                out.push(b'=');
+                out.update(b"=");
                 dump(v, out)?;
-                out.push(b',');
+                out.update(b",");
             }
-            out.push(b'}');
+            out.update(b"}");
         }
         Value::Array(items) => {
-            out.push(b'[');
+            out.update(b"[");
             for item in items {
                 dump(item, out)?;
-                out.push(b',');
+                out.update(b",");
             }
-            out.push(b']');
+            out.update(b"]");
         }
-        Value::Int(i) => out.extend(format!("i{i}").bytes()),
-        Value::Real32(f) => out.extend(format!("f{:08x}", f.to_bits()).bytes()),
-        Value::Real64(d) => out.extend(format!("r{:016x}", d.to_bits()).bytes()),
-        Value::Bool(b) => out.push(if *b { b'T' } else { b'F' }),
+        Value::Int(i) => out.update(format!("i{i}").as_bytes()),
+        Value::Real32(f) => out.update(format!("f{:08x}", f.to_bits()).as_bytes()),
+        Value::Real64(d) => out.update(format!("r{:016x}", d.to_bits()).as_bytes()),
+        Value::Bool(b) => out.update(if *b { b"T" } else { b"F" }),
         Value::String(s) => write_bytes(out, b's', s.as_bytes()),
         Value::Data(d) => write_bytes(out, b'd', d),
-        Value::Date(d) => out.extend(format!("t{:016x}", d.to_bits()).bytes()),
+        Value::Date(d) => out.update(format!("t{:016x}", d.to_bits()).as_bytes()),
         Value::Null | Value::Uid(_) => {
             return Err(bad("unsupported property list value in metadata"))
         }
@@ -81,10 +81,10 @@ fn dump(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn write_bytes(out: &mut Vec<u8>, marker: u8, bytes: &[u8]) {
-    out.push(marker);
-    out.extend(format!("{}:", bytes.len()).bytes());
-    out.extend_from_slice(bytes);
+fn write_bytes(out: &mut Sha256, marker: u8, bytes: &[u8]) {
+    out.update(&[marker]);
+    out.update(format!("{}:", bytes.len()).as_bytes());
+    out.update(bytes);
 }
 
 fn join<T: std::fmt::Display>(v: &[T]) -> String {
@@ -206,9 +206,9 @@ pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
     match kind {
         Kind::Contents => {
             let contents = object::read_contents(bytes)?;
-            let mut dumped = Vec::new();
+            let mut dumped = Sha256::default();
             dump(&contents.metadata, &mut dumped)?;
-            let hash = sha256_hex(&dumped);
+            let hash = dumped.hex();
             let _ = writeln!(
                 out,
                 "kind contents\nmetadata {hash}\nsnapshots {}",

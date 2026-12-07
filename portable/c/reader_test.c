@@ -633,6 +633,33 @@ static void test_declared_budget(void) {
     vmax_owner_free(c.a);
 }
 
+/* vmax_object_read_owned reads like vmax_object_read and frees the buffer on every error. */
+static void test_owned(void) {
+    uint8_t *data = NULL, *copy;
+    size_t n = 0;
+    vmax_object a, b;
+    char *x = NULL, *y = NULL;
+    CHECK(!vmax_read_file("interop/vectors/contents-many.compact.vmaxb", &data, &n) && n > 1);
+    if (!data || n < 2) return;
+    CHECK(!vmax_object_read(data, n, VMAX_CONTENTS, &a));
+    copy = (uint8_t *)malloc(n);
+    memcpy(copy, data, n);
+    CHECK(!vmax_object_read_owned(copy, n, VMAX_CONTENTS, &b));
+    CHECK(!vmax_object_summary(&a, &x, NULL) && !vmax_object_summary(&b, &y, NULL) && x && y && !strcmp(x, y));
+    free(x);
+    free(y);
+    vmax_object_free(&a);
+    vmax_object_free(&b);
+    copy = (uint8_t *)malloc(n);
+    memcpy(copy, data, n);
+    CHECK(same(vmax_object_read_owned(copy, n, 99, &b), "unknown object kind"));
+    copy = (uint8_t *)malloc(n);
+    memcpy(copy, data, n);
+    CHECK(vmax_object_read_owned(copy, n - 1, VMAX_CONTENTS, &b) != NULL);
+    CHECK(vmax_object_read_owned(NULL, 0, VMAX_CONTENTS, &b) != NULL);
+    free(data);
+}
+
 /* Objects naming one file share its decode; entry names without the UTF-8 flag are CP437. */
 static void test_shared_files(void) {
     static plist p;
@@ -811,6 +838,7 @@ int main(void) {
     test_shared_files();
     test_special_files();
     test_original();
+    test_owned();
     if (failures) return 1;
     printf("reader_test: all checks pass\n");
     return 0;
