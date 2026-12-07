@@ -20,6 +20,8 @@ with tempfile.TemporaryDirectory() as tmp:
     run(sys.executable, "interop/test_portable.py")
     manifest = root / "portable/rust/Cargo.toml"
     run("cargo", "test", "--locked", "--manifest-path", manifest)
+    run(sys.executable, "-I", "interop/vectors.py",
+        "cargo", "run", "--quiet", "--locked", "--manifest-path", manifest, "--example", "vmax_summary", "--")
     run("cargo", "build", "--locked", "--manifest-path", manifest, "--example", "inspect")
     for file in [root / "Samples/Beacon.vmax/contents.vmaxb", *sorted((root/"interop/vectors").glob("*.compact*.vmax*")), root / "interop/vectors/one-voxel.vmaxhvsb"]:
         data = file.read_bytes()

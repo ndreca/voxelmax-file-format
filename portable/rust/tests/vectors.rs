@@ -1,0 +1,91 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use vmax_records::summary::{object_summary, scene_summary};
+use vmax_records::{Kind, Scene};
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn manifest(directory: &str) -> Vec<(PathBuf, String, String)> {
+    let root = repository().join(directory);
+    fs::read_to_string(root.join("manifest.txt"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (root.join(f[0]), f[1].to_owned(), f[2].to_owned())
+        })
+        .collect()
+}
+
+fn summary(path: &Path, kind: &str) -> std::io::Result<String> {
+    match kind {
+        "scene" => scene_summary(path),
+        "contents" => object_summary(&fs::read(path)?, Kind::Contents),
+        _ => object_summary(&fs::read(path)?, Kind::History),
+    }
+}
+
+#[test]
+fn vectors_match_their_summaries() {
+    for (directory, expected_directory) in [
+        ("interop/vectors", "interop/vectors/expected"),
+        ("interop/vectors/scenes", "interop/vectors/scenes"),
+    ] {
+        for (path, kind, expected) in manifest(directory) {
+            let got = summary(&path, &kind);
+            if expected == "error" {
+                assert!(got.is_err(), "{} decoded", path.display());
+            } else {
+                let want = fs::read_to_string(repository().join(expected_directory).join(expected))
+                    .unwrap();
+                assert_eq!(got.unwrap(), want, "{}", path.display());
+            }
+        }
+    }
+}
+
+fn mutants(bytes: &[u8], mut each: impl FnMut(&[u8])) {
+    let step = (bytes.len() / 128).max(1);
+    for n in (0..bytes.len())
+        .step_by(step)
+        .chain(bytes.len().saturating_sub(16)..bytes.len())
+    {
+        each(&bytes[..n]);
+    }
+    let mut seed = bytes.len() as u64 | 1;
+    let mut flipped = bytes.to_vec();
+    for _ in 0..256.min(8 * bytes.len()) {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bit = (seed >> 33) as usize % (8 * bytes.len());
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        each(&flipped);
+        flipped[bit / 8] ^= 1 << (bit % 8);
+    }
+}
+
+#[test]
+fn damaged_vectors_never_panic() {
+    for (path, _, _) in manifest("interop/vectors") {
+        mutants(&fs::read(path).unwrap(), |b| {
+            let _ = object_summary(b, Kind::Contents);
+            let _ = object_summary(b, Kind::History);
+        });
+    }
+}
+
+#[test]
+fn damaged_scene_archives_never_panic() {
+    for name in ["Beacon.vmax.zip", "Beacon-compact.vmax.zip"] {
+        mutants(
+            &fs::read(repository().join("Samples").join(name)).unwrap(),
+            |b| {
+                let _ = Scene::from_zip(b.to_vec()).map(|s| s.summary());
+            },
+        );
+    }
+}
