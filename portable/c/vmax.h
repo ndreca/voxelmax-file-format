@@ -2749,10 +2749,35 @@ static const char *vmax_read_masks(vmax_ctx *c, const vmax_rec *rec, int compact
     }
 }
 
+/* count indices of bits each, a byte at a time, through a 16-entry table; returns a bit for each index seen. */
+static unsigned vmax_indices(const uint8_t *packed, size_t count, unsigned bits, const uint8_t *table, uint8_t *out) {
+    unsigned seen = 0, mask = (1u << bits) - 1, per = 8 / bits, b, j;
+    size_t i;
+    if (bits == 4)
+        for (i = 0; i < count / 2; ++i, out += 2) {
+            b = packed[i];
+            seen |= 1u << (b & 15) | 1u << (b >> 4);
+            out[0] = table[b & 15];
+            out[1] = table[b >> 4];
+        }
+    else
+        for (i = 0; i < count / per; ++i, out += per)
+            for (b = packed[i], j = 0; j < per; ++j, b >>= bits) {
+                seen |= 1u << (b & mask);
+                out[j] = table[b & mask];
+            }
+    for (b = count % per ? packed[i] : 0, j = 0; j < count % per; ++j, b >>= bits) {
+        seen |= 1u << (b & mask);
+        out[j] = table[b & mask];
+    }
+    return seen;
+}
+
 /* VoxelPlanes / VXVoxelBytes.c */
 static size_t vmax_unpack_plane(const uint8_t *in, size_t length, size_t count, uint8_t *out) {
-    unsigned entries, bits, mask;
-    size_t encoded, i;
+    unsigned entries, bits, seen;
+    size_t encoded;
+    uint8_t table[16] = {0};
     if (!length) return 0;
     entries = in[0];
     if (!entries) {
@@ -2768,13 +2793,9 @@ static size_t vmax_unpack_plane(const uint8_t *in, size_t length, size_t count, 
         memset(out, in[1], count);
         return 1 + entries;
     }
-    mask = (1u << bits) - 1;
-    for (i = 0; i < count; ++i) {
-        unsigned k = (in[1 + entries + i * bits / 8] >> (i * bits % 8)) & mask;
-        if (k >= entries) return 0;
-        out[i] = in[1 + k];
-    }
-    return 1 + entries + encoded;
+    memcpy(table, in + 1, entries);
+    seen = vmax_indices(in + 1 + entries, count, bits, table, out);
+    return seen >> entries ? 0 : 1 + entries + encoded;
 }
 
 static const char *vmax_unpack(const uint8_t *in, size_t length, size_t count, size_t occupied, uint8_t *pairs) {
@@ -2795,10 +2816,17 @@ static const char *vmax_unpack(const uint8_t *in, size_t length, size_t count, s
     } else {
         memset(pairs, 0, 2 * count);
         for (byte = 0; byte < mask && !error; ++byte) {
-            unsigned bit;
-            for (bit = 0; bit < 8; ++bit) {
+            unsigned bit, bits = in[byte];
+            if (bits == 255 && occupied - next >= 8 && count - 8 * byte >= 8) {
+                for (bit = 0, i = 8 * byte; bit < 8; ++bit, ++i, ++next) {
+                    pairs[2 * i] = planes[next];
+                    pairs[2 * i + 1] = planes[occupied + next];
+                }
+                continue;
+            }
+            for (bit = 0; bits >> bit; ++bit) {
                 size_t index = 8 * byte + bit;
-                if (!(in[byte] >> bit & 1)) continue;
+                if (!(bits >> bit & 1)) continue;
                 if (next >= occupied || index >= count) {
                     error = "invalid snapshot occupancy bitmap";
                     break;
