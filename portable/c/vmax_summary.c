@@ -1,11 +1,55 @@
 /* SPDX-License-Identifier: MIT
- * vmax_summary contents FILE | history FILE | scene PATH
- * Prints the summaries of interop/vectors/README.md and the reader contract.
+ * vmax_summary [read] contents FILE | [read] history FILE | [read] scene PATH
+ * Prints the summaries of interop/vectors/README.md and the reader contract. With read, prints only the line
+ * vmax-object prints: the snapshots, the voxel pairs they decode to, and a walk of every pair with a colour,
+ * summing x << 36 | y << 26 | z << 16 | layer << 8 | colour modulo 2^64.
  */
 #define VMAX_IMPLEMENTATION
 #include "vmax.h"
 
-static const char *summarize(const char *command, const char *path, char **text) {
+typedef struct { unsigned long long snapshots, voxels, occupied, sum; } totals;
+
+/* x, y and z of each Morton index: axis bit b sits at bit 3b + axis. */
+static uint8_t axis[3][32768];
+
+static void axes(void) {
+    unsigned m, b, k;
+    for (m = 0; m < 32768; ++m)
+        for (k = 0; k < 3; ++k)
+            for (axis[k][m] = 0, b = 0; b < 5; ++b) axis[k][m] |= (uint8_t)(((m >> (3 * b + k)) & 1) << b);
+}
+
+static void count(const vmax_object *o, totals *t) {
+    size_t i, j;
+    t->snapshots += o->snapshot_count;
+    for (i = 0; i < o->snapshot_count; ++i) {
+        const vmax_snapshot *s = &o->snapshots[i];
+        size_t c = (size_t)s->chunk;
+        if (s->voxels != VMAX_VOXELS_SPAN) continue;
+        t->voxels += s->count;
+        for (j = 0; j < s->count; ++j) {
+            unsigned long long x, y, z;
+            size_t m = s->first + j;
+            if (!s->bytes[2 * j + 1]) continue;
+            x = 32u * axis[0][c] + axis[0][m];
+            y = 32u * axis[1][c] + axis[1][m];
+            z = 32u * axis[2][c] + axis[2][m];
+            t->sum += x << 36 | y << 26 | z << 16 | (unsigned long long)s->bytes[2 * j] << 8 | s->bytes[2 * j + 1];
+            ++t->occupied;
+        }
+    }
+}
+
+static const char *read_line(const totals *t, char **text) {
+    char line[128];
+    int n = snprintf(line, sizeof line, "snapshots %llu voxels %llu occupied %llu sum %llu\n", t->snapshots, t->voxels,
+                     t->occupied, t->sum);
+    if (!(*text = (char *)malloc((size_t)n + 1))) return "out of memory";
+    memcpy(*text, line, (size_t)n + 1);
+    return NULL;
+}
+
+static const char *summarize(int read, const char *command, const char *path, char **text) {
     vmax_object object;
     vmax_scene scene;
     uint8_t *data;
@@ -14,7 +58,15 @@ static const char *summarize(const char *command, const char *path, char **text)
     int r;
     if (!strcmp(command, "scene")) {
         if ((error = vmax_scene_open(path, &scene))) return error;
-        error = vmax_scene_summary(&scene, text, NULL);
+        if (read) {
+            totals t = {0, 0, 0, 0};
+            size_t i;
+            for (i = 0; i < scene.object_count; ++i)
+                if (scene.objects[i].contents_state == VMAX_CONTENTS_VOXELS && scene.objects[i].contents.owner)
+                    count(&scene.objects[i].contents, &t);
+            error = read_line(&t, text);
+        } else
+            error = vmax_scene_summary(&scene, text, NULL);
         vmax_scene_free(&scene);
         return error;
     }
@@ -23,7 +75,12 @@ static const char *summarize(const char *command, const char *path, char **text)
     error = vmax_object_read(data, size, strcmp(command, "contents") ? VMAX_HISTORY : VMAX_CONTENTS, &object);
     free(data);
     if (error) return error;
-    error = vmax_object_summary(&object, text, NULL);
+    if (read) {
+        totals t = {0, 0, 0, 0};
+        count(&object, &t);
+        error = read_line(&t, text);
+    } else
+        error = vmax_object_summary(&object, text, NULL);
     vmax_object_free(&object);
     return error;
 }
@@ -31,12 +88,14 @@ static const char *summarize(const char *command, const char *path, char **text)
 int main(int argc, char **argv) {
     char *text = NULL;
     const char *error;
-    if (argc != 3) {
-        fputs("usage: vmax_summary contents FILE | history FILE | scene PATH\n", stderr);
+    int read = argc == 4 && !strcmp(argv[1], "read");
+    if (read) axes();
+    if (argc != 3 + read) {
+        fputs("usage: vmax_summary [read] contents FILE | [read] history FILE | [read] scene PATH\n", stderr);
         return 2;
     }
-    if ((error = summarize(argv[1], argv[2], &text))) {
-        fprintf(stderr, "vmax_summary: %s: %s\n", argv[2], error);
+    if ((error = summarize(read, argv[1 + read], argv[2 + read], &text))) {
+        fprintf(stderr, "vmax_summary: %s: %s\n", argv[2 + read], error);
         return 1;
     }
     fputs(text, stdout);

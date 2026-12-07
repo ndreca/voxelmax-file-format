@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ObjectSnapshotsFile {
-    static func v1Snapshots(_ data: Data) throws -> [HistorySnapshot] {
+    public static func v1Snapshots(_ data: Data) throws -> [HistorySnapshot] {
         guard let values = try HistoryCoder.plistRoot(data) as? [[String: Any]] else { throw VXFormatError.malformed("snapshot list") }
         return try values.map(SnapshotFileFields.read)
     }

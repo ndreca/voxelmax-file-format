@@ -50,7 +50,7 @@ public enum ObjectContentsFile {
         return ObjectVolume(metadata: metadata, palette: palette ?? embedded, chunks: chunks)
     }
 
-    static func v1Contents(_ data: Data) throws -> (metadata: Data, snapshots: [HistorySnapshot]) {
+    public static func v1Contents(_ data: Data) throws -> (metadata: Data, snapshots: [HistorySnapshot]) {
         let plist = try V1File.plist(data)
         guard let root = try HistoryCoder.plistRoot(plist) as? [String: Any] else { throw VXFormatError.malformed("object contents") }
         if (root["v"] as? NSNumber)?.intValue ?? 0 < 4 {

@@ -1732,11 +1732,16 @@ class ObjectContents:
             return
         xs, ys, zs, _ = _morton_tables()
         for s in _latest_voxels(self.snapshots):
-            data, first = s.voxels, s.first
-            x0, y0, z0 = 32 * xs[s.chunk], 32 * ys[s.chunk], 32 * zs[s.chunk]
-            for m, colour in enumerate(memoryview(data)[1::2], first):
-                if colour:
-                    yield x0 + xs[m], y0 + ys[m], z0 + zs[m], data[2 * (m - first)], colour
+            yield from _snapshot_voxels(s, xs, ys, zs)
+
+
+def _snapshot_voxels(s, xs, ys, zs):
+    """One snapshot's voxels as (x, y, z, layer byte, colour byte), from its packed bytes and the Morton tables."""
+    data, first = s.voxels, s.first
+    x0, y0, z0 = 32 * xs[s.chunk], 32 * ys[s.chunk], 32 * zs[s.chunk]
+    for m, colour in enumerate(memoryview(data)[1::2], first):
+        if colour:
+            yield x0 + xs[m], y0 + ys[m], z0 + zs[m], data[2 * (m - first)], colour
 
 
 def _latest_voxels(snapshots):
@@ -2422,16 +2427,44 @@ def scene_summary(scene):
     return "\n".join(lines) + "\n"
 
 
+def _read_line(snapshots):
+    """The `read` mode's line, as vmax-object prints it: the snapshots, the voxel pairs they decode to, and a walk of
+    every pair with a colour, summing x << 36 | y << 26 | z << 16 | layer << 8 | colour modulo 2 ** 64."""
+    xs, ys, zs, _ = _morton_tables()
+    count = pairs = occupied = total = 0
+    for s in snapshots:
+        count += 1
+        if s.voxels:
+            pairs += len(s.voxels) // 2
+            for x, y, z, layer, colour in _snapshot_voxels(s, xs, ys, zs):
+                occupied += 1
+                total += x << 36 | y << 26 | z << 16 | layer << 8 | colour
+    return "snapshots %d voxels %d occupied %d sum %d\n" % (count, pairs, occupied, total % (1 << 64))
+
+
 def main(argv):
+    read = argv[:1] == ["read"]
+    if read:
+        argv = argv[1:]
     if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
-        sys.stderr.write("usage: vmax.py (contents|history) FILE | vmax.py scene PATH\n")
+        sys.stderr.write("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] scene PATH\n")
         return 2
     try:
         if argv[0] == "scene":
-            text = scene_summary(read_scene(argv[1]))
+            scene = read_scene(argv[1])
+            if read:
+                files = {id(o.contents): o.contents for o in scene.objects if o.contents is not None}
+                text = _read_line(s for c in files.values() for s in c.snapshots)
+            else:
+                text = scene_summary(scene)
         else:
             data = Path(argv[1]).read_bytes()
-            text = contents_summary(read_contents(data)) if argv[0] == "contents" else history_summary(read_history(data))
+            if argv[0] == "contents":
+                contents = read_contents(data)
+                text = _read_line(contents.snapshots) if read else contents_summary(contents)
+            else:
+                history = read_history(data)
+                text = _read_line(history.snapshots) if read else history_summary(history)
     except (FormatError, OSError, ValueError, zipfile.BadZipFile) as error:
         sys.stderr.write("%s: %s\n" % (argv[1], error))
         return 1

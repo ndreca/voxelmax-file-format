@@ -45,6 +45,8 @@ cc -std=c99 -O2 portable/c/vmax_summary.c -o vmax_summary
 ./vmax_summary scene Samples/Beacon.vmax
 ```
 
+`./vmax_summary read KIND PATH` only decodes, and prints `snapshots N voxels M` as the Swift `vmax-object KIND read` does, for benchmarks. The Rust and Python readers take the same `read` mode.
+
 For the full codec on macOS, build once and link the same header to the SwiftPM dynamic library:
 
 ```sh
