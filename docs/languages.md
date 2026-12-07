@@ -47,16 +47,15 @@ cc -std=c99 -O2 portable/c/vmax_summary.c -o vmax_summary
 
 `./vmax_summary read KIND PATH` only decodes, and prints `snapshots N voxels M` as the Swift `vmax-object KIND read` does, for benchmarks. The Rust and Python readers take the same `read` mode, and `interop/bench.py` times them against Swift.
 
-For the full codec on macOS, build once and link the same header to the SwiftPM dynamic library:
+To write an object, `vmax_write_contents(metadata, metadata_size, snapshots, count, output, &out, &size)` takes the binary plist of the object's metadata dictionary and its snapshots, and `vmax_write_history(snapshots, count, output, &out, &size)` takes the snapshots of a history. `output` is `VMAX_COMPACT_FILE`, `VMAX_ORIGINAL_FILE` or `VMAX_BINARY_PLIST`, and the bytes are those Swift and the Python writer write ([writing.md](writing.md)). `vmax_convert_object(kind, output, data, size, &out, &out_size)` converts an object file in any encoding, and `vmax_convert_scene(output, in_dir, out_dir)` a scene directory. Each returns NULL on success, or the reason it refuses input the reader would refuse; free `out` with `free`.
 
 ```sh
-swift build -c release --product VXSceneBridge
-LIB="$(swift build -c release --show-bin-path)"
-cc -std=c99 portable/c/convert.c -L"$LIB" -lVXSceneBridge -Wl,-rpath,"$LIB" -o history-plist
-./history-plist interop/vectors/one-voxel.vmaxhvsb > history.plist
+cc -std=c99 -O2 portable/c/vmax_convert.c -o vmax_convert
+./vmax_convert convert history plist interop/vectors/one-voxel.vmaxhvsb history.plist
+./vmax_convert convert-scene compact Samples/Beacon.vmax Beacon-compact.vmax
 ```
 
-Call `vmax_convert(kind, output, input, length, &out, &out_length)` for contents or history. Choose compact, original or binary plist output. On success, release the returned buffer with `vmax_release`.
+Scene conversion needs POSIX.1-2008: on Linux, define `_POSIX_C_SOURCE 200809L` before including vmax.h, as vmax_convert.c does. `vmax_convert` and `vmax_release` remain for programs that call Swift's codec through the `VXSceneBridge` library on macOS ([convert.c](../portable/c/convert.c)).
 
 ## Rust
 

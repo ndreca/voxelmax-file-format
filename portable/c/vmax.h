@@ -506,6 +506,10 @@ typedef struct {
     unsigned kind;                 /* VMAX_CONTENTS or VMAX_HISTORY */
     const vmax_value *metadata;    /* contents: object metadata dictionary; original snapshot objects
                                       show an empty snapshots array, as in the compact META record */
+    const uint8_t *metadata_bytes; /* contents: the binary plist metadata came from, kept byte for byte (the META
+                                      payload, or the whole original plist of a legacy object or one with no
+                                      snapshots); NULL for an original object with snapshots */
+    size_t metadata_size;
     int legacy;                    /* contents with object version 0-3: voxels in the chunk arrays */
     size_t snapshot_count;
     vmax_snapshot *snapshots;
@@ -566,6 +570,25 @@ const char *vmax_scene_summary(const vmax_scene *scene, char **text, size_t *siz
 
 /* Whole-file read; 1 when the file cannot be opened or is not a regular file, -1 on a read or memory error. */
 int vmax_read_file(const char *path, uint8_t **data, size_t *size);
+/* Whole-file write to a new file; 1 when it exists or cannot be created, -1 on a write error (nothing is left). */
+int vmax_write_file(const char *path, const uint8_t *data, size_t size);
+
+/* Writer (docs/writing.md), byte for byte as the other writers in this repository. output is VMAX_COMPACT_FILE,
+ * VMAX_ORIGINAL_FILE or VMAX_BINARY_PLIST. On success *out is from malloc (free() it); on failure it is NULL and
+ * nothing is written. Snapshots are refused where the reader would refuse them, and in the original encoding where
+ * their stats do not cover their voxels. */
+/* Object contents or a saved selection from the binary plist of its metadata dictionary and its snapshots. */
+const char *vmax_write_contents(const uint8_t *metadata, size_t metadata_size, const vmax_snapshot *snapshots,
+                                size_t count, unsigned output, uint8_t **out, size_t *size);
+/* An active history from its snapshots. */
+const char *vmax_write_history(const vmax_snapshot *snapshots, size_t count, unsigned output, uint8_t **out,
+                               size_t *size);
+/* An object file in any encoding converted to output. Compact input to compact returns the input bytes. */
+const char *vmax_convert_object(unsigned kind, unsigned output, const uint8_t *data, size_t size, uint8_t **out,
+                                size_t *out_size);
+/* A scene directory converted to VMAX_COMPACT_FILE (scene.json v 6) or VMAX_ORIGINAL_FILE (v 6 becomes 5) in the new
+ * directory out_dir, as docs/compatibility.md describes; a failure leaves no out_dir. POSIX systems only. */
+const char *vmax_convert_scene(unsigned output, const char *in_dir, const char *out_dir);
 #ifdef __cplusplus
 }
 #endif
@@ -574,10 +597,12 @@ int vmax_read_file(const char *path, uint8_t **data, size_t *size);
 #ifdef VMAX_IMPLEMENTATION
 #ifndef VOXELMAX_VMAX_IMPLEMENTATION
 #define VOXELMAX_VMAX_IMPLEMENTATION
+#include <float.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #if defined(__unix__) || defined(__APPLE__)
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -809,6 +834,12 @@ static void vmax_sha256_of(const void *data, size_t n, char out[65]) {
 }
 
 /* Plain LZ4 block (Apple COMPRESSION_LZ4_RAW) into exactly size bytes. */
+/* M bytes from D back, as a byte-by-byte copy makes them: each pass doubles the repeating span. */
+static void vmax_match(uint8_t *p, size_t D, size_t M) {
+    for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
+    memcpy(p, p - D, M);
+}
+
 static const char *vmax_lz4(const uint8_t *in, size_t n, uint8_t *out, size_t size) {
     size_t i = 0, o = 0;
     while (i < n) {
@@ -841,7 +872,12 @@ static const char *vmax_lz4(const uint8_t *in, size_t n, uint8_t *out, size_t si
             } while (byte == 255);
         }
         if (match > size - o) return "LZ4 match beyond the declared size";
-        for (k = 0; k < match; ++k, ++o) out[o] = out[o - offset];
+        if (match < 16)
+            for (k = 0; k < match; ++k, ++o) out[o] = out[o - offset];
+        else {
+            vmax_match(out + o, offset, match);
+            o += match;
+        }
     }
     return o == size ? NULL : "LZ4 block shorter than the declared size";
 }
@@ -1133,12 +1169,6 @@ static const char *vmax_lzfse_v1_header(const uint8_t *p, size_t avail, vmax_lzf
     for (i = 0; i < VMAX_LZFSE_LITERAL_SYMBOLS; ++i) s->literal_freq[i] = (uint16_t)vmax_le16(p + 258 + 2 * i);
     h->header_size = 772;
     return NULL;
-}
-
-/* M bytes from D back, as a byte-by-byte copy makes them: each pass doubles the repeating span. */
-static void vmax_match(uint8_t *p, size_t D, size_t M) {
-    for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
-    memcpy(p, p - D, M);
 }
 
 static const char *vmax_lzfse_block(const uint8_t *src, size_t n, size_t at, vmax_lzfse_header *h,
@@ -2354,7 +2384,8 @@ static int vmax_cbor_encode(const vmax_value *v, vmax_buf *out, int depth) {
 
 /* inflated: bytes inflated from compressed records and original streams, as a scene counts them. room: the scene
  * budget left when the file began, UINT64_MAX outside a scene; a scene's own context has room 1 GiB. */
-typedef struct { vmax_arena *a; size_t budget; uint64_t inflated, room; } vmax_ctx;
+/* scratch, when not NULL, holds each voxel blob while its checksum is checked, and the object keeps no voxels. */
+typedef struct { vmax_arena *a; size_t budget; uint64_t inflated, room; uint8_t *scratch; } vmax_ctx;
 /* An SDAT run keeps its stored bytes until a snapshot first reaches it; p is NULL until then. */
 typedef struct { uint32_t type; const uint8_t *p; size_t n; const uint8_t *stored; size_t stored_n; unsigned codec; } vmax_rec;
 
@@ -2883,19 +2914,20 @@ static const char *vmax_expand(vmax_ctx *c, const vmax_rec *run, vmax_blob *b, i
     const uint8_t *packed = run->p + b->start;
     uint8_t *out;
     const char *error;
-    if (b->mode == 4 && !transient) out = (uint8_t *)packed;
+    if (b->mode == 4 && (!transient || c->scratch)) out = (uint8_t *)packed;
     else if (b->mode == 4) {
         if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
         memcpy(out, packed, 2 * (size_t)b->count);
     } else {
         if ((error = vmax_spend(c, b->count, 2))) return error;
-        if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
+        if (c->scratch) out = c->scratch;
+        else if (!(out = (uint8_t *)malloc(2 * (size_t)b->count)) || !vmax_adopt(c->a, out)) return "out of memory";
         error = b->mode == 5 ? vmax_pair_runs(packed, b->length, out, b->count)
                              : vmax_unpack(packed, b->length, b->count, b->occupied, out);
         if (error) return error;
     }
     if (!VMAX_CHECKSUM_OK(vmax_crc32c(out, 2 * (size_t)b->count, 0), b->crc)) return "snapshot voxel checksum mismatch";
-    b->bytes = out;
+    b->bytes = c->scratch ? NULL : out;
     return NULL;
 }
 
@@ -3022,16 +3054,27 @@ static const char *vmax_runs(vmax_ctx *c, const vmax_recs *recs, vmax_object *o)
     {
         vmax_buf held = {0, 0, 0};
         size_t block = n_runs, size;
+        const vmax_blob *prev = NULL;
         for (i = 0; i < n_blobs && !error; ++i) {
             vmax_rec *run = &runs[blobs[i].block];
-            if (blobs[i].block != block) {
+            vmax_blob *b = &blobs[i];
+            if (b->block != block) {
                 free(held.p);
                 memset(&held, 0, sizeof held);
-                block = blobs[i].block;
+                block = b->block;
+                prev = NULL;
                 if (!run->p)
                     error = vmax_decode_record(c, run->stored, run->stored_n, run->n, run->codec, &run->p, &size, &held);
             }
-            if (!error) error = vmax_expand(c, run, &blobs[i], held.p != NULL);
+            if (error) break;
+            if (prev && prev->mode == b->mode && prev->count == b->count && prev->occupied == b->occupied &&
+                prev->crc == b->crc && prev->length == b->length && !memcmp(run->p + prev->start, run->p + b->start, b->length)) {
+                if (b->mode != 4) error = vmax_spend(c, b->count, 2);
+                b->bytes = prev->bytes;
+                continue;
+            }
+            error = vmax_expand(c, run, b, held.p != NULL);
+            prev = b;
         }
         free(held.p);
     }
@@ -3223,7 +3266,8 @@ static vmax_value *vmax_generated(vmax_arena *a, const vmax_snapshot *s) {
     vmax_set_int(vmax_map_add(&id, "t"), s->type);
     *vmax_map_add(&storage, "id") = *id.map;
     *vmax_map_add(&storage, "st") = *st.map;
-    if (s->voxels == VMAX_VOXELS_SPAN && !vmax_map_put(&storage, "ds", vmax_data_node(a, s->bytes, 2 * (size_t)s->count)))
+    if (s->voxels != VMAX_VOXELS_ABSENT &&
+        !vmax_map_put(&storage, "ds", vmax_data_node(a, s->bytes, s->voxels == VMAX_VOXELS_SPAN ? 2 * (size_t)s->count : 0)))
         return NULL;
     if (s->mask[0] && !vmax_map_put(&storage, "lc", vmax_data_node(a, s->mask_bytes[0], s->mask[0] == VMAX_MASK_PRESENT ? 256 : 0)))
         return NULL;
@@ -3323,7 +3367,8 @@ static const char *vmax_changes(vmax_arena *a, const vmax_value *base, const vma
 }
 
 /* SnapshotFileFields.read */
-static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snapshot *out) {
+/* fields_only: check and read the typed fields, without the extension map. */
+static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snapshot *out, int fields_only) {
     const vmax_value *s = vmax_dict_get(entry, "s"), *id, *st, *ds;
     int64_t count, selected, mn, mx, emn, emx, smn = 0, smx = -1, expected;
     int valid = 0;
@@ -3381,6 +3426,7 @@ static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snap
     }
     if ((error = vmax_plist_stats(st, &out->stats))) return error;
     if (!valid) return "invalid file snapshot";
+    if (fields_only) return NULL;
     if (!(base = vmax_generated(c->a, out))) return "out of memory";
     if ((error = vmax_plist_cbor(c->a, entry, &stored, 0)) || (error = vmax_changes(c->a, base, &stored, &diff, &valid)))
         return error;
@@ -3392,7 +3438,8 @@ static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snap
     return vmax_keep(c, &extras, &out->extras, &out->extras_size);
 }
 
-static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_value **root) {
+static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_value **root, const uint8_t **plist,
+                                 size_t *plist_n) {
     const uint8_t *p = d;
     size_t size = n;
     const char *error;
@@ -3402,6 +3449,8 @@ static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_v
         c->inflated += size;
     }
     if ((error = vmax_bplist_parse(p, size, c->a, root))) return error;
+    *plist = p;
+    *plist_n = size;
     return NULL;
 }
 
@@ -3458,7 +3507,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
     const vmax_value *list;
     const char *error;
     size_t i;
-    if ((error = vmax_v1_plist(c, d, n, &root))) return error;
+    if ((error = vmax_v1_plist(c, d, n, &root, &o->metadata_bytes, &o->metadata_size))) return error;
     if (kind == VMAX_CONTENTS) {
         if (root->type != VMAX_DICT) return "malformed object contents";
         o->metadata = root;
@@ -3483,8 +3532,12 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
                 }
             if ((error = vmax_reencode(c->a, &bare, copy, zero))) return error;
             o->metadata = copy;
+            o->metadata_bytes = NULL;
+            o->metadata_size = 0;
         }
     } else {
+        o->metadata_bytes = NULL;
+        o->metadata_size = 0;
         list = root;
         if (!vmax_all(list, VMAX_DICT)) return "malformed snapshot list";
     }
@@ -3492,7 +3545,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
     if (!(o->snapshots = (vmax_snapshot *)vmax_alloc_array(c->a, list->n, sizeof(vmax_snapshot)))) return "out of memory";
     o->snapshot_count = list->n;
     for (i = 0; i < list->n; ++i)
-        if ((error = vmax_v1_entry(c, &list->items[i], &o->snapshots[i]))) return error;
+        if ((error = vmax_v1_entry(c, &list->items[i], &o->snapshots[i], 0))) return error;
     return NULL;
 }
 
@@ -3500,7 +3553,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
 
 /* owned, when not NULL, is data from malloc: the object keeps it instead of a copy, and it is freed on every error. */
 static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out, uint64_t room,
-                                    uint64_t *inflated, uint8_t *owned) {
+                                    uint64_t *inflated, uint8_t *owned, uint8_t *scratch) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
     uint8_t *copy = owned;
@@ -3519,6 +3572,7 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
     c.budget = VMAX_BUDGET;
     c.inflated = 0;
     c.room = room;
+    c.scratch = scratch;
     out->owner = c.a;
     if (owned && size) {
         if (!vmax_adopt(c.a, owned)) error = "out of memory";
@@ -3540,6 +3594,10 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
             else if (!(error = vmax_bplist_parse(meta->p, meta->n, c.a, (vmax_value **)&out->metadata)) &&
                      out->metadata->type != VMAX_DICT)
                 error = "object metadata is not a dictionary";
+            else {
+                out->metadata_bytes = meta->p;
+                out->metadata_size = meta->n;
+            }
         }
         if (!error) error = vmax_runs(&c, &recs, out);
     } else error = vmax_v1(&c, copy, size, kind, out);
@@ -3552,12 +3610,12 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
 
 const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, NULL);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, NULL, NULL);
 }
 
 const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, data);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, data, NULL);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -4416,6 +4474,8 @@ typedef struct vmax_file {
 typedef struct {
     const char *dir;
     vmax_file *files;              /* directory files read so far */
+    const char *listing;           /* the directory's names, each ended by NUL; NULL until first needed */
+    size_t listing_n;
     const uint8_t *zip;
     size_t zip_n, entry_count, used;
     vmax_zip_entry *entries;
@@ -4686,6 +4746,34 @@ static int vmax_read_regular(const char *path, size_t limit, uint8_t **data, siz
     return r;
 }
 
+/* Whether the directory lists the name byte for byte, as a ZIP would, also where the filesystem ignores case.
+ * 1 listed, 0 not, -1 out of memory. */
+static int vmax_dir_lists(vmax_ctx *c, vmax_source *src, const uint8_t *name, size_t name_n) {
+#ifdef VMAX_POSIX
+    const char *at, *end;
+    if (!src->listing) {
+        vmax_buf b = {0, 0, 0};
+        DIR *d = opendir(src->dir);
+        struct dirent *e;
+        int ok = 1;
+        while (d && ok && (e = readdir(d))) ok = vmax_put(&b, e->d_name, strlen(e->d_name) + 1);
+        if (d) closedir(d);
+        if (!ok || (b.p && !vmax_adopt(c->a, b.p))) {
+            if (!ok) free(b.p);
+            return -1;
+        }
+        src->listing = b.p ? (const char *)b.p : "";
+        src->listing_n = b.n;
+    }
+    for (at = src->listing, end = at + src->listing_n; at < end; at += strlen(at) + 1)
+        if (strlen(at) == name_n && !memcmp(at, name, name_n)) return 1;
+    return 0;
+#else
+    (void)c, (void)src, (void)name, (void)name_n;
+    return 1;
+#endif
+}
+
 /* A directory file. 1 found, 0 missing or not a regular file, -1 error */
 static int vmax_dir_read(vmax_ctx *c, vmax_source *src, const uint8_t *name, size_t name_n, const char **error) {
     size_t dir_n = strlen(src->dir), n;
@@ -4693,10 +4781,11 @@ static int vmax_dir_read(vmax_ctx *c, vmax_source *src, const uint8_t *name, siz
     vmax_file *f = (vmax_file *)vmax_alloc(c->a, sizeof *f);
     uint8_t *data;
     int r;
-    if (!path || !f) {
+    if (!path || !f || (r = vmax_dir_lists(c, src, name, name_n)) < 0) {
         *error = "out of memory";
         return -1;
     }
+    if (!r) return 0;
     memcpy(path, src->dir, dir_n);
     path[dir_n] = '/';
     memcpy(path + dir_n + 1, name, name_n);
@@ -4866,7 +4955,7 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
         if (owned) b.p = NULL;
         if ((o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
                                                   c->inflated < VMAX_BUDGET ? VMAX_BUDGET - c->inflated : 0, &file,
-                                                  owned)))
+                                                  owned, NULL)))
             o->contents_state = VMAX_CONTENTS_ERROR;
     }
     free(b.p);
@@ -4991,6 +5080,7 @@ static const char *vmax_scene_begin(vmax_scene *out, vmax_ctx *c) {
     c->budget = VMAX_BUDGET;
     c->inflated = 0;
     c->room = VMAX_BUDGET;
+    c->scratch = NULL;
     out->owner = c->a;
     return NULL;
 }
@@ -5248,5 +5338,2026 @@ const char *vmax_scene_summary(const vmax_scene *s, char **text, size_t *size) {
     return NULL;
 }
 
+
+/* Writing object files (docs/writing.md): a port of the Python reference writer, function by function. */
+
+int vmax_write_file(const char *path, const uint8_t *data, size_t size) {
+#ifdef VMAX_POSIX
+    int f = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666), ok;
+    size_t done = 0;
+    if (f < 0) return 1;
+    while (done < size) {
+        size_t step = size - done < 65536 ? size - done : 65536;
+        long n = (long)write(f, data + done, step);
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    ok = close(f) == 0 && done == size;
+#else
+    FILE *f = fopen(path, "rb");
+    int ok;
+    if (f) {
+        fclose(f);
+        return 1;
+    }
+    if (!(f = fopen(path, "wb"))) return 1;
+    ok = fwrite(data, 1, size, f) == size;
+    ok = !fclose(f) && ok;
+#endif
+    if (ok) return 0;
+    remove(path);
+    return -1;
+}
+
+static const char vmax_out_of_memory[] = "out of memory";
+
+#define VMAX_L_MAX 315
+#define VMAX_M_MAX 2359
+#define VMAX_D_MAX 262139
+#define VMAX_MAX_MATCH (100 * VMAX_M_MAX)
+
+static int vmax_ctz64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    int n = 0;
+    while (!(v & 1)) {
+        v >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static int vmax_bit_length(uint32_t v) {
+    int n = 0;
+    while (v) {
+        v >>= 1;
+        ++n;
+    }
+    return n;
+}
+
+/* Bytes equal at a and b from length on, compared 8 at a time while fewer than limit are known; can pass limit by 7. */
+static size_t vmax_match_length(const uint8_t *a, const uint8_t *b, size_t length, size_t limit) {
+    while (length < limit) {
+        uint64_t x = vmax_le64(a + length) ^ vmax_le64(b + length);
+        if (x) return length + (size_t)(vmax_ctz64(x) >> 3);
+        length += 8;
+    }
+    return length;
+}
+
+static unsigned vmax_same4(const uint8_t *src, size_t i, size_t j) {
+    uint32_t x = vmax_le32(src + i) ^ vmax_le32(src + j);
+    return x ? (unsigned)vmax_ctz64(x) >> 3 : 4;
+}
+
+/* _normalize */
+static void vmax_normalize(int states, const uint32_t *counts, int symbols, uint16_t *freq) {
+    uint32_t total = 0, step;
+    int i, shift = 31 - vmax_bit_length((uint32_t)states), remaining = states, top = 0, top_symbol = 0, overrun;
+    for (i = 0; i < symbols; ++i) total += counts[i];
+    step = total ? (UINT32_C(1) << 31) / total : 0;
+    for (i = 0; i < symbols; ++i) {
+        int f = (int)(((((uint64_t)counts[i] * step) >> shift) + 1) >> 1);
+        if (!f && counts[i]) f = 1;
+        freq[i] = (uint16_t)f;
+        remaining -= f;
+        if (f > top) top = f, top_symbol = i;
+    }
+    if (-remaining < (top >> 2)) {
+        freq[top_symbol] = (uint16_t)(freq[top_symbol] + remaining);
+        return;
+    }
+    overrun = -remaining;
+    for (shift = 3; overrun; --shift)
+        for (i = 0; i < symbols; ++i)
+            if (freq[i] > 1) {
+                int n = (freq[i] - 1) >> (shift > 0 ? shift : 0);
+                if (n > overrun) n = overrun;
+                freq[i] = (uint16_t)(freq[i] - n);
+                overrun -= n;
+                if (!overrun) break;
+            }
+}
+
+typedef struct { int32_t s0, k, delta0, delta1; } vmax_fse_code;
+
+/* _encoder_table */
+static void vmax_fse_encoder(int states, const uint16_t *freq, int symbols, vmax_fse_code *t) {
+    int width = vmax_bit_length((uint32_t)states), offset = 0, i;
+    for (i = 0; i < symbols; ++i) {
+        int f = freq[i], k;
+        if (!f) continue;
+        k = width - vmax_bit_length((uint32_t)f);
+        t[i].s0 = (f << k) - states;
+        t[i].k = k;
+        t[i].delta0 = offset - f + (states >> k);
+        t[i].delta1 = k ? offset - f + (states >> (k - 1)) : 0;
+        offset += f;
+    }
+}
+
+/* _BitsOut, writing into room the caller reserved */
+typedef struct { uint8_t *p; uint64_t accum; int count; } vmax_bits_out;
+
+static void vmax_bits_push(vmax_bits_out *b, int n, uint64_t bits) {
+    b->accum |= bits << b->count;
+    b->count += n;
+}
+
+static uint32_t vmax_bits_encode(vmax_bits_out *b, uint32_t state, const vmax_fse_code *e) {
+    int hi = (int32_t)state >= e->s0, n = hi ? e->k : e->k - 1;
+    vmax_bits_push(b, n, state & ((UINT32_C(1) << n) - 1));
+    return (uint32_t)((hi ? e->delta0 : e->delta1) + (int32_t)(state >> n));
+}
+
+static void vmax_bits_flush(vmax_bits_out *b) {
+    int n = b->count >> 3, i;
+    for (i = 0; i < n; ++i) *b->p++ = (uint8_t)(b->accum >> (8 * i));
+    b->accum = n ? b->accum >> (8 * n) : b->accum;
+    b->count -= 8 * n;
+}
+
+static int vmax_bits_finish(vmax_bits_out *b) {
+    int n = (b->count + 7) >> 3, i;
+    for (i = 0; i < n; ++i) *b->p++ = (uint8_t)(b->accum >> (8 * i));
+    b->accum = 0;
+    b->count -= 8 * n;
+    return b->count;
+}
+
+static void vmax_freq_bits(int value, int *n, uint32_t *bits) {
+    static const uint8_t small[8][2] = {{2, 0}, {2, 2}, {3, 1}, {3, 5}, {5, 3}, {5, 11}, {5, 19}, {5, 27}};
+    if (value < 8) *n = small[value][0], *bits = small[value][1];
+    else if (value < 24) *n = 8, *bits = (uint32_t)(7 + ((value - 8) << 4));
+    else *n = 14, *bits = (uint32_t)(((value - 24) << 4) + 15);
+}
+
+static int vmax_d_symbol(uint32_t value) {
+    int lo = 0, hi = 63;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if ((uint32_t)vmax_d_base_value[mid] <= value) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+static int vmax_lm_symbol(const int32_t *base, uint32_t value) {
+    int s = 19;
+    while ((uint32_t)base[s] > value) --s;
+    return s;
+}
+
+/* _LZFSEEncoder */
+typedef struct {
+    const uint8_t *src;
+    vmax_buf *out;
+    size_t literal, pend_pos, pend_ref, pend_len, matches, literals;
+    uint32_t l[VMAX_LZFSE_MATCHES_PER_BLOCK], m[VMAX_LZFSE_MATCHES_PER_BLOCK], d[VMAX_LZFSE_MATCHES_PER_BLOCK];
+    uint8_t lit[VMAX_LZFSE_LITERALS_PER_BLOCK + 4];
+    int32_t positions[4 << 14];
+    uint32_t values[4 << 14];
+} vmax_lzfse_writer;
+
+static int vmax_push_lmd(vmax_lzfse_writer *w, size_t L, size_t M, size_t D) {
+    if (w->matches + 9 > VMAX_LZFSE_MATCHES_PER_BLOCK || w->literals + L + 16 > VMAX_LZFSE_LITERALS_PER_BLOCK) return 0;
+    w->l[w->matches] = (uint32_t)L;
+    w->m[w->matches] = (uint32_t)M;
+    w->d[w->matches++] = (uint32_t)D;
+    memcpy(w->lit + w->literals, w->src + w->literal, L);
+    w->literals += L;
+    w->literal += L + M;
+    return 1;
+}
+
+static int vmax_push_match(vmax_lzfse_writer *w, size_t pos, size_t ref, size_t length) {
+    size_t matches = w->matches, literals = w->literals, literal = w->literal;
+    size_t L = pos - w->literal, M = length, D = pos - ref;
+    int ok = 1;
+    while (ok && L > VMAX_L_MAX) {
+        ok = vmax_push_lmd(w, VMAX_L_MAX, 0, 1);
+        L -= VMAX_L_MAX;
+    }
+    while (ok && M > VMAX_M_MAX) {
+        ok = vmax_push_lmd(w, L, VMAX_M_MAX, D);
+        L = 0;
+        M -= VMAX_M_MAX;
+    }
+    if (ok && (L || M)) ok = vmax_push_lmd(w, L, M, D);
+    if (!ok) {
+        w->matches = matches;
+        w->literals = literals;
+        w->literal = literal;
+    }
+    return ok;
+}
+
+static int vmax_lzfse_write_block(vmax_lzfse_writer *w) {
+    static uint8_t l_symbol[VMAX_L_MAX + 1], m_symbol[VMAX_M_MAX + 1];
+    uint32_t l_counts[20], m_counts[20], d_counts[64], literal_counts[256], raw = 0, previous = 0;
+    uint16_t l_freq[20], m_freq[20], d_freq[64], literal_freq[256];
+    vmax_fse_code l_code[20], m_code[20], d_code[64], literal_code[256];
+    uint32_t states[4] = {0, 0, 0, 0}, l_state = 0, m_state = 0, d_state = 0;
+    size_t i, n = w->literals, padded = (n + 3) & ~(size_t)3, at, table, literal_at, lmd_at;
+    uint64_t accum = 0, v0, v1, v2;
+    int count = 0, literal_bits, lmd_bits, k;
+    vmax_bits_out bits;
+    uint8_t *p;
+    if (!w->literals && !w->matches) return 1;
+    if (!l_symbol[VMAX_L_MAX]) {
+        for (i = 0; i <= VMAX_M_MAX; ++i) {
+            if (i <= VMAX_L_MAX) l_symbol[i] = (uint8_t)vmax_lm_symbol(vmax_l_base_value, (uint32_t)i);
+            m_symbol[i] = (uint8_t)vmax_lm_symbol(vmax_m_base_value, (uint32_t)i);
+        }
+    }
+    memset(w->lit + n, 0, padded - n);
+    memset(l_counts, 0, sizeof l_counts);
+    memset(m_counts, 0, sizeof m_counts);
+    memset(d_counts, 0, sizeof d_counts);
+    memset(literal_counts, 0, sizeof literal_counts);
+    for (i = 0; i < w->matches; ++i) {
+        raw += w->l[i] + w->m[i];
+        if (w->d[i] == previous) w->d[i] = 0;
+        else previous = w->d[i];
+        ++l_counts[l_symbol[w->l[i]]];
+        ++m_counts[m_symbol[w->m[i]]];
+        ++d_counts[vmax_d_symbol(w->d[i])];
+    }
+    for (i = 0; i < padded; ++i) ++literal_counts[w->lit[i]];
+    vmax_normalize(64, l_counts, 20, l_freq);
+    vmax_normalize(64, m_counts, 20, m_freq);
+    vmax_normalize(256, d_counts, 64, d_freq);
+    vmax_normalize(1024, literal_counts, 256, literal_freq);
+    if (!vmax_reserve(w->out, 32 + 720 + padded * 10 / 8 + 16 + w->matches * 8 + 24)) return 0;
+    at = w->out->n;
+    p = w->out->p + at + 32;
+    for (i = 0; i < 360; ++i) {
+        int nbits;
+        uint32_t value;
+        vmax_freq_bits(i < 20 ? l_freq[i] : i < 40 ? m_freq[i - 20] : i < 104 ? d_freq[i - 40] : literal_freq[i - 104],
+                       &nbits, &value);
+        accum |= (uint64_t)value << count;
+        for (count += nbits; count >= 8; count -= 8, accum >>= 8) *p++ = (uint8_t)accum;
+    }
+    if (count) *p++ = (uint8_t)accum;
+    table = (size_t)(p - (w->out->p + at + 32));
+    vmax_fse_encoder(64, l_freq, 20, l_code);
+    vmax_fse_encoder(64, m_freq, 20, m_code);
+    vmax_fse_encoder(256, d_freq, 64, d_code);
+    vmax_fse_encoder(1024, literal_freq, 256, literal_code);
+    bits.p = p;
+    bits.accum = 0;
+    bits.count = 0;
+    literal_at = (size_t)(p - w->out->p);
+    for (i = padded; i >= 4; i -= 4) {
+        for (k = 3; k >= 0; --k) states[k] = vmax_bits_encode(&bits, states[k], &literal_code[w->lit[i - 4 + (size_t)k]]);
+        vmax_bits_flush(&bits);
+    }
+    literal_bits = vmax_bits_finish(&bits);
+    lmd_at = (size_t)(bits.p - w->out->p);
+    memset(bits.p, 0, 8);
+    bits.p += 8;
+    bits.count = 0;
+    for (i = w->matches; i-- > 0;) {
+        int s = vmax_d_symbol(w->d[i]);
+        vmax_bits_push(&bits, vmax_d_extra_bits[s], w->d[i] - (uint32_t)vmax_d_base_value[s]);
+        d_state = vmax_bits_encode(&bits, d_state, &d_code[s]);
+        s = m_symbol[w->m[i]];
+        vmax_bits_push(&bits, vmax_m_extra_bits[s], w->m[i] - (uint32_t)vmax_m_base_value[s]);
+        m_state = vmax_bits_encode(&bits, m_state, &m_code[s]);
+        s = l_symbol[w->l[i]];
+        vmax_bits_push(&bits, vmax_l_extra_bits[s], w->l[i] - (uint32_t)vmax_l_base_value[s]);
+        l_state = vmax_bits_encode(&bits, l_state, &l_code[s]);
+        vmax_bits_flush(&bits);
+    }
+    lmd_bits = vmax_bits_finish(&bits);
+    v0 = (uint64_t)padded | (uint64_t)(lmd_at - literal_at) << 20 | (uint64_t)w->matches << 40 |
+         (uint64_t)(7 + literal_bits) << 60;
+    v1 = (uint64_t)states[0] | (uint64_t)states[1] << 10 | (uint64_t)states[2] << 20 | (uint64_t)states[3] << 30 |
+         (uint64_t)((size_t)(bits.p - w->out->p) - lmd_at) << 40 | (uint64_t)(7 + lmd_bits) << 60;
+    v2 = (uint64_t)(32 + table) | (uint64_t)l_state << 32 | (uint64_t)m_state << 42 | (uint64_t)d_state << 52;
+    p = w->out->p + at;
+    memcpy(p, "bvx2", 4);
+    for (i = 0; i < 4; ++i) p[4 + i] = (uint8_t)(raw >> (8 * i));
+    for (i = 0; i < 8; ++i) {
+        p[8 + i] = (uint8_t)(v0 >> (8 * i));
+        p[16 + i] = (uint8_t)(v1 >> (8 * i));
+        p[24 + i] = (uint8_t)(v2 >> (8 * i));
+    }
+    w->out->n = (size_t)(bits.p - w->out->p);
+    w->matches = w->literals = 0;
+    return 1;
+}
+
+static int vmax_lzfse_backend(vmax_lzfse_writer *w, size_t pos, size_t ref, size_t length) {
+    if (vmax_push_match(w, pos, ref, length)) return 1;
+    return vmax_lzfse_write_block(w) && vmax_push_match(w, pos, ref, length);
+}
+
+/* _lzfse_passes: with stream, as compression_stream holds 768 KiB of input, a pass that more input follows stops 400
+ * bytes before the end of what it holds, keeps the 256 KiB before that point and refills. */
+static int vmax_lzfse_stream(vmax_lzfse_writer *w, size_t end, int stream) {
+    const uint8_t *src = w->src;
+    size_t pos = 0, k, origin = 0, fill = stream && end > (size_t)3 << 18 ? (size_t)3 << 18 : end, stop;
+    for (k = 0; k < 4 << 14; ++k) {
+        w->positions[k] = -4 * VMAX_D_MAX;
+        w->values[k] = 0;
+    }
+    for (;;) {
+    for (stop = fill < end ? fill - 400 : end - 8; pos < stop; ++pos) {
+        uint32_t x = vmax_le32(src + pos);
+        int32_t *P = w->positions + 4 * (size_t)((uint32_t)(x * UINT32_C(2654435761)) >> 18);
+        uint32_t *V = w->values + (P - w->positions);
+        if (pos >= w->literal) {
+            size_t best = 0, best_ref = 0;
+            for (k = 0; k < 4; ++k) {
+                size_t length;
+                if (V[k] != x || (int64_t)P[k] + VMAX_D_MAX < (int64_t)pos) continue;
+                length = vmax_match_length(src + P[k], src + pos, 4, fill - pos - 8);
+                if (length > best) best = length, best_ref = (size_t)P[k];
+            }
+            if (!best) {
+                if (pos - w->literal > 3 * VMAX_L_MAX) {
+                    if (w->pend_len) {
+                        if (!vmax_lzfse_backend(w, w->pend_pos, w->pend_ref, w->pend_len)) return 0;
+                        w->pend_len = 0;
+                    } else if (!vmax_lzfse_backend(w, w->literal + VMAX_L_MAX, w->literal + VMAX_L_MAX - 1, 0))
+                        return 0;
+                }
+            } else {
+                size_t start = pos, ref = best_ref, length;
+                if (best > VMAX_MAX_MATCH) best = VMAX_MAX_MATCH;
+                while (start > w->literal && ref > origin && src[ref - 1] == src[start - 1]) --start, --ref;
+                length = best + pos - start;
+                if (length >= 40) {
+                    if (!vmax_lzfse_backend(w, start, ref, length)) return 0;
+                    w->pend_len = 0;
+                } else if (!w->pend_len) {
+                    w->pend_pos = start, w->pend_ref = ref, w->pend_len = length;
+                } else if (w->pend_pos + w->pend_len <= start) {
+                    if (!vmax_lzfse_backend(w, w->pend_pos, w->pend_ref, w->pend_len)) return 0;
+                    w->pend_pos = start, w->pend_ref = ref, w->pend_len = length;
+                } else {
+                    if (length > w->pend_len ? !vmax_lzfse_backend(w, start, ref, length)
+                                             : !vmax_lzfse_backend(w, w->pend_pos, w->pend_ref, w->pend_len))
+                        return 0;
+                    w->pend_len = 0;
+                }
+            }
+        }
+        P[3] = P[2], P[2] = P[1], P[1] = P[0], P[0] = (int32_t)pos;
+        V[3] = V[2], V[2] = V[1], V[1] = V[0], V[0] = x;
+    }
+    if (fill == end) break;
+    origin = fill - 400 - ((size_t)1 << 18);
+    fill = end - origin > (size_t)3 << 18 ? origin + ((size_t)3 << 18) : end;
+    }
+    if (w->pend_len && !vmax_lzfse_backend(w, w->pend_pos, w->pend_ref, w->pend_len)) return 0;
+    if (end > w->literal && !vmax_lzfse_backend(w, end, end - 1, 0)) return 0;
+    return vmax_lzfse_write_block(w) && vmax_put(w->out, "bvx$", 4);
+}
+
+/* _lzvn_match: a candidate match, extended forward 4 bytes at a time and back over equal bytes. */
+typedef struct { size_t m, m_end, M, D; long K; } vmax_lzvn_match;
+
+static int vmax_lzvn_candidate(const uint8_t *src, size_t end, size_t l_begin, size_t m0, size_t m, unsigned n,
+                               vmax_lzvn_match *c) {
+    size_t D, m_end;
+    if (n < 3 || m0 >= m || m - m0 > 0xffff) return 0;
+    D = m - m0;
+    m_end = m + n;
+    while (n == 4 && m_end + 4 < end) {
+        n = vmax_same4(src, m_end, m_end - D);
+        m_end += n;
+    }
+    while (m0 > 0 && m > l_begin && src[m - 1] == src[m0 - 1]) --m0, --m;
+    c->m = m;
+    c->m_end = m_end;
+    c->M = m_end - m;
+    c->D = D;
+    c->K = (long)c->M - (D < 0x600 ? 2 : 3);
+    return 1;
+}
+
+static int vmax_lzvn_better(const vmax_lzvn_match *best, int have, const vmax_lzvn_match *c) {
+    return !have || c->K > best->K || (c->K == best->K && c->m_end > best->m_end + 1);
+}
+
+static void vmax_lzvn_put(vmax_buf *out, int *ok, const void *p, size_t n) {
+    if (*ok) *ok = vmax_put(out, p, n);
+}
+
+static void vmax_lzvn_literals(vmax_buf *out, int *ok, const uint8_t *src, size_t p, size_t L) {
+    uint8_t op[2];
+    while (L > 15) {
+        size_t x = L < 271 ? L : 271;
+        op[0] = 0xe0;
+        op[1] = (uint8_t)(x - 16);
+        vmax_lzvn_put(out, ok, op, 2);
+        vmax_lzvn_put(out, ok, src + p, x);
+        p += x;
+        L -= x;
+    }
+    if (L) {
+        op[0] = (uint8_t)(0xe0 + L);
+        vmax_lzvn_put(out, ok, op, 1);
+        vmax_lzvn_put(out, ok, src + p, L);
+    }
+}
+
+static void vmax_lzvn_emit(vmax_buf *out, int *ok, const uint8_t *src, size_t p, size_t L, size_t M, size_t D,
+                           size_t previous) {
+    uint8_t op[3];
+    size_t x;
+    while (L > 15) {
+        x = L < 271 ? L : 271;
+        op[0] = 0xe0;
+        op[1] = (uint8_t)(x - 16);
+        vmax_lzvn_put(out, ok, op, 2);
+        vmax_lzvn_put(out, ok, src + p, x);
+        p += x;
+        L -= x;
+    }
+    if (L > 3) {
+        op[0] = (uint8_t)(0xe0 + L);
+        vmax_lzvn_put(out, ok, op, 1);
+        vmax_lzvn_put(out, ok, src + p, L);
+        p += L;
+        L = 0;
+    }
+    x = M < 10 - 2 * L ? M : 10 - 2 * L;
+    M -= x;
+    x -= 3;
+    if (D == previous) {
+        op[0] = (uint8_t)(L == 0 ? 0xf0 + x + 3 : (L << 6) + (x << 3) + 6);
+        vmax_lzvn_put(out, ok, op, 1);
+    } else if (D < 1536) {
+        op[0] = (uint8_t)((D >> 8) + (L << 6) + (x << 3));
+        op[1] = (uint8_t)(D & 255);
+        vmax_lzvn_put(out, ok, op, 2);
+    } else if (D >= 1 << 14 || M == 0 || x + 3 + M > 34) {
+        op[0] = (uint8_t)((L << 6) + (x << 3) + 7);
+        op[1] = (uint8_t)(D & 255);
+        op[2] = (uint8_t)(D >> 8);
+        vmax_lzvn_put(out, ok, op, 3);
+    } else {
+        size_t word;
+        x += M;
+        M = 0;
+        word = D << 2 | (x & 3);
+        op[0] = (uint8_t)(0xa0 + (x >> 2) + (L << 3));
+        op[1] = (uint8_t)(word & 255);
+        op[2] = (uint8_t)(word >> 8);
+        vmax_lzvn_put(out, ok, op, 3);
+    }
+    vmax_lzvn_put(out, ok, src + p, L);
+    while (M > 15) {
+        x = M < 271 ? M : 271;
+        op[0] = 0xf0;
+        op[1] = (uint8_t)(x - 16);
+        vmax_lzvn_put(out, ok, op, 2);
+        M -= x;
+    }
+    if (M) {
+        op[0] = (uint8_t)(0xf0 + M);
+        vmax_lzvn_put(out, ok, op, 1);
+    }
+}
+
+/* _lzvn_encode */
+static int vmax_lzvn_encode(const uint8_t *src, size_t end, vmax_buf *out) {
+    size_t literal = 0, previous = 0, cur, k;
+    vmax_lzvn_match pending, incoming, c;
+    int have_pending = 0, ok = 1;
+    memset(&pending, 0, sizeof pending);
+    memset(&incoming, 0, sizeof incoming);
+    if (end >= 8) {
+        int32_t *indices = (int32_t *)malloc((4 << 16) * sizeof *indices);
+        uint32_t *values = (uint32_t *)malloc((4 << 16) * sizeof *values), v = vmax_le32(src);
+        if (!indices || !values) {
+            free(indices);
+            free(values);
+            return 0;
+        }
+        for (k = 0; k < 4 << 16; ++k) {
+            indices[k] = 0;
+            values[k] = v;
+        }
+        for (cur = 0; cur + 8 < end && ok; ++cur) {
+            uint32_t vi = vmax_le32(src + cur);
+            size_t h = 4 * (size_t)((((vi & 0xffffff) * UINT32_C(4161)) >> 10) & 0xffff);
+            int32_t *E = indices + h;
+            uint32_t *V = values + h;
+            if (cur >= literal) {
+                int have = 0;
+                for (k = 0; k < 4; ++k) {
+                    uint32_t diff = V[k] ^ vi;
+                    unsigned n = diff ? (unsigned)vmax_ctz64(diff) >> 3 : 4;
+                    if (vmax_lzvn_candidate(src, end, literal, (size_t)E[k], cur, n, &c) &&
+                        vmax_lzvn_better(&incoming, have, &c))
+                        incoming = c, have = 1;
+                }
+                if (previous && vmax_lzvn_candidate(src, end, literal, cur - previous, cur,
+                                                    vmax_same4(src, cur, cur - previous), &c)) {
+                    c.K = (long)c.M - 1;
+                    if (vmax_lzvn_better(&incoming, have, &c)) incoming = c, have = 1;
+                }
+                if (!have) {
+                    if (cur - literal >= 400) {
+                        if (have_pending) {
+                            vmax_lzvn_emit(out, &ok, src, literal, pending.m - literal, pending.M, pending.D, previous);
+                            previous = pending.D;
+                            literal = pending.m_end;
+                            have_pending = 0;
+                        } else {
+                            vmax_lzvn_literals(out, &ok, src, literal, 271);
+                            literal += 271;
+                        }
+                    }
+                } else if (!have_pending) {
+                    pending = incoming;
+                    have_pending = 1;
+                } else if (pending.m_end <= incoming.m) {
+                    vmax_lzvn_emit(out, &ok, src, literal, pending.m - literal, pending.M, pending.D, previous);
+                    previous = pending.D;
+                    literal = pending.m_end;
+                    pending = incoming;
+                } else {
+                    if (incoming.K > pending.K) pending = incoming;
+                    vmax_lzvn_emit(out, &ok, src, literal, pending.m - literal, pending.M, pending.D, previous);
+                    previous = pending.D;
+                    literal = pending.m_end;
+                    have_pending = 0;
+                }
+            }
+            E[3] = E[2], E[2] = E[1], E[1] = E[0], E[0] = (int32_t)cur;
+            V[3] = V[2], V[2] = V[1], V[1] = V[0], V[0] = vi;
+        }
+        free(indices);
+        free(values);
+    }
+    vmax_lzvn_literals(out, &ok, src, literal, end - literal);
+    vmax_lzvn_put(out, &ok, "\x06\0\0\0\0\0\0\0", 8);
+    return ok;
+}
+
+static void vmax_put_le32_at(uint8_t *p, uint32_t v) {
+    unsigned i;
+    for (i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* lzfse_encode: Apple's compression_encode_buffer output, appended to out. */
+/* stream: as compression_stream encodes, which differs from compression_encode_buffer past 768 KiB. */
+static const char *vmax_lzfse_encode(const uint8_t *src, size_t n, vmax_buf *out, int stream) {
+    size_t start = out->n;
+    uint8_t head[12];
+    if (n > VMAX_LIMIT) return "record exceeds 1 GiB";
+    if (n >= 4096) {
+        vmax_lzfse_writer *w = (vmax_lzfse_writer *)malloc(sizeof *w);
+        int ok;
+        if (!w) return vmax_out_of_memory;
+        w->src = src;
+        w->out = out;
+        w->literal = w->pend_pos = w->pend_ref = w->pend_len = w->matches = w->literals = 0;
+        ok = vmax_lzfse_stream(w, n, stream);
+        free(w);
+        return ok ? NULL : vmax_out_of_memory;
+    }
+    if (n >= 8) {
+        if (!vmax_put(out, "bvxn\0\0\0\0\0\0\0\0", 12) || !vmax_lzvn_encode(src, n, out)) return vmax_out_of_memory;
+        if (out->n - start - 12 < n) {
+            vmax_put_le32_at(out->p + start + 4, (uint32_t)n);
+            vmax_put_le32_at(out->p + start + 8, (uint32_t)(out->n - start - 12));
+            return vmax_put(out, "bvx$", 4) ? NULL : vmax_out_of_memory;
+        }
+        out->n = start;
+    }
+    memcpy(head, "bvx-", 4);
+    vmax_put_le32_at(head + 4, (uint32_t)n);
+    return vmax_put(out, head, 8) && vmax_put(out, src, n) && vmax_put(out, "bvx$", 4) ? NULL : vmax_out_of_memory;
+}
+
+static int vmax_lz4_count(vmax_buf *out, size_t rest) {
+    uint8_t ff[64];
+    memset(ff, 255, sizeof ff);
+    for (; rest >= 255 * sizeof ff; rest -= 255 * sizeof ff)
+        if (!vmax_put(out, ff, sizeof ff)) return 0;
+    if (rest >= 255 && !vmax_put(out, ff, rest / 255)) return 0;
+    return vmax_putc(out, (int)(rest % 255));
+}
+
+static int vmax_lz4_sequence(vmax_buf *out, const uint8_t *src, size_t start, size_t stop, size_t offset, size_t match) {
+    size_t literal = stop - start;
+    unsigned token_l = literal < 15 ? (unsigned)literal : 15, token_m = !offset ? 0 : match - 4 < 15 ? (unsigned)(match - 4) : 15;
+    uint8_t off[2];
+    if (!vmax_putc(out, (int)(token_l << 4 | token_m)) || (literal >= 15 && !vmax_lz4_count(out, literal - 15)) ||
+        !vmax_put(out, src + start, literal))
+        return 0;
+    if (!offset) return 1;
+    off[0] = (uint8_t)(offset & 255);
+    off[1] = (uint8_t)(offset >> 8);
+    return vmax_put(out, off, 2) && (match - 4 < 15 || vmax_lz4_count(out, match - 4 - 15));
+}
+
+/* lz4_encode: the greedy LZ4 block encoder every writer here shares, appended to out. */
+static const char *vmax_lz4_encode(const uint8_t *src, size_t n, vmax_buf *out) {
+    int32_t table[4096];
+    size_t anchor = 0, i = 0, k;
+    if (n > VMAX_LIMIT) return "record exceeds 1 GiB";
+    for (k = 0; k < 4096; ++k) table[k] = -1;
+    while (i + 13 <= n) {
+        uint32_t v = vmax_le32(src + i);
+        size_t h = (uint32_t)(v * UINT32_C(2654435761)) >> 20;
+        int32_t c = table[h];
+        table[h] = (int32_t)i;
+        if (c >= 0 && i - (size_t)c <= 65535 && vmax_le32(src + c) == v) {
+            size_t m = 4;
+            while (i + m + 5 < n && src[(size_t)c + m] == src[i + m]) ++m;
+            if (!vmax_lz4_sequence(out, src, anchor, i, i - (size_t)c, m)) return vmax_out_of_memory;
+            i += m;
+            anchor = i;
+        } else ++i;
+    }
+    return vmax_lz4_sequence(out, src, anchor, n, 0, 0) ? NULL : vmax_out_of_memory;
+}
+
+/* Compact files */
+
+/* _Record: stored holds the compressed payload from malloc once sealed with a codec. */
+typedef struct { unsigned type, codec, stream; const uint8_t *payload; size_t n; vmax_buf stored; } vmax_wrec;
+
+/* _sealed */
+static const char *vmax_seal(vmax_wrec *r) {
+    const char *error;
+    if (r->stored.p || !r->codec) return NULL;
+    if (!r->n) {
+        r->codec = VMAX_RAW;
+        return NULL;
+    }
+    if ((error = r->codec == VMAX_LZ4 ? vmax_lz4_encode(r->payload, r->n, &r->stored)
+                                      : vmax_lzfse_encode(r->payload, r->n, &r->stored, r->stream))) {
+        free(r->stored.p);
+        r->stored.p = NULL;
+        return error;
+    }
+    if (r->stored.n >= r->n) {
+        free(r->stored.p);
+        memset(&r->stored, 0, sizeof r->stored);
+        r->codec = VMAX_RAW;
+    }
+    return NULL;
+}
+
+/* The file being written: a small batch keeps its sealed runs for the end, a streamed file frames each run at once. */
+typedef struct {
+    vmax_buf *out;
+    unsigned kind;
+    int streamed, stream;
+    size_t limit;
+    uint64_t inflated;
+    vmax_wrec runs[8];
+    size_t run_count;
+} vmax_run_sink;
+
+/* _append: seals and frames the record, then frees its compressed bytes. */
+static const char *vmax_frame(vmax_run_sink *sink, vmax_wrec *r, int more) {
+    vmax_buf *out = sink->out;
+    vmax_record rec;
+    const char *error;
+    size_t need;
+    if (sink->stream && r->n <= sink->limit) r->stream = 1;
+    if ((error = vmax_seal(r))) return error;
+    if (r->codec && (sink->inflated += r->n) > VMAX_LIMIT) error = "records inflate past 1 GiB";
+    rec.kind = sink->kind;
+    rec.type = r->type;
+    rec.codec = r->codec;
+    rec.more = more != 0;
+    rec.decoded_size = (uint32_t)(r->n > VMAX_LIMIT ? VMAX_LIMIT + 1 : r->n);
+    rec.stored = r->codec ? r->stored.p : r->payload;
+    rec.size = r->codec ? r->stored.n : r->n;
+    need = error ? 0 : vmax_write_record(NULL, 0, &rec);
+    if (error) {
+    } else if (!need) error = "record exceeds 1 GiB";
+    else if (!vmax_reserve(out, need)) error = vmax_out_of_memory;
+    else out->n += vmax_write_record(out->p + out->n, need, &rec);
+    free(r->stored.p);
+    memset(&r->stored, 0, sizeof r->stored);
+    return error;
+}
+
+static int vmax_put_zigzag(vmax_buf *b, int64_t v) {
+    uint64_t u = (uint64_t)v << 1 ^ (0 - (uint64_t)(v < 0));
+    uint8_t p[10];
+    size_t n = 0;
+    for (; u >= 128; u >>= 7) p[n++] = (uint8_t)(u | 128);
+    p[n++] = (uint8_t)u;
+    return vmax_put(b, p, n);
+}
+
+/* _write_stats */
+static int vmax_put_stats(vmax_buf *b, const vmax_stats *t) {
+    const int64_t *vectors[6];
+    unsigned flags = 0, n = 4, i, k;
+    int ok;
+    uint8_t f[2];
+    vectors[0] = t->min, vectors[1] = t->max, vectors[2] = t->selected_min, vectors[3] = t->selected_max;
+    if (vmax_vec_ne(t->extent_min, t->min)) flags |= 1, vectors[n++] = t->extent_min;
+    if (vmax_vec_ne(t->extent_max, t->max)) flags |= 2, vectors[n++] = t->extent_max;
+    flags |= (t->has_region ? 4u : 0) | (t->has_position_sum ? 8u : 0) | (t->has_extent_count ? 16u : 0) |
+             (t->has_selected_position_sum ? 32u : 0) | (t->has_region && t->flat ? 64u : 0);
+    for (i = 0; i < n; ++i)
+        if (vectors[i][0] != (vectors[i][3] & 4681) || vectors[i][1] != (vectors[i][3] & 9362) ||
+            vectors[i][2] != (vectors[i][3] & 18724))
+            flags |= 1u << (8 + i);
+    f[0] = (uint8_t)flags;
+    f[1] = (uint8_t)(flags >> 8);
+    ok = vmax_put(b, f, 2) && vmax_put_zigzag(b, t->count) && vmax_put_zigzag(b, t->selected_count) &&
+         vmax_put_zigzag(b, t->extent_order);
+    for (i = 0; i < n && ok; ++i) {
+        ok = vmax_put_zigzag(b, vectors[i][3]);
+        if (flags & (1u << (8 + i)))
+            for (k = 0; k < 3 && ok; ++k) ok = vmax_put_zigzag(b, vectors[i][k]);
+    }
+    for (k = 0; k < 3 && ok && t->has_region; ++k)
+        ok = vmax_put_zigzag(b, t->region_min[k]) && vmax_put_zigzag(b, t->region_max[k]);
+    for (k = 0; k < 3 && ok && t->has_position_sum; ++k) ok = vmax_put_zigzag(b, t->position_sum[k]);
+    if (ok && t->has_extent_count) ok = vmax_put_zigzag(b, t->extent_count);
+    for (k = 0; k < 3 && ok && t->has_selected_position_sum; ++k) ok = vmax_put_zigzag(b, t->selected_position_sum[k]);
+    return ok;
+}
+
+/* _packed_plane: count values every stride bytes from plane. */
+static int vmax_packed_plane(vmax_buf *b, const uint8_t *plane, size_t count, size_t stride) {
+    int16_t index[256];
+    uint8_t table[16];
+    unsigned entries = 0, bits, step;
+    size_t i, encoded;
+    memset(index, 0xff, sizeof index);
+    for (i = 0; i < count; ++i) {
+        uint8_t value = plane[i * stride];
+        if (index[value] >= 0) continue;
+        if (entries == 16) break;
+        index[value] = (int16_t)entries;
+        table[entries++] = value;
+    }
+    bits = entries <= 1 ? 0 : entries <= 2 ? 1 : entries <= 4 ? 2 : 4;
+    encoded = (count * bits + 7) / 8;
+    if (i < count || !entries || entries + encoded >= count) {
+        if (!vmax_putc(b, 0) || !vmax_reserve(b, count)) return 0;
+        for (i = 0; i < count; ++i) b->p[b->n + i] = plane[i * stride];
+        b->n += count;
+        return 1;
+    }
+    if (!vmax_putc(b, (int)entries) || !vmax_put(b, table, entries) || !vmax_reserve(b, encoded)) return 0;
+    if (bits) {
+        step = 8 / bits;
+        for (i = 0; i < count; i += step) {
+            unsigned byte = 0, j;
+            for (j = 0; j < step && i + j < count; ++j) byte |= (unsigned)index[plane[(i + j) * stride]] << (j * bits);
+            b->p[b->n++] = (uint8_t)byte;
+        }
+    }
+    return 1;
+}
+
+/* _pack: packed bytes in out (or nothing when packing does not help) and the sample count. */
+static int vmax_pack(const uint8_t *data, size_t count, vmax_buf *out, vmax_buf *planes, size_t *samples) {
+    size_t i, occupied = 0, bitmap = (count + 7) / 8;
+    out->n = 0;
+    planes->n = 0;
+    if (!vmax_reserve(planes, 2 * count)) return 0;
+    for (i = 0; i < count; ++i)
+        if (data[2 * i] | data[2 * i + 1]) ++occupied;
+    if (bitmap + 2 * occupied < 2 * count) {
+        uint8_t *layers = planes->p, *colours = planes->p + occupied;
+        size_t k = 0;
+        if (!vmax_reserve(out, bitmap)) return 0;
+        memset(out->p, 0, bitmap);
+        out->n = bitmap;
+        for (i = 0; i < count; ++i)
+            if (data[2 * i] | data[2 * i + 1]) {
+                out->p[i >> 3] |= (uint8_t)(1u << (i & 7));
+                layers[k] = data[2 * i];
+                colours[k++] = data[2 * i + 1];
+            }
+        if (!vmax_packed_plane(out, layers, occupied, 1) || !vmax_packed_plane(out, colours, occupied, 1)) return 0;
+        *samples = occupied;
+    } else {
+        if (!vmax_packed_plane(out, data, count, 2) || !vmax_packed_plane(out, data + 1, count, 2)) return 0;
+        *samples = count;
+    }
+    if (out->n >= 2 * count) out->n = 0;
+    return 1;
+}
+
+/* _pair_runs: 0 when the runs pass capacity. */
+static int vmax_pair_runs_write(const uint8_t *data, size_t count, size_t capacity, vmax_buf *out) {
+    size_t start = 0;
+    out->n = 0;
+    if (!vmax_reserve(out, capacity)) return -1;
+    while (start < count) {
+        uint8_t a = data[2 * start], b = data[2 * start + 1];
+        size_t stop = start + 1, token;
+        while (stop < count && data[2 * stop] == a && data[2 * stop + 1] == b) ++stop;
+        token = 2 * (stop - start - 1) + ((a | b) ? 1 : 0);
+        do {
+            if (out->n == capacity) return 0;
+            out->p[out->n++] = (uint8_t)((token & 127) | (token >= 128 ? 128 : 0));
+            token >>= 7;
+        } while (token);
+        if (a | b) {
+            if (capacity - out->n < 2) return 0;
+            out->p[out->n++] = a;
+            out->p[out->n++] = b;
+        }
+        start = stop;
+    }
+    return 1;
+}
+
+typedef struct { const uint8_t *data; size_t n; uint32_t mode, occupied, offset, length, crc; } vmax_piece;
+
+static const char *vmax_emit_run(vmax_run_sink *sink, const uint8_t *data, size_t n, vmax_wrec *sealed) {
+    vmax_wrec r;
+    const char *error;
+    memset(&r, 0, sizeof r);
+    if (sealed) r = *sealed, memset(sealed, 0, sizeof *sealed);
+    r.type = VMAX_SDAT;
+    if (!sealed || !r.stored.p) r.codec = n < 256 ? VMAX_LZ4 : VMAX_LZFSE;
+    r.payload = data;
+    r.n = n;
+    if (sink->streamed) return vmax_frame(sink, &r, 1);
+    if ((error = vmax_seal(&r))) return error;
+    if (r.codec == VMAX_RAW) {
+        uint8_t *copy = (uint8_t *)malloc(n ? n : 1);
+        if (!copy) return vmax_out_of_memory;
+        if (n) memcpy(copy, data, n);
+        r.stored.p = copy;
+        r.stored.n = n;
+        r.payload = copy;
+    }
+    sink->runs[sink->run_count++] = r;
+    return NULL;
+}
+
+static size_t vmax_wrec_size(const vmax_wrec *r) { return r->codec ? r->stored.n : r->n; }
+
+/* _representation: the bytes in out and the descriptor mode; *sealed is set for the only snapshot of a file. */
+static const char *vmax_representation(const uint8_t *data, size_t count, int small_batch, int single, vmax_buf *packed,
+                                       vmax_buf *runs, vmax_buf *planes, const uint8_t **bytes, size_t *n,
+                                       uint32_t *mode, size_t *occupied, vmax_wrec *sealed) {
+    size_t samples, size;
+    const char *error;
+    int r;
+    if (!vmax_pack(data, count, packed, planes, &samples)) return vmax_out_of_memory;
+    size = packed->n ? packed->n : 2 * count;
+    if (!packed->n) *bytes = data, *n = 2 * count, *mode = 4, *occupied = count;
+    else *bytes = packed->p, *n = packed->n, *mode = samples == count ? 1 : 2, *occupied = samples;
+    if (!small_batch || size < 64 || (single && size > 8192)) return NULL;
+    if ((r = vmax_pair_runs_write(data, count, size + size / 4 < 8192 ? size + size / 4 : 8192, runs)) < 0)
+        return vmax_out_of_memory;
+    if (!r) return NULL;
+    if (single) {
+        vmax_wrec primary, alternate;
+        memset(&primary, 0, sizeof primary);
+        memset(&alternate, 0, sizeof alternate);
+        primary.type = alternate.type = VMAX_SDAT;
+        primary.payload = *bytes;
+        primary.n = *n;
+        primary.codec = *n < 256 ? VMAX_LZ4 : VMAX_LZFSE;
+        alternate.payload = runs->p;
+        alternate.n = runs->n;
+        alternate.codec = runs->n < 256 ? VMAX_LZ4 : VMAX_LZFSE;
+        if ((error = vmax_seal(&primary)) || (error = vmax_seal(&alternate))) {
+            free(primary.stored.p);
+            free(alternate.stored.p);
+            return error;
+        }
+        if (vmax_wrec_size(&primary) <= vmax_wrec_size(&alternate)) {
+            free(alternate.stored.p);
+            *sealed = primary;
+            return NULL;
+        }
+        free(primary.stored.p);
+        *sealed = alternate;
+    }
+    *bytes = runs->p;
+    *n = runs->n;
+    *mode = 5;
+    *occupied = count;
+    return NULL;
+}
+
+static int vmax_put_le(vmax_buf *b, uint64_t v, unsigned n) {
+    uint8_t p[8];
+    unsigned i;
+    for (i = 0; i < n; ++i) p[i] = (uint8_t)(v >> (8 * i));
+    return vmax_put(b, p, n);
+}
+
+static int vmax_has_masks(const vmax_snapshot *s) { return s->mask[0] != VMAX_MASK_ABSENT || s->mask[1] != VMAX_MASK_ABSENT; }
+
+/* _mask_record's payload */
+static int vmax_mask_payload(const vmax_snapshot *s, size_t count, vmax_buf *out) {
+    const vmax_snapshot *previous = NULL;
+    size_t i, j;
+    for (i = 0; i < count; ++i) {
+        unsigned modes[2], k;
+        for (k = 0; k < 2; ++k) {
+            int state = vmax_has_masks(&s[i]) ? s[i].mask[k] : VMAX_MASK_ABSENT;
+            modes[k] = state == VMAX_MASK_ABSENT ? 0 : state == VMAX_MASK_EMPTY ? 1
+                       : previous && previous->mask[k] == VMAX_MASK_PRESENT &&
+                               !memcmp(previous->mask_bytes[k], s[i].mask_bytes[k], 256) ? 2 : 3;
+        }
+        if (!vmax_putc(out, (int)(modes[0] | modes[1] << 2))) return 0;
+        for (k = 0; k < 2; ++k) {
+            const uint8_t *m = s[i].mask_bytes[k];
+            size_t nonzero = 0;
+            if (modes[k] != 3) continue;
+            for (j = 0; j < 256; ++j) nonzero += m[j] != 0;
+            if (nonzero >= 128) {
+                if (!vmax_putc(out, 255) || !vmax_put(out, m, 256)) return 0;
+                continue;
+            }
+            if (!vmax_putc(out, (int)nonzero)) return 0;
+            for (j = 0; j < 256; ++j)
+                if (m[j] && (!vmax_putc(out, (int)j) || !vmax_putc(out, m[j]))) return 0;
+        }
+        previous = vmax_has_masks(&s[i]) ? &s[i] : NULL;
+    }
+    return 1;
+}
+
+static const char *vmax_check_snapshot(const vmax_snapshot *s) {
+    vmax_reader r;
+    vmax_arena a = {0, 0};
+    const char *error;
+    unsigned k;
+    if (s->session < INT32_MIN || s->session > INT32_MAX || s->chunk < 0 || s->chunk >= 4096 || s->type < 0 ||
+        s->type >= 256)
+        return "snapshot identifier out of range";
+    if (s->voxels == VMAX_VOXELS_SPAN && s->count) {
+        if (!s->bytes || s->first >= VMAX_CHUNK_VOXELS || s->count > VMAX_CHUNK_VOXELS - s->first)
+            return "snapshot voxels outside the chunk";
+    } else if (s->voxels == VMAX_VOXELS_EMPTY || s->voxels == VMAX_VOXELS_SPAN) {
+        if (s->first > VMAX_CHUNK_VOXELS) return "empty snapshot offset outside the chunk";
+    } else if (s->voxels != VMAX_VOXELS_ABSENT) return "unknown snapshot voxel state";
+    for (k = 0; k < 2; ++k)
+        if (s->mask[k] < VMAX_MASK_ABSENT || s->mask[k] > VMAX_MASK_PRESENT ||
+            (s->mask[k] == VMAX_MASK_PRESENT && !s->mask_bytes[k]))
+            return "invalid snapshot layer mask";
+    if (!s->extras) return NULL;
+    if (!s->extras_size || s->extras[0] >> 5 != 5) return "snapshot extension is not a CBOR map";
+    r.p = s->extras;
+    r.n = s->extras_size;
+    r.at = 0;
+    error = vmax_cbor_skip(&r, 1, &a);
+    vmax_arena_free(&a);
+    if (!error && r.at != r.n) error = "trailing snapshot extension bytes";
+    return error;
+}
+
+/* _encode_runs: the SIDX payload in index, the runs through sink; mask is set when a MASK record follows. */
+static const char *vmax_encode_runs(const vmax_snapshot *s, size_t count, size_t limit, vmax_run_sink *sink,
+                                    vmax_buf *index, int *mask) {
+    vmax_buf run = {0, 0, 0}, packed = {0, 0, 0}, runs = {0, 0, 0}, planes = {0, 0, 0};
+    vmax_piece *pieces = NULL;
+    uint32_t *slots = NULL;
+    size_t piece_count = 0, slot_mask = 0, i, voxel_size = 0, extras = 0;
+    uint64_t total = 0;
+    const vmax_piece *previous = NULL;
+    vmax_wrec single;
+    const char *error = NULL;
+    int small_batch;
+    memset(&single, 0, sizeof single);
+    *mask = 0;
+    if (count <= 8)
+        for (i = 0; i < count; ++i) voxel_size += s[i].voxels == VMAX_VOXELS_SPAN ? 2 * (size_t)s[i].count : 0;
+    small_batch = voxel_size >= 4096 && voxel_size <= 65536;
+    for (slot_mask = 15; slot_mask < 2 * count; slot_mask = 2 * slot_mask + 1) continue;
+    if (count > ((size_t)-1 / 2) / sizeof *pieces || !(pieces = (vmax_piece *)malloc((count ? count : 1) * sizeof *pieces)) ||
+        !(slots = (uint32_t *)calloc(slot_mask + 1, sizeof *slots)) || !vmax_put_le(index, count, 4))
+        error = vmax_out_of_memory;
+    if (!error && count > UINT32_MAX) error = "too many snapshots";
+    for (i = 0; i < count && !error; ++i) {
+        const vmax_snapshot *v = &s[i];
+        const vmax_piece *piece = NULL;
+        const uint8_t *data = v->bytes;
+        size_t n = 2 * (size_t)v->count;
+        if ((error = vmax_check_snapshot(v))) break;
+        if (!vmax_put_le(index, (uint64_t)(uint32_t)(int32_t)v->session, 4) || !vmax_put_le(index, (uint64_t)v->chunk, 2) ||
+            !vmax_put_le(index, (uint64_t)v->type, 1)) {
+            error = vmax_out_of_memory;
+            break;
+        }
+        extras += v->extras != NULL;
+        *mask |= vmax_has_masks(v);
+        if (v->voxels != VMAX_VOXELS_SPAN || !v->count) {
+            uint8_t d[19];
+            memset(d, 0, sizeof d);
+            if (v->voxels != VMAX_VOXELS_ABSENT) {
+                d[0] = 3;
+                d[1] = (uint8_t)v->first;
+                d[2] = (uint8_t)(v->first >> 8);
+            }
+            if (!vmax_put(index, d, sizeof d)) error = vmax_out_of_memory;
+            continue;
+        }
+        if (previous && previous->n == n && (previous->data == data || !memcmp(previous->data, data, n))) piece = previous;
+        else {
+            uint32_t crc = vmax_crc32c(data, n, 0);
+            size_t slot = crc & slot_mask;
+            for (; slots[slot]; slot = (slot + 1) & slot_mask) {
+                const vmax_piece *p = &pieces[slots[slot] - 1];
+                if (p->crc == crc && p->n == n && !memcmp(p->data, data, n)) {
+                    piece = p;
+                    break;
+                }
+            }
+            if (!piece) {
+                vmax_piece *p = &pieces[piece_count];
+                const uint8_t *bytes;
+                size_t length, occupied;
+                uint32_t mode;
+                if ((error = vmax_representation(data, v->count, small_batch, count == 1, &packed, &runs, &planes, &bytes,
+                                                 &length, &mode, &occupied, &single)))
+                    break;
+                if (run.n && run.n + length > limit) {
+                    if ((error = vmax_emit_run(sink, run.p, run.n, NULL))) break;
+                    run.n = 0;
+                }
+                if (total + length > UINT32_MAX) {
+                    error = "snapshot data exceeds 4 GiB";
+                    break;
+                }
+                if (!vmax_put(&run, bytes, length)) {
+                    error = vmax_out_of_memory;
+                    break;
+                }
+                p->data = data;
+                p->n = n;
+                p->mode = mode;
+                p->occupied = (uint32_t)occupied;
+                p->offset = (uint32_t)total;
+                p->length = (uint32_t)length;
+                p->crc = crc;
+                slots[slot] = (uint32_t)++piece_count;
+                total += length;
+                piece = p;
+            }
+        }
+        previous = piece;
+        if (!vmax_put_le(index, piece->mode, 1) || !vmax_put_le(index, v->first, 2) || !vmax_put_le(index, v->count, 2) ||
+            !vmax_put_le(index, piece->occupied, 2) || !vmax_put_le(index, piece->offset, 4) ||
+            !vmax_put_le(index, piece->length, 4) || !vmax_put_le(index, piece->crc, 4))
+            error = vmax_out_of_memory;
+    }
+    if (!error && run.n) error = vmax_emit_run(sink, run.p, run.n, single.stored.p ? &single : NULL);
+    for (i = 0; i < count && !error; ++i)
+        if (!vmax_put_stats(index, &s[i].stats)) error = vmax_out_of_memory;
+    if (!error && extras) {
+        if (!vmax_cbor_head(index, 5, extras)) error = vmax_out_of_memory;
+        for (i = 0; i < count && !error; ++i)
+            if (s[i].extras && (!vmax_cbor_head(index, 0, i) || !vmax_put(index, s[i].extras, s[i].extras_size)))
+                error = vmax_out_of_memory;
+    }
+    free(single.stored.p);
+    free(run.p);
+    free(packed.p);
+    free(runs.p);
+    free(planes.p);
+    free(pieces);
+    free(slots);
+    return error;
+}
+
+/* write_contents and write_history: metadata is NULL for a history. */
+static const char *vmax_write_compact(unsigned kind, const uint8_t *metadata, size_t metadata_size,
+                                      const vmax_snapshot *s, size_t count, vmax_buf *out) {
+    vmax_wrec meta, index, masks;
+    vmax_buf sidx = {0, 0, 0}, mask_bytes = {0, 0, 0};
+    vmax_run_sink sink;
+    const char *error = NULL;
+    size_t i, voxels = 0;
+    int mask = 0;
+    memset(&meta, 0, sizeof meta);
+    memset(&index, 0, sizeof index);
+    memset(&masks, 0, sizeof masks);
+    memset(&sink, 0, sizeof sink);
+    sink.out = out;
+    sink.kind = kind;
+    if (!vmax_put(out, "VXC\032", 4)) return vmax_out_of_memory;
+    if (metadata) {
+        meta.type = VMAX_META;
+        meta.payload = metadata;
+        meta.n = metadata_size;
+        if ((error = vmax_lzfse_encode(metadata, metadata_size, &meta.stored, 1))) goto done;
+        if (meta.stored.n && meta.stored.n <= metadata_size) meta.codec = VMAX_LZFSE;
+        else free(meta.stored.p), memset(&meta.stored, 0, sizeof meta.stored);
+        if (!count) {
+            error = vmax_frame(&sink, &meta, 0);
+            goto done;
+        }
+    } else if (!count) {
+        index.type = VMAX_NONE;
+        error = vmax_frame(&sink, &index, 0);
+        goto done;
+    }
+    sink.streamed = count > 8;
+    for (i = 0; i < count; ++i) voxels += s[i].voxels == VMAX_VOXELS_SPAN ? 2 * (size_t)s[i].count : 0;
+    if (metadata && (error = vmax_frame(&sink, &meta, 1))) goto done;
+    sink.limit = !sink.streamed || kind == VMAX_HISTORY || voxels >= (size_t)128 << 20 ? (size_t)1 << 20 : (size_t)64 << 10;
+    sink.stream = sink.streamed && metadata && metadata_size >= 4096;
+    if ((error = vmax_encode_runs(s, count, sink.limit, &sink, &sidx, &mask))) goto done;
+    index.type = VMAX_SIDX;
+    index.codec = VMAX_LZ4;
+    for (i = 0; i < count; ++i)
+        if (s[i].extras) index.codec = VMAX_LZFSE;
+    index.payload = sidx.p;
+    index.n = sidx.n;
+    if (mask) {
+        if (!vmax_mask_payload(s, count, &mask_bytes)) {
+            error = vmax_out_of_memory;
+            goto done;
+        }
+        masks.type = VMAX_MASK;
+        masks.codec = VMAX_LZ4;
+        masks.payload = mask_bytes.p;
+        masks.n = mask_bytes.n;
+    }
+    if (sink.streamed) {
+        if ((mask && (error = vmax_frame(&sink, &masks, 1))) || (error = vmax_frame(&sink, &index, 0))) goto done;
+    } else {
+        if ((error = vmax_frame(&sink, &index, sink.run_count || mask))) goto done;
+        for (i = 0; i < sink.run_count && !error; ++i) {
+            vmax_wrec *r = &sink.runs[i];
+            if (r->codec == VMAX_RAW) {
+                vmax_buf copy = r->stored;
+                memset(&r->stored, 0, sizeof r->stored);
+                error = vmax_frame(&sink, r, i + 1 < sink.run_count || mask);
+                free(copy.p);
+            } else error = vmax_frame(&sink, r, i + 1 < sink.run_count || mask);
+        }
+        if (!error && mask) error = vmax_frame(&sink, &masks, 0);
+    }
+done:
+    for (i = 0; i < sink.run_count; ++i) free(sink.runs[i].stored.p);
+    free(meta.stored.p);
+    free(sidx.p);
+    free(mask_bytes.p);
+    return error;
+}
+
+/* Binary property lists as swift-foundation's PropertyListEncoder writes them (plist_dumps) */
+
+/* A value type of the writer only: the snapshot entries of the object being written. */
+#define VMAX_SNAPSHOT_LIST 64
+
+typedef struct {
+    vmax_buf out;                  /* "bplist00", then every object in index order with 4-byte references */
+    uint32_t *at;                  /* where each object starts in out */
+    size_t count, at_cap;
+    uint32_t *slots, *hashes;      /* scalars shared by value: object index + 1, 0 when empty */
+    size_t slot_cap, shared;
+    const vmax_object *object;
+    vmax_arena scratch;            /* one snapshot entry at a time */
+} vmax_pw;
+
+static void vmax_arena_reset(vmax_arena *a) {
+    vmax_owned *o;
+    vmax_block *b;
+    for (o = a->owned; o; o = o->next) free(o->p);
+    a->owned = NULL;
+    if (!a->head) return;
+    for (b = a->head->h.next; b;) {
+        vmax_block *next = b->h.next;
+        free(b);
+        b = next;
+    }
+    a->head->h.next = NULL;
+    memset(a->head + 1, 0, a->head->h.used);
+    a->head->h.used = 0;
+}
+
+static int vmax_pw_add(vmax_pw *w, size_t start) {
+    if (start > VMAX_LIMIT) return 0;
+    if (w->count == w->at_cap) {
+        size_t cap = w->at_cap ? 2 * w->at_cap : 1024;
+        uint32_t *at = (uint32_t *)realloc(w->at, cap * sizeof *at);
+        if (!at) return 0;
+        w->at = at;
+        w->at_cap = cap;
+    }
+    w->at[w->count++] = (uint32_t)start;
+    return 1;
+}
+
+static int vmax_pw_int(vmax_buf *b, uint64_t u, int big) {
+    uint8_t p[17];
+    unsigned n, i;
+    if (big) {
+        memset(p, 0, 9);
+        p[0] = 0x14;
+        for (i = 0; i < 8; ++i) p[9 + i] = (uint8_t)(u >> (56 - 8 * i));
+        return vmax_put(b, p, 17);
+    }
+    n = u < 256 ? 1 : u < 65536 ? 2 : u < UINT64_C(4294967296) ? 4 : 8;
+    p[0] = (uint8_t)(n == 1 ? 0x10 : n == 2 ? 0x11 : n == 4 ? 0x12 : 0x13);
+    for (i = 0; i < n; ++i) p[1 + i] = (uint8_t)(u >> (8 * (n - 1 - i)));
+    return vmax_put(b, p, n + 1);
+}
+
+static int vmax_pw_length(vmax_buf *b, unsigned marker, size_t n) {
+    if (n < 15) return vmax_putc(b, (int)(marker | n));
+    return vmax_putc(b, (int)(marker | 15)) && vmax_pw_int(b, n, 0);
+}
+
+static uint32_t vmax_utf8_next(const uint8_t *s, size_t n, size_t *i) {
+    uint32_t c = s[(*i)++];
+    unsigned need = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+    if (c < 0x80) return c;
+    if (!need || n - *i < need) return 0xfffd;
+    for (c &= 0x3fu >> need; need--;) c = c << 6 | (s[(*i)++] & 63u);
+    return c;
+}
+
+static int vmax_pw_string(vmax_buf *b, const uint8_t *s, size_t n) {
+    size_t i, units = 0;
+    for (i = 0; i < n && s[i] < 0x80; ++i) continue;
+    if (i == n) return vmax_pw_length(b, 0x50, n) && vmax_put(b, s, n);
+    for (i = 0; i < n;) units += vmax_utf8_next(s, n, &i) >= 0x10000 ? 2 : 1;
+    if (!vmax_pw_length(b, 0x60, units) || !vmax_reserve(b, 2 * units)) return 0;
+    for (i = 0; i < n;) {
+        uint32_t c = vmax_utf8_next(s, n, &i);
+        uint8_t *p = b->p + b->n;
+        if (c >= 0x10000) {
+            uint32_t hi = 0xd800 + ((c - 0x10000) >> 10), lo = 0xdc00 + ((c - 0x10000) & 0x3ff);
+            p[0] = (uint8_t)(hi >> 8), p[1] = (uint8_t)hi, p[2] = (uint8_t)(lo >> 8), p[3] = (uint8_t)lo;
+            b->n += 4;
+        } else {
+            p[0] = (uint8_t)(c >> 8), p[1] = (uint8_t)c;
+            b->n += 2;
+        }
+    }
+    return 1;
+}
+
+static double vmax_pw_real(const uint8_t *p) {
+    if (p[0] == 0x22) {
+        uint32_t bits = (uint32_t)vmax_be(p + 1, 4);
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    return vmax_bits_double(vmax_be(p + 1, 8));
+}
+
+static int vmax_pw_grow(vmax_pw *w) {
+    size_t cap = w->slot_cap ? 2 * w->slot_cap : 4096, i;
+    uint32_t *slots = (uint32_t *)calloc(cap, sizeof *slots), *hashes = (uint32_t *)malloc(cap * sizeof *hashes);
+    if (!slots || !hashes) {
+        free(slots);
+        free(hashes);
+        return 0;
+    }
+    for (i = 0; i < w->slot_cap; ++i)
+        if (w->slots[i]) {
+            size_t slot = w->hashes[i] & (cap - 1);
+            while (slots[slot]) slot = (slot + 1) & (cap - 1);
+            slots[slot] = w->slots[i];
+            hashes[slot] = w->hashes[i];
+        }
+    free(w->slots);
+    free(w->hashes);
+    w->slots = slots;
+    w->hashes = hashes;
+    w->slot_cap = cap;
+    return 1;
+}
+
+/* The scalar written from start to the end of out becomes an object, unless an equal one exists: then out drops it.
+ * Booleans, integers, each real width, dates, strings and data are separate types; 0.0 equals -0.0; NaN equals nothing. */
+static const char *vmax_pw_share(vmax_pw *w, size_t start, uint32_t *index) {
+    const uint8_t *p = w->out.p + start;
+    size_t n = w->out.n - start, slot;
+    int real = p[0] == 0x22 || p[0] == 0x23 || p[0] == 0x33;
+    double d = real ? vmax_pw_real(p) : 0;
+    uint32_t h;
+    if (real && d != d) {
+        *index = (uint32_t)w->count;
+        return vmax_pw_add(w, start) ? NULL : vmax_out_of_memory;
+    }
+    if (real && d == 0) {
+        uint8_t zero[9];
+        memset(zero, 0, sizeof zero);
+        zero[0] = p[0];
+        h = vmax_crc32c(zero, n, 0);
+    } else h = vmax_crc32c(p, n, 0);
+    if (2 * (w->shared + 1) > w->slot_cap && !vmax_pw_grow(w)) return vmax_out_of_memory;
+    for (slot = h & (w->slot_cap - 1); w->slots[slot]; slot = (slot + 1) & (w->slot_cap - 1)) {
+        size_t i = w->slots[slot] - 1, end = i + 1 < w->count ? w->at[i + 1] : start;
+        const uint8_t *q = w->out.p + w->at[i];
+        if (w->hashes[slot] != h) continue;
+        if (real ? q[0] == p[0] && vmax_pw_real(q) == d : end - w->at[i] == n && !memcmp(q, p, n)) {
+            w->out.n = start;
+            *index = (uint32_t)i;
+            return NULL;
+        }
+    }
+    *index = (uint32_t)w->count;
+    if (!vmax_pw_add(w, start)) return vmax_out_of_memory;
+    w->slots[slot] = (uint32_t)w->count;
+    w->hashes[slot] = h;
+    ++w->shared;
+    return NULL;
+}
+
+static const char *vmax_pw_entry(vmax_pw *w, const vmax_snapshot *s, uint32_t *index, int depth);
+
+static const char *vmax_pw_visit(vmax_pw *w, const vmax_value *v, uint32_t *index, int depth) {
+    size_t start = w->out.n, n, refs, at, i;
+    vmax_key_ref small[16], *order = small;
+    const char *error = NULL;
+    int ok;
+    if (depth > 4 * VMAX_MAX_DEPTH) return "property list nested too deeply";
+    switch (v->type) {
+    case VMAX_BOOL: ok = vmax_putc(&w->out, v->u ? 0x09 : 0x08); break;
+    case VMAX_INT: ok = vmax_pw_int(&w->out, v->u, v->width != 8 && v->u > (uint64_t)INT64_MAX); break;
+    case VMAX_UNSIGNED: ok = vmax_pw_int(&w->out, v->u, v->u > (uint64_t)INT64_MAX); break;
+    case VMAX_NEGATIVE:
+        if (v->u > (uint64_t)INT64_MAX) return "value has no property list form";
+        ok = vmax_pw_int(&w->out, ~v->u, 0);
+        break;
+    case VMAX_REAL:
+    case VMAX_DATE: {
+        uint8_t p[9];
+        uint64_t bits;
+        unsigned k, width = v->type == VMAX_REAL && v->width == 4 ? 4 : 8;
+        if (width == 4) {
+            float f = (float)v->d;
+            uint32_t b32;
+            memcpy(&b32, &f, 4);
+            bits = b32;
+        } else memcpy(&bits, &v->d, 8);
+        p[0] = (uint8_t)(v->type == VMAX_DATE ? 0x33 : width == 4 ? 0x22 : 0x23);
+        for (k = 0; k < width; ++k) p[1 + k] = (uint8_t)(bits >> (8 * (width - 1 - k)));
+        ok = vmax_put(&w->out, p, width + 1);
+        break;
+    }
+    case VMAX_STRING: ok = vmax_pw_string(&w->out, v->s, v->n); break;
+    case VMAX_DATA: ok = vmax_pw_length(&w->out, 0x40, v->n) && vmax_put(&w->out, v->s, v->n); break;
+    case VMAX_ARRAY:
+    case VMAX_DICT:
+    case VMAX_SNAPSHOT_LIST:
+        n = v->type == VMAX_SNAPSHOT_LIST ? w->object->snapshot_count : v->n;
+        refs = v->type == VMAX_DICT ? 2 * n : n;
+        *index = (uint32_t)w->count;
+        if (!vmax_pw_add(w, start) || !vmax_pw_length(&w->out, v->type == VMAX_DICT ? 0xd0 : 0xa0, n) ||
+            refs > ((size_t)-1 / 8) || !vmax_reserve(&w->out, 4 * refs))
+            return vmax_out_of_memory;
+        at = w->out.n;
+        memset(w->out.p + at, 0, 4 * refs);
+        w->out.n += 4 * refs;
+        if (v->type == VMAX_DICT && n) {
+            if (n > 16 && !(order = (vmax_key_ref *)malloc(n * sizeof *order))) return vmax_out_of_memory;
+            for (i = 0; i < n && !error; ++i) {
+                if (v->items[2 * i].type != VMAX_STRING) error = "property list dictionary key is not a string";
+                order[i].s = v->items[2 * i].s;
+                order[i].n = v->items[2 * i].n;
+                order[i].index = i;
+            }
+            if (!error) qsort(order, n, sizeof *order, vmax_key_cmp);
+        }
+        for (i = 0; i < refs && !error; ++i) {
+            uint32_t child;
+            uint8_t *slot;
+            if (v->type == VMAX_SNAPSHOT_LIST) error = vmax_pw_entry(w, &w->object->snapshots[i], &child, depth + 1);
+            else if (v->type == VMAX_ARRAY) error = vmax_pw_visit(w, &v->items[i], &child, depth + 1);
+            else error = vmax_pw_visit(w, &v->items[i < n ? 2 * order[i].index : 2 * order[i - n].index + 1], &child,
+                                       depth + 1);
+            if (error) break;
+            slot = w->out.p + at + 4 * i;
+            slot[0] = (uint8_t)(child >> 24), slot[1] = (uint8_t)(child >> 16), slot[2] = (uint8_t)(child >> 8);
+            slot[3] = (uint8_t)child;
+        }
+        if (order != small) free(order);
+        return error;
+    default:
+        return "unsupported property list value";
+    }
+    if (!ok) return vmax_out_of_memory;
+    return vmax_pw_share(w, start, index);
+}
+
+static int vmax_byte_length(uint64_t v) {
+    int n = 1;
+    while (n < 8 && v >> (8 * n)) ++n;
+    return n;
+}
+
+/* The objects with references at their final width, the offset table and the trailer; *out takes the buffer. */
+static const char *vmax_pw_finish(vmax_pw *w, uint8_t **out, size_t *size) {
+    uint8_t *p = w->out.p;
+    size_t o = 8, i, k, count = w->count, table;
+    unsigned ref = (unsigned)vmax_byte_length(count), offset;
+    for (i = 0; i < count; ++i) {
+        size_t start = w->at[i], end = i + 1 < count ? w->at[i + 1] : w->out.n;
+        unsigned marker = p[start];
+        w->at[i] = (uint32_t)o;
+        if (marker >> 4 == 0xa || marker >> 4 == 0xd) {
+            size_t n = marker & 15, head = 1, refs;
+            if (n == 15) {
+                unsigned width = 1u << (p[start + 1] & 15);
+                n = (size_t)vmax_be(p + start + 2, width);
+                head = 2 + width;
+            }
+            refs = marker >> 4 == 0xd ? 2 * n : n;
+            memmove(p + o, p + start, head);
+            o += head;
+            for (k = 0; k < refs; ++k) {
+                uint32_t r = (uint32_t)vmax_be(p + start + head + 4 * k, 4);
+                unsigned b;
+                for (b = 0; b < ref; ++b) p[o + b] = (uint8_t)(r >> (8 * (ref - 1 - b)));
+                o += ref;
+            }
+        } else {
+            memmove(p + o, p + start, end - start);
+            o += end - start;
+        }
+    }
+    table = o;
+    offset = (unsigned)vmax_byte_length(table);
+    if (table > VMAX_LIMIT) return "property list exceeds 1 GiB";
+    w->out.n = o;
+    if (!vmax_reserve(&w->out, count * offset + 32)) return vmax_out_of_memory;
+    p = w->out.p;
+    for (i = 0; i < count; ++i)
+        for (k = 0; k < offset; ++k) p[w->out.n++] = (uint8_t)(w->at[i] >> (8 * (offset - 1 - k)));
+    memset(p + w->out.n, 0, 32);
+    p[w->out.n + 6] = (uint8_t)offset;
+    p[w->out.n + 7] = (uint8_t)ref;
+    for (k = 0; k < 8; ++k) {
+        p[w->out.n + 8 + k] = (uint8_t)((uint64_t)count >> (56 - 8 * k));
+        p[w->out.n + 24 + k] = (uint8_t)((uint64_t)table >> (56 - 8 * k));
+    }
+    w->out.n += 32;
+    *out = w->out.p;
+    *size = w->out.n;
+    w->out.p = NULL;
+    return NULL;
+}
+
+static void vmax_pw_free(vmax_pw *w) {
+    free(w->out.p);
+    free(w->at);
+    free(w->slots);
+    free(w->hashes);
+    vmax_arena_free(&w->scratch);
+}
+
+/* plist_dumps of root, every dictionary in sorted key order; object supplies VMAX_SNAPSHOT_LIST. */
+static const char *vmax_plist_dumps(const vmax_value *root, const vmax_object *object, uint8_t **out, size_t *size) {
+    vmax_pw w;
+    uint32_t top;
+    const char *error;
+    memset(&w, 0, sizeof w);
+    w.object = object;
+    if (!vmax_put(&w.out, "bplist00", 8)) return vmax_out_of_memory;
+    if (!(error = vmax_pw_visit(&w, root, &top, 0))) error = vmax_pw_finish(&w, out, size);
+    vmax_pw_free(&w);
+    return error;
+}
+
+static int vmax_text_equal(const vmax_value *a, const vmax_value *b) {
+    return a->type == VMAX_STRING && b->type == VMAX_STRING && a->n == b->n && (!a->n || !memcmp(a->s, b->s, a->n));
+}
+
+/* SnapshotFileFields.restore. Only text keys meet, so a key of another type is added, and refused later. */
+static const char *vmax_restore(vmax_arena *a, const vmax_value *value, const vmax_value *fields, vmax_value *out,
+                                int depth) {
+    vmax_value base = *value;
+    size_t i, j, n;
+    if (depth > VMAX_MAX_DEPTH) return "snapshot extension nested too deeply";
+    if (base.type != VMAX_DICT || fields->type != VMAX_DICT) {
+        *out = *fields;
+        return NULL;
+    }
+    *out = base;
+    if (!(out->items = (vmax_value *)vmax_alloc_array(a, 2 * (base.n + fields->n) + 2, sizeof(vmax_value))))
+        return vmax_out_of_memory;
+    if (base.n) memcpy(out->items, base.items, 2 * base.n * sizeof(vmax_value));
+    n = base.n;
+    for (i = 0; i < fields->n; ++i) {
+        const vmax_value *key = &fields->items[2 * i], *v = &fields->items[2 * i + 1];
+        const char *error;
+        if (v->type == VMAX_UNDEFINED) return "snapshot extension holds undefined";
+        for (j = 0; j < n && !vmax_text_equal(&out->items[2 * j], key); ++j) continue;
+        if (v->type == VMAX_NULL) {
+            if (j < n) {
+                memmove(&out->items[2 * j], &out->items[2 * j + 2], 2 * (n - j - 1) * sizeof(vmax_value));
+                --n;
+            }
+        } else if (j < n) {
+            if ((error = vmax_restore(a, &out->items[2 * j + 1], v, &out->items[2 * j + 1], depth + 1))) return error;
+        } else {
+            out->items[2 * n] = *key;
+            out->items[2 * n + 1] = *v;
+            ++n;
+        }
+    }
+    out->n = n;
+    return NULL;
+}
+
+static int vmax_app_float_key(const vmax_value *key) {
+    static const char *const keys[] = {"aq", "o", "t_p", "t_r", "t_s", "t_po", "t_prp", "e_c", "e_mi", "e_ma", "e_cm",
+                                       "ikb", "sic", "mc", "rc"};
+    size_t i;
+    for (i = 0; key && i < sizeof keys / sizeof *keys; ++i)
+        if (vmax_is_key(key, keys[i])) return 1;
+    return 0;
+}
+
+/* V1Values.plist with the app's float keys. Refused where the reference converters disagree: map keys that are not
+ * text, undefined, and integers below -2^63. */
+static const char *vmax_cbor_plist(vmax_arena *a, const vmax_value *c, const vmax_value *key, vmax_value *out, int depth) {
+    size_t i;
+    const char *error;
+    if (depth > VMAX_MAX_DEPTH) return "snapshot extension nested too deeply";
+    memset(out, 0, sizeof *out);
+    switch (c->type) {
+    case VMAX_BOOL:
+    case VMAX_STRING:
+    case VMAX_DATA:
+        *out = *c;
+        return NULL;
+    case VMAX_UNSIGNED:
+    case VMAX_SIMPLE:
+        out->type = VMAX_INT;
+        out->u = c->u;
+        out->width = c->u > (uint64_t)INT64_MAX ? 16 : 8;
+        return NULL;
+    case VMAX_NEGATIVE:
+        if (c->u > (uint64_t)INT64_MAX) return "snapshot extension integer below -2^63";
+        out->type = VMAX_INT;
+        out->u = ~c->u;
+        out->width = 8;
+        return NULL;
+    case VMAX_REAL:
+        out->type = VMAX_REAL;
+        out->d = c->d;
+        out->width = vmax_app_float_key(key) &&
+                             (c->d != c->d || (c->d - c->d == 0 ? c->d >= -FLT_MAX && c->d <= FLT_MAX &&
+                                                                      (double)(float)c->d == c->d
+                                                                : 1))
+                         ? 4 : 8;
+        return NULL;
+    case VMAX_NULL:
+        out->type = VMAX_STRING;
+        out->s = (const uint8_t *)"";
+        return NULL;
+    case VMAX_TAG:
+        if (c->u != 1) return vmax_cbor_plist(a, c->items, key, out, depth + 1);
+        out->type = VMAX_DATE;
+        if (c->items->type == VMAX_UNSIGNED) out->d = (double)c->items->u;
+        else if (c->items->type == VMAX_NEGATIVE) {
+            if (c->items->u > (uint64_t)INT64_MAX) return "snapshot extension integer below -2^63";
+            out->d = (double)(-1 - (int64_t)c->items->u);
+        } else if (c->items->type == VMAX_REAL) out->d = c->items->d;
+        out->d -= 978307200.0;
+        return NULL;
+    case VMAX_ARRAY:
+    case VMAX_DICT:
+        *out = *c;
+        if (!c->n) return NULL;
+        if (!(out->items = (vmax_value *)vmax_alloc_array(a, c->type == VMAX_DICT ? 2 * c->n : c->n, sizeof(vmax_value))))
+            return vmax_out_of_memory;
+        for (i = 0; i < c->n; ++i) {
+            if (c->type == VMAX_ARRAY) {
+                if ((error = vmax_cbor_plist(a, &c->items[i], key, &out->items[i], depth + 1))) return error;
+                continue;
+            }
+            if (c->items[2 * i].type != VMAX_STRING) return "snapshot extension map key is not text";
+            out->items[2 * i] = c->items[2 * i];
+            if ((error = vmax_cbor_plist(a, &c->items[2 * i + 1], &c->items[2 * i], &out->items[2 * i + 1], depth + 1)))
+                return error;
+        }
+        return NULL;
+    default:
+        return "snapshot extension value has no property list form";
+    }
+}
+
+static const char vmax_not_writable[] =
+    "snapshot cannot be written in the original encoding: its statistics must cover its voxels";
+
+/* _older_entry */
+static const char *vmax_pw_entry(vmax_pw *w, const vmax_snapshot *s, uint32_t *index, int depth) {
+    vmax_value *generated, fields, restored, entry;
+    vmax_snapshot check;
+    const char *error;
+    vmax_arena_reset(&w->scratch);
+    if (!(generated = vmax_generated(&w->scratch, s))) return vmax_out_of_memory;
+    restored = *generated;
+    if ((s->extras && ((error = vmax_cbor_decode(s->extras, s->extras_size, &w->scratch, &fields)) ||
+                       (error = vmax_restore(&w->scratch, generated, &fields, &restored, 0)))) ||
+        (error = vmax_cbor_plist(&w->scratch, &restored, NULL, &entry, 0)))
+        return error;
+    if (vmax_v1_entry(NULL, &entry, &check, 1)) return vmax_not_writable;
+    return vmax_pw_visit(w, &entry, index, depth);
+}
+
+/* _contents_v1, or the history's entry list. *plist is NULL when the metadata bytes are kept: then *keep holds them. */
+static const char *vmax_object_plist(const vmax_object *o, uint8_t **plist, size_t *size, const uint8_t **keep) {
+    vmax_value list, root;
+    const vmax_value *meta = o->metadata, *v;
+    const char *error;
+    size_t i;
+    *plist = NULL;
+    *keep = NULL;
+    memset(&list, 0, sizeof list);
+    list.type = VMAX_SNAPSHOT_LIST;
+    if (o->kind == VMAX_HISTORY) return vmax_plist_dumps(&list, o, plist, size);
+    v = vmax_dict_get(meta, "snapshots");
+    if (vmax_version(meta) < 4) {
+        if (o->snapshot_count || !vmax_is(vmax_dict_get(meta, "chunks"), VMAX_DATA) ||
+            !vmax_all(vmax_dict_get(meta, "voxels"), VMAX_DATA))
+            return "legacy object";
+    } else if (o->snapshot_count || !vmax_is(v, VMAX_ARRAY) || v->n) {
+        vmax_value *items = (vmax_value *)malloc((2 * meta->n + 2) * sizeof *items);
+        if (vmax_has_uid(meta)) {
+            free(items);
+            return "unsupported property list value";
+        }
+        if (!items) return vmax_out_of_memory;
+        root = *meta;
+        root.items = items;
+        if (meta->n) memcpy(items, meta->items, 2 * meta->n * sizeof *items);
+        for (i = 0; i < meta->n && !vmax_is_key(&items[2 * i], "snapshots"); ++i) continue;
+        if (i == meta->n) vmax_set_text(&items[2 * root.n++], "snapshots");
+        items[2 * i + 1] = list;
+        error = vmax_plist_dumps(&root, o, plist, size);
+        free(items);
+        return error;
+    }
+    *keep = o->metadata_bytes;
+    *size = o->metadata_size;
+    return NULL;
+}
+
+/* The compact object o in the original encoding or as its plist, into out. */
+static const char *vmax_encode_object(const vmax_object *o, unsigned output, vmax_buf *out) {
+    uint8_t *plist;
+    const uint8_t *keep;
+    size_t size;
+    const char *error = vmax_object_plist(o, &plist, &size, &keep);
+    if (error) return error;
+    if (output == VMAX_ORIGINAL_FILE) error = vmax_lzfse_encode(plist ? plist : keep, size, out, 1);
+    else if (plist) {
+        free(out->p);
+        out->p = plist;
+        out->n = out->cap = size;
+        return NULL;
+    } else if (!vmax_put(out, keep, size)) error = vmax_out_of_memory;
+    free(plist);
+    return error;
+}
+
+static const char *vmax_finish_output(const char *error, vmax_buf *b, uint8_t **out, size_t *size) {
+    if (!error && !b->p && !(b->p = (uint8_t *)malloc(1))) error = vmax_out_of_memory;
+    if (error) {
+        free(b->p);
+        return error;
+    }
+    *out = b->p;
+    *size = b->n;
+    return NULL;
+}
+
+/* The compact file in c read back, then written as output; c is freed. */
+static const char *vmax_from_compact(unsigned kind, unsigned output, vmax_buf *c, uint8_t **out, size_t *size) {
+    vmax_object o;
+    vmax_buf b = {0, 0, 0};
+    const char *error;
+    if (output == VMAX_COMPACT_FILE) return vmax_finish_output(NULL, c, out, size);
+    error = vmax_object_read_owned(c->p, c->n, kind, &o);
+    memset(c, 0, sizeof *c);
+    if (!error) {
+        error = vmax_encode_object(&o, output, &b);
+        vmax_object_free(&o);
+    }
+    return vmax_finish_output(error, &b, out, size);
+}
+
+static const char *vmax_write_object(unsigned kind, const uint8_t *metadata, size_t metadata_size,
+                                     const vmax_snapshot *snapshots, size_t count, unsigned output, uint8_t **out,
+                                     size_t *size) {
+    vmax_buf c = {0, 0, 0};
+    const char *error = NULL;
+    *out = NULL;
+    *size = 0;
+    if (output < VMAX_ORIGINAL_FILE || output > VMAX_BINARY_PLIST) return "unknown output encoding";
+    if (count && !snapshots) return "missing snapshots";
+    if (kind == VMAX_CONTENTS) {
+        vmax_value *root;
+        void *owner;
+        if (!metadata || metadata_size < 8 || memcmp(metadata, "bplist00", 8)) return "expected binary object metadata";
+        if (metadata_size > VMAX_LIMIT) return "metadata exceeds 1 GiB";
+        if ((error = vmax_plist_read(metadata, metadata_size, &root, &owner))) return error;
+        if (root->type != VMAX_DICT) error = "object metadata is not a dictionary";
+        vmax_owner_free(owner);
+        if (error) return error;
+    }
+    if ((error = vmax_write_compact(kind, kind == VMAX_CONTENTS ? metadata : NULL, metadata_size, snapshots, count, &c))) {
+        free(c.p);
+        return error;
+    }
+    return vmax_from_compact(kind, output, &c, out, size);
+}
+
+const char *vmax_write_contents(const uint8_t *metadata, size_t metadata_size, const vmax_snapshot *snapshots,
+                                size_t count, unsigned output, uint8_t **out, size_t *size) {
+    return vmax_write_object(VMAX_CONTENTS, metadata, metadata_size, snapshots, count, output, out, size);
+}
+
+const char *vmax_write_history(const vmax_snapshot *snapshots, size_t count, unsigned output, uint8_t **out,
+                               size_t *size) {
+    return vmax_write_object(VMAX_HISTORY, NULL, 0, snapshots, count, output, out, size);
+}
+
+/* convert */
+const char *vmax_convert_object(unsigned kind, unsigned output, const uint8_t *data, size_t size, uint8_t **out,
+                                size_t *out_size) {
+    vmax_object o;
+    vmax_buf c = {0, 0, 0};
+    uint8_t *meta = NULL;
+    size_t meta_size = 0;
+    const char *error;
+    *out = NULL;
+    *out_size = 0;
+    if (output < VMAX_ORIGINAL_FILE || output > VMAX_BINARY_PLIST) return "unknown output encoding";
+    if (size >= 4 && !memcmp(data, "VXC\032", 4) && output == VMAX_COMPACT_FILE) {
+        uint8_t *scratch = (uint8_t *)malloc(2 * VMAX_CHUNK_VOXELS);
+        uint64_t inflated;
+        if (!scratch) return vmax_out_of_memory;
+        if (!(error = vmax_object_load(data, size, kind, &o, UINT64_MAX, &inflated, NULL, scratch))) {
+            vmax_object_free(&o);
+            error = vmax_put(&c, data, size) ? NULL : vmax_out_of_memory;
+        }
+        free(scratch);
+        return vmax_finish_output(error, &c, out, out_size);
+    }
+    if ((error = vmax_object_read(data, size, kind, &o))) return error;
+    if (size >= 4 && !memcmp(data, "VXC\032", 4)) {
+        error = vmax_encode_object(&o, output, &c);
+        vmax_object_free(&o);
+        return vmax_finish_output(error, &c, out, out_size);
+    }
+    if (kind == VMAX_CONTENTS && !o.metadata_bytes) error = vmax_plist_dumps(o.metadata, NULL, &meta, &meta_size);
+    if (!error)
+        error = vmax_write_compact(kind, kind != VMAX_CONTENTS ? NULL : meta ? meta : o.metadata_bytes,
+                                   meta ? meta_size : o.metadata_size, o.snapshots, o.snapshot_count, &c);
+    free(meta);
+    vmax_object_free(&o);
+    if (error) {
+        free(c.p);
+        return error;
+    }
+    return vmax_from_compact(kind, output, &c, out, out_size);
+}
+
+/* Scene conversion: lstat, readlink, symlink, openat, fdopendir and unlinkat are POSIX.1-2008. */
+#if defined(VMAX_POSIX) && (defined(__APPLE__) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L))
+
+static char *vmax_join(const char *dir, const char *name) {
+    size_t a = strlen(dir), b = strlen(name);
+    char *path = (char *)malloc(a + b + 2);
+    if (!path) return NULL;
+    memcpy(path, dir, a);
+    path[a] = '/';
+    memcpy(path + a + 1, name, b + 1);
+    return path;
+}
+
+/* Removes name in dir and all it holds, without allocating, so that it also cleans up after an allocation failure. */
+static int vmax_remove_at(int dir, const char *name) {
+    int fd, removed;
+    DIR *d;
+    struct dirent *e;
+    if (!unlinkat(dir, name, 0)) return 1;
+    if ((fd = openat(dir, name, O_RDONLY | O_DIRECTORY)) < 0) return 0;
+    if (!(d = fdopendir(fd))) {
+        close(fd);
+        return 0;
+    }
+    do {
+        removed = 0;
+        rewinddir(d);
+        while ((e = readdir(d)))
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) removed |= vmax_remove_at(fd, e->d_name);
+    } while (removed);
+    closedir(d);
+    return !unlinkat(dir, name, AT_REMOVEDIR);
+}
+
+static int vmax_digits_between(const char *s, size_t n) {
+    size_t i;
+    for (i = 0; i < n; ++i)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
+/* _SCENE_OBJECT_FILE: 1 contents, 2 history, 3 scndata, 0 any other name. */
+static int vmax_scene_object_file(const char *name) {
+    size_t n = strlen(name);
+    const char *dot;
+    if (n > 8 && !strncmp(name, "contents", 8)) {
+        if (!(dot = strchr(name + 8, '.')) || !vmax_digits_between(name + 8, (size_t)(dot - name - 8))) return 0;
+        if (!strcmp(dot, ".vmaxb") || !strcmp(dot, ".selection.vmaxb")) return 1;
+        return !strcmp(dot, ".scndata") ? 3 : 0;
+    }
+    if (n > 7 && !strncmp(name, "history", 7) && (dot = strchr(name + 7, '.')) &&
+        vmax_digits_between(name + 7, (size_t)(dot - name - 7)) && !strcmp(dot, ".vmaxhvsb"))
+        return 2;
+    return 0;
+}
+
+/* _scene_version: scene.json with only the digits of v changed, into out (empty when unchanged). */
+static const char *vmax_scene_version(const uint8_t *manifest, size_t size, unsigned output, vmax_buf *out) {
+    vmax_arena a = {0, 0};
+    vmax_value *root;
+    const vmax_value *v = NULL;
+    const char *error = vmax_json_parse(manifest, size, &a, &root);
+    int64_t version = -1, target;
+    char digit;
+    if (!error) {
+        v = vmax_dict_get(root, "v");
+        if (!vmax_is(v, VMAX_INT) || v->width != 8 || (int64_t)v->u < 0 || (int64_t)v->u > 6)
+            error = "scene version is not 0 to 6";
+        else version = (int64_t)v->u;
+    }
+    if (!error && output == VMAX_COMPACT_FILE && version < 3)
+        error = "a scene below version 3 does not convert to the compact encoding";
+    target = output == VMAX_COMPACT_FILE ? 6 : version == 6 ? 5 : version;
+    if (!error && target != version) {
+        size_t at = (size_t)(v->s - manifest);
+        digit = (char)('0' + target);
+        if (!vmax_put(out, manifest, at) || !vmax_putc(out, digit) ||
+            !vmax_put(out, manifest + at + v->n, size - at - v->n))
+            error = vmax_out_of_memory;
+    }
+    vmax_arena_free(&a);
+    return error;
+}
+
+/* _scene_file: the object file at path, converted or copied to target. */
+static const char *vmax_scene_file(const char *path, int kind, unsigned output, const char *target) {
+    uint8_t *data, *out = NULL;
+    size_t size, out_size;
+    const char *error = NULL;
+    int r = vmax_read_file(path, &data, &size), compact;
+    if (r) return r < 0 ? "cannot read an object file" : "an object file is not a regular file";
+    compact = size >= 4 && !memcmp(data, "VXC\032", 4);
+    if (size && (output == VMAX_COMPACT_FILE || compact)) {
+        if (kind == 3 && !compact) {
+            vmax_buf b = {0, 0, 0};
+            size_t end, i;
+            kind = 0;
+            if (size >= 3 && !memcmp(data, "bvx", 3) && !vmax_lzfse_to(data, size, &b, VMAX_LIMIT, &end)) {
+                kind = 1;
+                for (i = 0; b.n >= 15 && i <= b.n - 15 && kind; ++i)
+                    if (!memcmp(b.p + i, "NSKeyedArchiver", 15)) kind = 0;
+                if (kind && (b.n < 8 || memcmp(b.p, "bplist00", 8))) error = "expected binary plist";
+            }
+            free(b.p);
+        }
+        if (!error && kind) error = vmax_convert_object(kind == 2 ? VMAX_HISTORY : VMAX_CONTENTS, output, data, size,
+                                                        &out, &out_size);
+    }
+    if (!error && vmax_write_file(target, out ? out : data, out ? out_size : size)) error = "cannot write a scene file";
+    free(data);
+    free(out);
+    return error;
+}
+
+static int vmax_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* The directory from into the new directory to; top converts object files and writes manifest as scene.json. */
+static const char *vmax_scene_copy(const char *from, const char *to, int top, unsigned output, const vmax_buf *manifest,
+                                   const uint8_t *scene, size_t scene_size) {
+    DIR *d;
+    struct dirent *e;
+    char **names = NULL;
+    size_t count = 0, cap = 0, i;
+    const char *error = NULL;
+    if (mkdir(to, 0777)) return "cannot create a scene directory";
+    if (!(d = opendir(from))) return "cannot list a scene directory";
+    while (!error && (e = readdir(d))) {
+        char **grown;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (count == cap) {
+            cap = cap ? 2 * cap : 64;
+            if (!(grown = (char **)realloc(names, cap * sizeof *names))) {
+                error = vmax_out_of_memory;
+                break;
+            }
+            names = grown;
+        }
+        if (!(names[count] = (char *)malloc(strlen(e->d_name) + 1))) error = vmax_out_of_memory;
+        else strcpy(names[count++], e->d_name);
+    }
+    closedir(d);
+    if (!error) qsort(names, count, sizeof *names, vmax_name_cmp);
+    for (i = 0; i < count && !error; ++i) {
+        char *source = vmax_join(from, names[i]), *target = vmax_join(to, names[i]);
+        struct stat st;
+        int kind = top ? vmax_scene_object_file(names[i]) : 0;
+        if (!source || !target) error = vmax_out_of_memory;
+        else if (top && !strcmp(names[i], "scene.json")) {
+            if (vmax_write_file(target, manifest->n ? manifest->p : scene, manifest->n ? manifest->n : scene_size))
+                error = "cannot write scene.json";
+        } else if (lstat(source, &st)) error = "cannot read a scene entry";
+        else if (kind && !S_ISREG(st.st_mode)) error = "a scene object file is not a regular file";
+        else if (kind) error = vmax_scene_file(source, kind, output, target);
+        else if (S_ISDIR(st.st_mode)) error = vmax_scene_copy(source, target, 0, output, manifest, scene, scene_size);
+        else if (S_ISLNK(st.st_mode)) {
+            char link[4096];
+            long n = (long)readlink(source, link, sizeof link - 1);
+            if (n < 0 || n >= (long)sizeof link - 1) error = "cannot read a scene link";
+            else {
+                link[n] = 0;
+                if (symlink(link, target)) error = "cannot write a scene link";
+            }
+        } else if (!S_ISREG(st.st_mode)) error = "a scene entry is not a file, directory or link";
+        else {
+            uint8_t *data;
+            size_t size;
+            int r = vmax_read_file(source, &data, &size);
+            if (r) error = "cannot read a scene file";
+            else {
+                if (vmax_write_file(target, data, size)) error = "cannot write a scene file";
+                free(data);
+            }
+        }
+        free(source);
+        free(target);
+    }
+    for (i = 0; i < count; ++i) free(names[i]);
+    free(names);
+    return error;
+}
+
+const char *vmax_convert_scene(unsigned output, const char *in_dir, const char *out_dir) {
+    struct stat st;
+    uint8_t *scene = NULL;
+    size_t scene_size, n = strlen(out_dir), base;
+    vmax_buf manifest = {0, 0, 0};
+    char *json = NULL, *staging = NULL, *staged = NULL;
+    const char *error = NULL;
+    if (output != VMAX_COMPACT_FILE && output != VMAX_ORIGINAL_FILE) return "unknown scene encoding";
+    if (stat(in_dir, &st) || !S_ISDIR(st.st_mode)) return "not a scene directory";
+    while (n > 1 && out_dir[n - 1] == '/') --n;
+    for (base = n; base && out_dir[base - 1] != '/'; --base) continue;
+    if (base == n || !lstat(out_dir, &st)) return "the output already exists or has no name";
+    if (!(json = vmax_join(in_dir, "scene.json"))) return vmax_out_of_memory;
+    if (vmax_read_file(json, &scene, &scene_size)) error = "cannot read scene.json";
+    else if (!(error = vmax_scene_version(scene, scene_size, output, &manifest))) {
+        if (!(staging = (char *)malloc(n + 48)) || !(staged = (char *)malloc(2 * n + 64))) error = vmax_out_of_memory;
+        else {
+            unsigned attempt;
+            for (attempt = 0; attempt < 100; ++attempt) {
+                snprintf(staging, n + 48, "%.*s.%.*s.%ld.%u", (int)base, out_dir, (int)(n - base), out_dir + base, (long)getpid(),
+                        attempt);
+                if (!mkdir(staging, 0700)) break;
+            }
+            if (attempt == 100) {
+                free(staging);
+                staging = NULL;
+                error = "cannot create a staging directory";
+            } else {
+                snprintf(staged, 2 * n + 64, "%s/%.*s", staging, (int)(n - base), out_dir + base);
+                if (!(error = vmax_scene_copy(in_dir, staged, 1, output, &manifest, scene, scene_size)) &&
+                    (!lstat(out_dir, &st) || rename(staged, out_dir)))
+                    error = "cannot move the converted scene into place";
+            }
+        }
+    }
+    if (staging) vmax_remove_at(AT_FDCWD, staging);
+    free(staging);
+    free(staged);
+    free(json);
+    free(scene);
+    free(manifest.p);
+    return error;
+}
+#else
+const char *vmax_convert_scene(unsigned output, const char *in_dir, const char *out_dir) {
+    (void)output, (void)in_dir, (void)out_dir;
+    return "scene conversion needs POSIX.1-2008: define _POSIX_C_SOURCE 200809L";
+}
+#endif
 #endif
 #endif

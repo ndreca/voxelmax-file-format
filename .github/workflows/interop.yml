@@ -19,6 +19,7 @@ jobs:
       - run: python3 -I interop/hostile.py python3 -I portable/python/vmax.py
       - run: python3 -I interop/convert.py python3 -I portable/python/vmax.py
       - run: python3 -I interop/c_reader.py
+      - run: python3 -I interop/c_writer.py
   apple:
     runs-on: macos-latest
     steps:
@@ -30,6 +31,8 @@ jobs:
       - run: swift build -c release --product VXSceneBridge
       - run: swift build -c release --product vmax-object
       - run: python3 -I interop/convert.py --swift "$(swift build -c release --show-bin-path)/vmax-object" python3 -I portable/python/vmax.py
+      - run: cc -std=c99 -O2 -Wall -Wextra -Werror portable/c/vmax_convert.c -o "$RUNNER_TEMP/vmax_convert"
+      - run: python3 -I interop/convert.py --swift "$(swift build -c release --show-bin-path)/vmax-object" "$RUNNER_TEMP/vmax_convert"
       - run: cargo clippy --locked --all-targets --features apple-codec --manifest-path portable/rust/Cargo.toml -- -D warnings
       - run: python3 -I interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
       - run: python3 -I interop/samples.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"

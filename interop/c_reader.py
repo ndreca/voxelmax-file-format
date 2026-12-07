@@ -3,6 +3,7 @@
 Usage: python3 -I interop/c_reader.py [CC]
 """
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,4 +31,13 @@ with tempfile.TemporaryDirectory() as tmp:
     seeds = [p for p in sorted((root / "interop/vectors").rglob("*")) if p.suffix in (".vmaxb", ".vmaxhvsb")]
     seeds += sorted((root / "Samples").glob("*.zip")) + sorted((root / "Samples/Beacon.vmax").iterdir())
     run(tmp / "fuzz", 10, 1, tmp, *seeds)
-    print("C reader: header, vectors, scenes, limits and a short fuzz run pass")
+    scene = tmp / "Exact.vmax"
+    shutil.copytree(root / "interop/vectors/scenes/features.vmax", scene)
+    manifest = scene / "scene.json"
+    manifest.write_text(manifest.read_text().replace('"data": "contents.vmaxb"', '"data": "Contents.vmaxb"', 1))
+    for command in ([tmp / "vmax_summary"], [sys.executable, "-I", "portable/python/vmax.py"]):
+        out = subprocess.run([str(a) for a in command] + ["scene", str(scene)], cwd=root, check=True,
+                             capture_output=True, text=True).stdout
+        if "object 0 contents missing\n" not in out:
+            sys.exit("%s finds Contents.vmaxb as contents.vmaxb" % command[-1])
+    print("C reader: header, vectors, scenes, limits, a short fuzz run and exact scene file names pass")
