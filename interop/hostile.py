@@ -3,7 +3,8 @@
 usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
-compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a scene
+compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a 48 MiB
+property list data value, a scene
 whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
 expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
 """
@@ -126,6 +127,8 @@ def cases(directory):
     masks = lz4_records(0xC0, 5, 4, 256 << 20, (2, struct.pack("<I", 0)))
     yield "history", "mask-4x256mib.vmaxhvsb", masks, "error"
     yield "history", "vxc-unknown-3x512mib.vmaxhvsb", vxc_unknown(3, 512 << 20), "summary"
+    pad = plistlib.dumps({"pad": bytes(48 << 20), "snapshots": [], "v": 4}, fmt=plistlib.FMT_BINARY)
+    yield "contents", "plist-data-48mib.vmaxb", b"bvx-" + struct.pack("<I", len(pad)) + pad + b"bvx$", "summary"
     deep = [bytes([0xA1]) + struct.pack(">H", k + 1) for k in range(20000)] + [b"\xA0"]
     body, offsets = bytearray(b"bplist00"), []
     for o in deep:
