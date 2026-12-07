@@ -19,6 +19,7 @@ use std::fs;
 use std::io::Result;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rotation {
@@ -92,8 +93,10 @@ pub struct Object {
     pub hist: Option<String>,
     pub hidden: bool,
     pub transform: Transform,
-    pub contents: ObjectContents,
-    pub palette: Palette,
+    /// Shared by every object that names the same file.
+    pub contents: Arc<ObjectContents>,
+    /// Shared by every object that names the same palette.
+    pub palette: Arc<Palette>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +215,33 @@ fn index(v: u64) -> Option<usize> {
     usize::try_from(v).ok()
 }
 
+/// Code page 437 from 0x80 to 0xFF, the ZIP name encoding without flag bit 11.
+const CP437: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+/// A ZIP entry name: UTF-8 when general-purpose flag bit 11 is set, otherwise
+/// code page 437.
+fn zip_name(name: &[u8], flags: u16) -> Option<String> {
+    if flags & 0x800 != 0 {
+        return String::from_utf8(name.to_vec()).ok();
+    }
+    Some(
+        name.iter()
+            .map(|&b| match b {
+                0..=0x7f => char::from(b),
+                _ => CP437[usize::from(b - 0x80)],
+            })
+            .collect(),
+    )
+}
+
 /// The central directory, ZIP64 included; the last entry of a name wins.
 fn zip_entries(bytes: &[u8]) -> Option<HashMap<String, ZipEntry>> {
     let search_from = bytes.len().saturating_sub(22 + 0xffff);
@@ -264,7 +294,7 @@ fn zip_entries(bytes: &[u8]) -> Option<HashMap<String, ZipEntry>> {
             name,
         };
         at += 46 + entry.name.len() + field(30) + field(32);
-        entries.insert(String::from_utf8_lossy(&entry.name).into_owned(), entry);
+        entries.insert(zip_name(&entry.name, entry.flags)?, entry);
     }
     Some(entries)
 }
@@ -315,8 +345,10 @@ impl Package {
     fn open(path: &Path) -> Result<Package> {
         if path.is_dir() {
             Ok(Package::new(Source::Directory(path.to_path_buf())))
-        } else {
+        } else if path.is_file() {
             Package::zip(fs::read(path)?)
+        } else {
+            Err(bad("not a scene directory or ZIP archive"))
         }
     }
 
@@ -751,11 +783,29 @@ impl Scene {
                 })
             })
             .collect::<Result<_>>()?;
+        let mut decoded: HashMap<Option<String>, Arc<ObjectContents>> = HashMap::new();
+        let mut palettes: HashMap<Option<String>, Arc<Palette>> = HashMap::new();
         let objects = nodes
             .into_iter()
             .map(|(id, o)| {
                 let data = string(o.get("data"));
                 let pal = string(o.get("pal"));
+                let key = plain(data.as_ref()).map(str::to_owned);
+                let contents = match decoded.get(&key) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let c = Arc::new(contents(package, key.as_deref())?);
+                        decoded.entry(key).or_insert(c).clone()
+                    }
+                };
+                let key = plain(pal.as_ref()).map(str::to_owned);
+                let palette = match palettes.get(&key) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = Arc::new(palette(package, key.as_deref())?);
+                        palettes.entry(key).or_insert(p).clone()
+                    }
+                };
                 Ok(Object {
                     id,
                     name: string(o.get("n")),
@@ -770,8 +820,8 @@ impl Scene {
                         },
                         scale: vector(o.get("t_s")),
                     },
-                    contents: contents(package, plain(data.as_ref()))?,
-                    palette: palette(package, plain(pal.as_ref()))?,
+                    contents,
+                    palette,
                     data,
                     pal,
                 })
@@ -820,8 +870,9 @@ impl Scene {
                 text(&g.parent),
             );
         }
+        let mut geometries = HashMap::new();
         for (i, o) in self.objects.iter().enumerate() {
-            object_lines(&mut out, i, o);
+            object_lines(&mut out, i, o, &mut geometries);
         }
         match &self.animation {
             None => out.push_str("animation none\n"),
@@ -858,7 +909,11 @@ fn nums(v: Option<&[f64]>) -> String {
     })
 }
 
-fn object_lines(out: &mut String, i: usize, o: &Object) {
+/// The `contents` line of each shared contents, by address, so that objects
+/// naming one file compute it once.
+type Geometries = HashMap<*const ObjectContents, String>;
+
+fn object_lines(out: &mut String, i: usize, o: &Object, geometries: &mut Geometries) {
     let _ = writeln!(
         out,
         "object {i} id {} name {} parent {} data {} pal {} hist {} hidden {}",
@@ -881,12 +936,16 @@ fn object_lines(out: &mut String, i: usize, o: &Object) {
         nums(t.translation.as_ref().map(|v| &v[..])),
         nums(t.scale.as_ref().map(|v| &v[..]))
     );
-    let contents = match &o.contents {
-        ObjectContents::Voxels(c) => c.voxels().map_or("error".into(), |mut v| geometry(&mut v)),
-        ObjectContents::Mesh => "mesh".into(),
-        ObjectContents::Missing => "missing".into(),
-        ObjectContents::Error(_) => "error".into(),
-    };
+    let contents = geometries
+        .entry(Arc::as_ptr(&o.contents))
+        .or_insert_with(|| match &*o.contents {
+            ObjectContents::Voxels(c) => {
+                c.voxels().map_or("error".into(), |mut v| geometry(&mut v))
+            }
+            ObjectContents::Mesh => "mesh".into(),
+            ObjectContents::Missing => "missing".into(),
+            ObjectContents::Error(_) => "error".into(),
+        });
     let _ = writeln!(out, "object {i} contents {contents}");
     let p = &o.palette;
     let source = match p.source {
@@ -1138,6 +1197,31 @@ mod tests {
         large[2].2 = 1 << 31;
         let error = Scene::from_zip(zip64(&large)).unwrap_err().to_string();
         assert!(error.contains("1 GiB"), "{error}");
+    }
+
+    #[test]
+    fn objects_naming_one_file_share_it() {
+        let (_, mut files) = beacon();
+        let json = r#"{"v": 6, "objects": [
+            {"id": "A", "data": "contents.vmaxb", "pal": "palette.png"},
+            {"id": "B", "data": "contents.vmaxb", "pal": "palette.png"}]}"#;
+        files[0] = entry("Beacon.vmax/scene.json", json.as_bytes());
+        let scene = Scene::from_zip(zip64(&files)).unwrap();
+        let [a, b] = &scene.objects[..] else { panic!() };
+        assert!(Arc::ptr_eq(&a.contents, &b.contents) && Arc::ptr_eq(&a.palette, &b.palette));
+        assert!(matches!(*a.contents, ObjectContents::Voxels(_)));
+    }
+
+    #[test]
+    fn zip_names_are_utf8_only_with_flag_bit_11() {
+        assert_eq!(zip_name(b"Caf\x82.vmaxb", 0).unwrap(), "Café.vmaxb");
+        assert_eq!(zip_name("Café.vmaxb".as_bytes(), 0).unwrap(), "Caf├⌐.vmaxb");
+        assert_eq!(
+            zip_name("Café.vmaxb".as_bytes(), 0x800).unwrap(),
+            "Café.vmaxb"
+        );
+        assert_eq!(zip_name(b"\xff", 0).unwrap(), "\u{a0}");
+        assert!(zip_name(b"Caf\x82", 0x800).is_none());
     }
 
     fn scene(json: &str, animation: Option<&str>) -> Result<Scene> {

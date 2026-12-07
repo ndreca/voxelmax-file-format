@@ -4,6 +4,7 @@ use crate::hash::sha256_hex;
 use crate::object::{self, Kind, Mask, Snapshot, Voxel, Voxels};
 use crate::plist::Value;
 use crate::{bad, scene};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::Result;
 use std::path::Path;
@@ -98,7 +99,11 @@ fn mask(m: &Mask) -> String {
     }
 }
 
-fn snapshot_lines(out: &mut String, i: usize, s: &Snapshot) {
+/// Hashes of voxel buffers already printed, by address: snapshots that share
+/// one buffer hash it once.
+type Hashes = HashMap<*const u8, String>;
+
+fn snapshot_lines(out: &mut String, i: usize, s: &Snapshot, hashes: &mut Hashes) {
     let _ = writeln!(
         out,
         "snapshot {i} session {} chunk {} type {}",
@@ -111,7 +116,9 @@ fn snapshot_lines(out: &mut String, i: usize, s: &Snapshot) {
             out,
             "voxels first {first} count {} {}",
             bytes.len() / 2,
-            sha256_hex(bytes)
+            hashes
+                .entry(bytes.as_ptr())
+                .or_insert_with(|| sha256_hex(bytes))
         ),
     };
     let t = &s.stats;
@@ -176,16 +183,18 @@ pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
                 "kind contents\nmetadata {hash}\nsnapshots {}",
                 contents.snapshots.len()
             );
+            let mut hashes = Hashes::new();
             for (i, s) in contents.snapshots.iter().enumerate() {
-                snapshot_lines(&mut out, i, s);
+                snapshot_lines(&mut out, i, s, &mut hashes);
             }
             let _ = writeln!(out, "geometry {}", geometry(&mut contents.voxels()?));
         }
         Kind::History => {
             let snapshots = object::read_history(bytes)?;
             let _ = writeln!(out, "kind history\nsnapshots {}", snapshots.len());
+            let mut hashes = Hashes::new();
             for (i, s) in snapshots.iter().enumerate() {
-                snapshot_lines(&mut out, i, s);
+                snapshot_lines(&mut out, i, s, &mut hashes);
             }
         }
     }

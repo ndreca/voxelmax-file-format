@@ -8,6 +8,7 @@ use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
 use std::collections::{HashMap, HashSet};
 use std::io::Result;
+use std::sync::Arc;
 
 const MAGIC: &[u8] = b"VXC\x1a";
 pub const VOXELS_PER_CHUNK: usize = 32 * 32 * 32;
@@ -31,8 +32,9 @@ pub enum Voxels {
     Absent,
     /// Mode 3: a present, empty buffer.
     Empty { first: u16 },
-    /// Interleaved layer and colour bytes for local indexes `first..`.
-    Span { first: u16, bytes: Vec<u8> },
+    /// Interleaved layer and colour bytes for local indexes `first..`,
+    /// shared between snapshots that use the same stored bytes.
+    Span { first: u16, bytes: Arc<[u8]> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1009,7 +1011,7 @@ fn snapshots(records: &[Record], runs: &[Run]) -> Result<Vec<Snapshot>> {
             if crc32c(&value, 0) != b.crc {
                 return Err(bad("voxel checksum mismatch"));
             }
-            Ok(value)
+            Ok(Arc::<[u8]>::from(value))
         })
         .collect::<Result<Vec<_>>>()?;
     let snapshots = entries
@@ -1255,14 +1257,17 @@ fn v1_voxels(s: &Value, st: &Value, snapshot_type: i64) -> Option<Voxels> {
     } else {
         mx - mn + 1
     };
-    let ds = s.get("ds").and_then(Value::as_data).unwrap_or(&[]);
+    let ds = match s.get("ds") {
+        Some(Value::Data(d)) => d.clone(),
+        _ => Arc::from([]),
+    };
     if !ds.len().is_multiple_of(2) || (ds.len() / 2) as i64 != expected {
         return None;
     }
     Some(if expected > 0 {
         Voxels::Span {
             first: (if selection { smn } else { mn }) as u16,
-            bytes: ds.to_vec(),
+            bytes: ds,
         }
     } else {
         Voxels::Absent
@@ -1370,7 +1375,7 @@ fn generated(s: &Snapshot) -> Cbor {
     ];
     let mut storage = vec![(text("id"), Cbor::Map(id)), (text("st"), Cbor::Map(stats))];
     if let Voxels::Span { bytes, .. } = &s.voxels {
-        storage.push((text("ds"), Cbor::Bytes(bytes.clone())));
+        storage.push((text("ds"), Cbor::Bytes(bytes.to_vec())));
     }
     if let Voxels::Empty { .. } = &s.voxels {
         storage.push((text("ds"), Cbor::Bytes(Vec::new())));
@@ -1455,7 +1460,7 @@ mod tests {
             s[0].voxels,
             Voxels::Span {
                 first: 0,
-                bytes: vec![2, 9]
+                bytes: Arc::from([2, 9])
             }
         );
         let mut damaged = bytes.clone();
@@ -1551,6 +1556,29 @@ mod tests {
             out.extend([0xff; 8]);
         }
         out
+    }
+
+    #[test]
+    fn descriptors_share_one_blob() {
+        let mut sidx = 3u32.to_le_bytes().to_vec();
+        for _ in 0..3 {
+            sidx.extend(0i32.to_le_bytes());
+            sidx.extend([0, 0, 0, 4, 0, 0, 2, 0, 2, 0]);
+            sidx.extend(0u32.to_le_bytes());
+            sidx.extend(4u32.to_le_bytes());
+            sidx.extend(crc32c(&[0; 4], 0).to_le_bytes());
+        }
+        sidx.extend([0; 27]);
+        let s = read_history(&history(&[(SDAT, &[0; 4], None), (SIDX, &sidx, None)])).unwrap();
+        let spans: Vec<&Arc<[u8]>> = s
+            .iter()
+            .filter_map(|s| match &s.voxels {
+                Voxels::Span { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spans.len(), 3);
+        assert!(spans.iter().all(|b| Arc::ptr_eq(b, spans[0])));
     }
 
     #[test]
