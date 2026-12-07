@@ -1276,12 +1276,24 @@ def _length_varint(r):
     _fail("invalid compact length")
 
 
-class _Gate:
-    """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
-    1 MiB, and at most 1 GiB inflated across the file."""
+class _Budget:
+    """Bytes inflated from a scene's object data files, which share 1 GiB between them."""
 
     def __init__(self):
-        self.seen, self.total = set(), 0
+        self.used = 0
+
+    def take(self, n):
+        self.used += n
+        if self.used > LIMIT:
+            _fail("scene data inflates past 1 GiB")
+
+
+class _Gate:
+    """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
+    1 MiB, and at most 1 GiB inflated across the file, which also counts against the scene's budget."""
+
+    def __init__(self, budget=None):
+        self.seen, self.total, self.budget = set(), 0, budget or _Budget()
 
     def check(self, name, raw, inflated):
         group = "MASK" if name == "SMSK" else name
@@ -1295,9 +1307,10 @@ class _Gate:
             self.total += raw
             if self.total > LIMIT:
                 _fail("records inflate past 1 GiB")
+            self.budget.take(raw)
 
 
-def _compact_records(data, expected):
+def _compact_records(data, expected, budget=None):
     kind = {0x80: "OBJC", 0xC0: "OSNP"}.get(data[4] & 0xC0)
     if kind != expected:
         _fail("expected container kind %s, found %s" % (expected, kind))
@@ -1305,7 +1318,7 @@ def _compact_records(data, expected):
     r = _Reader(data, 4)
     records = []
     count = 0
-    gate = _Gate()
+    gate = _Gate(budget)
     while True:
         start = r.at
         tag = r.u8()
@@ -1353,7 +1366,7 @@ def _compact_records(data, expected):
             return records
 
 
-def _vxc_records(data, expected):
+def _vxc_records(data, expected, budget=None):
     if len(data) < 32:
         _fail("truncated container header")
     major, _, kind, _, _, count, checksum = struct.unpack_from("<HH4sIQII", data, 4)
@@ -1369,7 +1382,7 @@ def _vxc_records(data, expected):
     if count > (len(data) - 32) // 32:
         _fail("record count exceeds data")
     records = []
-    gate = _Gate()
+    gate = _Gate(budget)
     for _ in range(count):
         name, flags, stored, raw, crc, _ = struct.unpack("<4sIQQII", r.take(32, "record header"))
         name = name.decode("latin-1")
@@ -1399,10 +1412,10 @@ def _vxc_records(data, expected):
     return records
 
 
-def _object_records(data, expected):
+def _object_records(data, expected, budget=None):
     if len(data) >= 5 and data[4] & 0xC0 in (0x80, 0xC0):
-        return "compact", _compact_records(data, expected)
-    return "vxc", _vxc_records(data, expected)
+        return "compact", _compact_records(data, expected, budget)
+    return "vxc", _vxc_records(data, expected, budget)
 
 
 # MARK: Original encoding (SPEC §9)
@@ -1579,12 +1592,14 @@ def _v1_snapshot(entry):
     return snapshot
 
 
-def _inflate_v1(data):
+def _inflate_v1(data, budget=None):
     if data.startswith(PLIST):
         return bytes(data)
     plist, _ = lzfse_decode(data, LIMIT)
     if not plist.startswith(PLIST):
         _fail("expected binary plist")
+    if budget:
+        budget.take(len(plist))
     return plist
 
 
@@ -1668,11 +1683,11 @@ def _legacy_voxels(root):
     return cells
 
 
-def read_contents(data):
+def read_contents(data, budget=None):
     """Decode an object contents or saved selection file in any encoding."""
     data = bytes(data)
     if data.startswith(MAGIC):
-        encoding, records = _object_records(data, "OBJC")
+        encoding, records = _object_records(data, "OBJC", budget)
         metadata = [p for t, p in records if t == "META"]
         if len(metadata) != 1 or not metadata[0].startswith(PLIST):
             _fail("object metadata")
@@ -1680,8 +1695,10 @@ def read_contents(data):
         if not isinstance(root, dict):
             _fail("object metadata")
         return ObjectContents(encoding, root, metadata[0], _snapshots(records))
-    encoding = "plist" if data.startswith(PLIST) else "original"
-    plist = _inflate_v1(data)
+    return _v1_contents("plist" if data.startswith(PLIST) else "original", _inflate_v1(data, budget))
+
+
+def _v1_contents(encoding, plist):
     root = plist_loads(plist)
     if not isinstance(root, dict):
         _fail("object contents")
@@ -1970,6 +1987,28 @@ class _Package(Mapping):
 _ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, ValueError, OSError)
 
 
+def _zip_directory(data):
+    """Whether the central directory starts at the end record's offset, holds exactly its number of entries and ends
+    where the end record (or the Zip64 end record) starts."""
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 22 - 0xFFFF), len(data) - 18)
+    if end < 0:
+        return False
+    count, size, at = struct.unpack_from("<HII", data, end + 10)
+    if end >= 20 and data[end - 20:end - 16] == b"PK\x06\x07":
+        end, = struct.unpack_from("<Q", data, end - 12)
+        if data[end:end + 4] != b"PK\x06\x06" or end + 56 > len(data):
+            return False
+        count, size, at = struct.unpack_from("<QQQ", data, end + 32)
+    if at + size != end:
+        return False
+    for _ in range(count):
+        if at + 46 > end or data[at:at + 4] != b"PK\x01\x02":
+            return False
+        names, extra, comment = struct.unpack_from("<HHH", data, at + 28)
+        at += 46 + names + extra + comment
+    return at == end
+
+
 def _package_files(path):
     path = Path(path)
     if path.is_dir():
@@ -1978,6 +2017,8 @@ def _package_files(path):
     data = path.read_bytes()
     if not data.startswith(b"PK\x03\x04"):
         _fail("not a scene directory or ZIP archive")
+    if not _zip_directory(data):
+        _fail("invalid ZIP archive: the central directory is not where its end record says")
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
         names = [i for i in archive.infolist() if not i.filename.endswith("/")]
@@ -2007,15 +2048,20 @@ def _node(raw, is_object):
                      raw.get("pid") if isinstance(raw.get("pid"), str) else None, raw.get("h") is True, raw)
 
 
-def _voxel_scndata(data):
-    if data.startswith(MAGIC) and len(data) >= 5 and data[4] & 0xC0 == 0x80:
-        return True
-    if data.startswith(b"bvx"):
-        try:
-            return b"NSKeyedArchiver" not in lzfse_decode(data, LIMIT)[0]
-        except FormatError:
-            return False
-    return False
+def _scndata_plist(data, budget):
+    """The inflated plist of an LZFSE .scndata file, or None for a mesh: inflated once, for the check and the read."""
+    if not data.startswith(b"bvx"):
+        return None
+    try:
+        plist, _ = lzfse_decode(data, LIMIT)
+    except FormatError:
+        return None
+    budget.take(len(plist))
+    if b"NSKeyedArchiver" in plist:
+        return None
+    if not plist.startswith(PLIST):
+        _fail("expected binary plist")
+    return plist
 
 
 def _plain(name):
@@ -2054,17 +2100,18 @@ def _json(data, name):
     return value
 
 
-def _object_contents(files, name):
+def _object_contents(files, name, budget):
     """(contents, status) for an object's data file. Objects that name the same file share one result."""
     if not _plain(name):
         return None, "error"
     data = files.get(name)
     if data is None:
         return None, "missing"
-    if name.endswith(".scndata") and not _voxel_scndata(data):
-        return None, "mesh"
     try:
-        return read_contents(data), "ok"
+        if name.endswith(".scndata") and not (data.startswith(MAGIC) and len(data) >= 5 and data[4] & 0xC0 == 0x80):
+            plist = _scndata_plist(data, budget)
+            return (None, "mesh") if plist is None else (_v1_contents("original", plist), "ok")
+        return read_contents(data, budget), "ok"
     except FormatError:
         return None, "error"
 
@@ -2089,11 +2136,13 @@ def read_scene(path):
     if not isinstance(raw_groups, list):
         _fail("scene.json groups is not an array")
     groups = [_node(g, False) for g in raw_groups]
-    contents, palettes = {}, {}
+    contents, palettes, budget = {}, {}, _Budget()
     for obj in objects:
         name = obj.file("data")
         if name not in contents:
-            contents[name] = _object_contents(files, name)
+            contents[name] = _object_contents(files, name, budget)
+            if budget.used > LIMIT:
+                _fail("scene data inflates past 1 GiB")
         obj.contents, obj.contents_status = contents[name]
         pal = obj.file("pal") if _plain(obj.file("pal")) else None
         settings = pal[:-4] + ".settings.vmaxpsb" if pal and pal.endswith(".png") else pal

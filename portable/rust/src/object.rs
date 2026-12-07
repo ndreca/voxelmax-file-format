@@ -6,6 +6,7 @@ use crate::cbor::{self, lookup, Cbor, Reader};
 use crate::hash::crc32c;
 use crate::plist::{self, Value};
 use crate::{bad, codec, lzfse};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Result;
 use std::sync::Arc;
@@ -102,10 +103,15 @@ pub struct Voxel {
 }
 
 pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
+    read_contents_in(bytes, &Budget::default())
+}
+
+/// Reads object contents, charging what inflates to `budget`.
+pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents> {
     if !bytes.starts_with(MAGIC) {
-        return v1_contents(bytes);
+        return v1_contents(bytes, budget);
     }
-    let (records, runs) = container(bytes, Kind::Contents)?;
+    let (records, runs) = container(bytes, Kind::Contents, budget)?;
     let metas: Vec<&Record> = records.iter().filter(|r| r.code == META).collect();
     let [meta] = metas[..] else {
         return Err(bad("object metadata must be one META record"));
@@ -125,7 +131,7 @@ pub fn read_contents(bytes: &[u8]) -> Result<Contents> {
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
-        let (records, runs) = container(bytes, Kind::History)?;
+        let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
         return snapshots(&records, &runs);
     }
     let root = plist::parse(&v1_plist(bytes)?)?;
@@ -258,14 +264,32 @@ impl Run<'_> {
 
 type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
 
-/// The checks every record passes as it is framed, before anything inflates.
+/// Bytes inflated from a scene's object data files, which share 1 GiB.
 #[derive(Default)]
-struct Gate {
-    seen: u8,
-    inflated: usize,
+pub(crate) struct Budget(Cell<usize>);
+
+impl Budget {
+    pub(crate) fn take(&self, n: usize) -> Result<()> {
+        self.0.set(self.0.get().saturating_add(n));
+        if self.spent() {
+            return Err(bad("scene data inflates past 1 GiB"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn spent(&self) -> bool {
+        self.0.get() > codec::LIMIT
+    }
 }
 
-impl Gate {
+/// The checks every record passes as it is framed, before anything inflates.
+struct Gate<'b> {
+    seen: u8,
+    inflated: usize,
+    budget: &'b Budget,
+}
+
+impl Gate<'_> {
     fn check(&mut self, code: u8, raw: usize, compressed: bool) -> Result<()> {
         let group = if code == SMSK { MASK } else { code };
         if code == SDAT {
@@ -281,6 +305,7 @@ impl Gate {
             if self.inflated > codec::LIMIT {
                 return Err(bad("records inflate past 1 GiB"));
             }
+            self.budget.take(raw)?;
         }
         Ok(())
     }
@@ -290,11 +315,11 @@ impl Gate {
     }
 }
 
-fn container(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn container<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     if bytes.len() >= 5 && bytes[4] & 0x80 != 0 {
-        compact(bytes, kind)
+        compact(bytes, kind, budget)
     } else {
-        fixed_headers(bytes, kind)
+        fixed_headers(bytes, kind, budget)
     }
 }
 
@@ -329,14 +354,18 @@ fn length(bytes: &[u8], at: &mut usize) -> Result<usize> {
     Err(bad("record length varint longer than five bytes"))
 }
 
-fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn compact<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     let prefix = if kind == Kind::Contents { 0x80 } else { 0xc0 };
     if bytes[4] & 0xc0 != prefix {
         return Err(bad("object file kind differs from its role"));
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
-    let mut gate = Gate::default();
+    let mut gate = Gate {
+        seen: 0,
+        inflated: 0,
+        budget,
+    };
     let mut at = 4;
     loop {
         let start = at;
@@ -406,7 +435,7 @@ fn compact(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     Ok((records, runs))
 }
 
-fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
+fn fixed_headers<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'a>> {
     if bytes.len() < 32 {
         return Err(bad("truncated VXC header"));
     }
@@ -430,7 +459,11 @@ fn fixed_headers(bytes: &[u8], kind: Kind) -> Result<Records<'_>> {
     }
     let mut records = Vec::new();
     let mut runs = Vec::new();
-    let mut gate = Gate::default();
+    let mut gate = Gate {
+        seen: 0,
+        inflated: 0,
+        budget,
+    };
     let mut at = 32;
     for _ in 0..count {
         let h = take(bytes, &mut at, 32)?;
@@ -1091,8 +1124,17 @@ fn foundation_value(v: &Value) -> bool {
     }
 }
 
-fn v1_contents(bytes: &[u8]) -> Result<Contents> {
-    let mut root = plist::parse(&v1_plist(bytes)?)?;
+fn v1_contents(bytes: &[u8], budget: &Budget) -> Result<Contents> {
+    let plist = v1_plist(bytes)?;
+    if !bytes.starts_with(plist::MAGIC) {
+        budget.take(plist.len())?;
+    }
+    plist_contents(&plist)
+}
+
+/// Object contents from their binary property list.
+pub(crate) fn plist_contents(plist: &[u8]) -> Result<Contents> {
+    let mut root = plist::parse(plist)?;
     if root.as_dict().is_none() {
         return Err(bad("object contents is not a dictionary"));
     }

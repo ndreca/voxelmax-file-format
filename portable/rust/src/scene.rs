@@ -249,14 +249,20 @@ fn zip_entries(bytes: &[u8]) -> Option<HashMap<String, ZipEntry>> {
         .rev()
         .find(|&i| bytes[i..].starts_with(b"PK\x05\x06"))?;
     let mut count = u64::from(u16_at(bytes, eocd + 10)?);
+    let mut size = u64::from(u32_at(bytes, eocd + 12)?);
     let mut at = u64::from(u32_at(bytes, eocd + 16)?);
+    let mut end = eocd;
     if eocd >= 20 && bytes[eocd - 20..].starts_with(b"PK\x06\x07") {
-        let record = index(u64_at(bytes, eocd - 12)?)?;
-        if !bytes.get(record..)?.starts_with(b"PK\x06\x06") {
+        end = index(u64_at(bytes, eocd - 12)?)?;
+        if !bytes.get(end..)?.starts_with(b"PK\x06\x06") {
             return None;
         }
-        count = u64_at(bytes, record + 32)?;
-        at = u64_at(bytes, record + 48)?;
+        count = u64_at(bytes, end + 32)?;
+        size = u64_at(bytes, end + 40)?;
+        at = u64_at(bytes, end + 48)?;
+    }
+    if index(at.checked_add(size)?)? != end {
+        return None;
     }
     let mut at = index(at)?;
     let mut entries = HashMap::new();
@@ -296,7 +302,7 @@ fn zip_entries(bytes: &[u8]) -> Option<HashMap<String, ZipEntry>> {
         at += 46 + entry.name.len() + field(30) + field(32);
         entries.insert(zip_name(&entry.name, entry.flags)?, entry);
     }
-    Some(entries)
+    (at == end).then_some(entries)
 }
 
 fn zip_read(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>> {
@@ -595,16 +601,32 @@ fn palette(package: &Package, pal: Option<&str>) -> Result<Palette> {
     })
 }
 
-fn voxel_scndata(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"VXC\x1a") && bytes.get(4).is_some_and(|t| t & 0xc0 == 0x80) {
-        return true;
+/// The inflated property list of an LZFSE `.scndata` file, or `None` for a
+/// mesh. It inflates once, for both the mesh check and the read.
+fn scndata_plist(bytes: &[u8], budget: &object::Budget) -> Option<Result<Vec<u8>>> {
+    if !bytes.starts_with(b"bvx") {
+        return None;
     }
-    bytes.starts_with(b"bvx")
-        && lzfse::decode(bytes, codec::LIMIT)
-            .is_ok_and(|(inflated, _)| !inflated.windows(15).any(|w| w == b"NSKeyedArchiver"))
+    let (plist, _) = lzfse::decode(bytes, codec::LIMIT).ok()?;
+    if let Err(e) = budget.take(plist.len()) {
+        return Some(Err(e));
+    }
+    if plist.windows(15).any(|w| w == b"NSKeyedArchiver") {
+        return None;
+    }
+    if !plist.starts_with(plist::MAGIC) {
+        return Some(Err(bad(
+            "expected an LZFSE-compressed binary property list",
+        )));
+    }
+    Some(Ok(plist))
 }
 
-fn contents(package: &Package, data: Option<&str>) -> Result<ObjectContents> {
+fn contents(
+    package: &Package,
+    data: Option<&str>,
+    budget: &object::Budget,
+) -> Result<ObjectContents> {
     let Some(name) = data else {
         return Ok(ObjectContents::Error(
             "the data file name names no file in the package".into(),
@@ -613,10 +635,16 @@ fn contents(package: &Package, data: Option<&str>) -> Result<ObjectContents> {
     let Some(bytes) = package.read(name)? else {
         return Ok(ObjectContents::Missing);
     };
-    if name.ends_with(".scndata") && !voxel_scndata(&bytes) {
-        return Ok(ObjectContents::Mesh);
-    }
-    Ok(match object::read_contents(&bytes) {
+    let compact = bytes.starts_with(b"VXC\x1a") && bytes.get(4).is_some_and(|t| t & 0xc0 == 0x80);
+    let read = if name.ends_with(".scndata") && !compact {
+        match scndata_plist(&bytes, budget) {
+            Some(plist) => plist.and_then(|p| object::plist_contents(&p)),
+            None => return Ok(ObjectContents::Mesh),
+        }
+    } else {
+        object::read_contents_in(&bytes, budget)
+    };
+    Ok(match read {
         Ok(c) => ObjectContents::Voxels(Box::new(c)),
         Err(e) => ObjectContents::Error(e.to_string()),
     })
@@ -783,6 +811,7 @@ impl Scene {
                 })
             })
             .collect::<Result<_>>()?;
+        let budget = object::Budget::default();
         let mut decoded: HashMap<Option<String>, Arc<ObjectContents>> = HashMap::new();
         let mut palettes: HashMap<Option<String>, Arc<Palette>> = HashMap::new();
         let objects = nodes
@@ -794,7 +823,10 @@ impl Scene {
                 let contents = match decoded.get(&key) {
                     Some(c) => c.clone(),
                     None => {
-                        let c = Arc::new(contents(package, key.as_deref())?);
+                        let c = Arc::new(contents(package, key.as_deref(), &budget)?);
+                        if budget.spent() {
+                            return Err(bad("scene data inflates past 1 GiB"));
+                        }
                         decoded.entry(key).or_insert(c).clone()
                     }
                 };
