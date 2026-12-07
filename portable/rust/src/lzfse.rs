@@ -1291,7 +1291,32 @@ mod tests {
                 8..4096 => assert!(block == b"bvxn" || block == b"bvx-"),
                 _ => assert_eq!(block, b"bvx2"),
             }
+            assert_eq!(
+                decode(&stream, src.len()).unwrap(),
+                (src.clone(), stream.len())
+            );
+            let stream = encode(&src, true);
             assert_eq!(decode(&stream, src.len()).unwrap(), (src, stream.len()));
+        }
+    }
+
+    #[test]
+    fn streamed_encoding_round_trips_across_windows() {
+        let mut seed = 7u32;
+        let src: Vec<u8> = (0..2_000_000u32)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if i % 3000 < 2000 {
+                    (i / 11 % 7) as u8
+                } else {
+                    (seed >> 24) as u8
+                }
+            })
+            .collect();
+        assert_eq!(passes(src.len(), true).len(), 4);
+        for stream in [false, true] {
+            let out = encode(&src, stream);
+            assert_eq!(decode(&out, src.len()).unwrap(), (src.clone(), out.len()));
         }
     }
 
