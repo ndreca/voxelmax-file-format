@@ -34,7 +34,7 @@
 //! OF SUCH DAMAGE.
 
 use crate::bad;
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 
 const END_OF_STREAM: u32 = 0x2478_7662;
 const UNCOMPRESSED: u32 = 0x2d78_7662;
@@ -124,7 +124,10 @@ pub fn decode(src: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
 
 fn grow(out: &[u8], n: usize, limit: usize) -> Result<()> {
     if n > limit.saturating_sub(out.len()) {
-        return Err(bad("LZFSE output exceeds its limit"));
+        return Err(Error::new(
+            ErrorKind::OutOfMemory,
+            "LZFSE output exceeds its limit",
+        ));
     }
     Ok(())
 }

@@ -150,6 +150,16 @@ def zip_scene(name, stored, data):
     (limits / name).write_bytes(out.getvalue().replace(placeholder, stored))
 
 
+def zip_end_edit(source, name, at, change):
+    """A copy of the ZIP vector `source` whose end record has the 16-bit count (at 10) or 32-bit size (at 12) of its
+    central directory raised by `change`, so the directory no longer ends where the end record starts."""
+    data = bytearray((limits / source).read_bytes())
+    end = data.rfind(b"PK\x05\x06")
+    form = "<H" if at == 10 else "<I"
+    struct.pack_into(form, data, end + at, struct.unpack_from(form, data, end + at)[0] + change)
+    (limits / name).write_bytes(bytes(data))
+
+
 def date_history(field):
     """A history entry with a plist date in `field`: Swift reads integers through NSNumber, and a date is not one."""
     item = entry({"c": 0, "s": 1, "t": 0})
@@ -198,6 +208,8 @@ real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt
 cp437-name.vmax.zip scene cp437-name.txt
 utf8-unflagged-name.vmax.zip scene utf8-unflagged-name.txt
+zip-count-high.vmax.zip scene error
+zip-size-high.vmax.zip scene error
 nonfinite.vmax scene error
 nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt
@@ -240,6 +252,8 @@ def main():
     contents = (limits.parent / "contents-selection.compact.vmaxb").read_bytes()
     zip_scene("cp437-name.vmax.zip", "Café.vmaxb".encode("cp437"), contents)
     zip_scene("utf8-unflagged-name.vmax.zip", "Café.vmaxb".encode("utf-8"), contents)
+    zip_end_edit("cp437-name.vmax.zip", "zip-count-high.vmax.zip", 10, 1)
+    zip_end_edit("cp437-name.vmax.zip", "zip-size-high.vmax.zip", 12, 1)
     scene("nonfinite.vmax", '{"v": 6, "objects": [{"id": "A", "t_p": [1e400, 0, 0]}]}')
     scene("nonfinite-animation.vmax", '{"v": 6, "objects": []}', '{"x": 1e400}')
     scene("scene-depth-101.vmax", '{"v": 6, "objects": [], "x": ' + "[" * 101 + "]" * 101 + "}")
