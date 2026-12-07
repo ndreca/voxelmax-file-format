@@ -156,7 +156,7 @@ static const char *cbor(const char *s, size_t times, const char *end) {
 }
 
 static void test_cbor(void) {
-    vmax_ctx c;
+    vmax_ctx c = {0, 0, 0};
     vmax_snapshot snaps[2];
     vmax_rec smsk;
     CHECK(!cbor("\x81", 100, "\x01"));
@@ -367,8 +367,7 @@ static void test_lzfse_block_size(void) {
  * checksum, length gives the data's length when it holds zero bytes. */
 typedef struct { const char *name, *data; uint32_t size, crc_flip; unsigned method; size_t length; } entry;
 
-static const char *scene(const entry *e, int count, vmax_scene *s) {
-    static uint8_t z[8192];
+static size_t zip(const entry *e, int count, uint8_t *z) {
     size_t at = 0, cd, offset[4];
     int i;
     for (i = 0; i < count; ++i) {
@@ -404,7 +403,68 @@ static const char *scene(const entry *e, int count, vmax_scene *s) {
     put_le(z + at + 10, (uint64_t)count, 2);
     put_le(z + at + 12, at - cd, 4);
     put_le(z + at + 16, cd, 4);
-    return vmax_scene_read_zip(z, at + 22, s);
+    return at + 22;
+}
+
+static const char *scene(const entry *e, int count, vmax_scene *s) {
+    static uint8_t z[8192];
+    return vmax_scene_read_zip(z, zip(e, count, z), s);
+}
+
+/* The central directory starts at the end record's offset, holds its entry count and ends where it starts. */
+static void test_central_directory(void) {
+    static uint8_t z[8192];
+    entry e[2] = {{"scene.json", "{\"v\":1,\"objects\":[]}", 0, 0, 0, 0}, {"a.vmaxb", "x", 0, 0, 0, 0}};
+    vmax_scene s;
+    size_t n = zip(e, 2, z);
+    CHECK(!vmax_scene_read_zip(z, n, &s));
+    vmax_scene_free(&s);
+    z[n - 12] = 3;
+    CHECK(same(vmax_scene_read_zip(z, n, &s), "truncated zip central directory"));
+    z[n - 12] = 1;
+    CHECK(same(vmax_scene_read_zip(z, n, &s), "zip central directory holds more than its entry count"));
+    z[n - 12] = 2;
+    ++z[n - 10];
+    CHECK(same(vmax_scene_read_zip(z, n, &s), "zip central directory does not end at its end record"));
+    --z[n - 10];
+    memmove(z + 4, z, n);
+    CHECK(same(vmax_scene_read_zip(z, n + 4, &s), "zip central directory does not end at its end record"));
+}
+
+/* Charged before inflating: an LZ4 META declaring 600 MiB, then a SIDX. Two such files pass the scene's 1 GiB. */
+static void test_scene_budget(void) {
+    static uint8_t data[128];
+    static const char one[] = "{\"v\":1,\"objects\":[{\"id\":\"a\",\"data\":\"a.vmaxb\"},{\"id\":\"b\",\"data\":\"a.vmaxb\"}]}";
+    static const char two[] = "{\"v\":1,\"objects\":[{\"id\":\"a\",\"data\":\"a.vmaxb\"},{\"id\":\"b\",\"data\":\"b.vmaxb\"}]}";
+    entry e[3] = {{"scene.json", one, 0, 0, 0, 0}, {"a.vmaxb", NULL, 0, 0, 0, 0}, {"b.vmaxb", NULL, 0, 0, 0, 0}};
+    vmax_record r;
+    vmax_scene s;
+    size_t n = 4;
+    memcpy(data, "VXC\032", 4);
+    memset(&r, 0, sizeof r);
+    r.kind = VMAX_CONTENTS;
+    r.type = VMAX_META;
+    r.codec = VMAX_LZ4;
+    r.more = 1;
+    r.decoded_size = 600u << 20;
+    r.stored = (const uint8_t *)"garbage!";
+    r.size = 8;
+    n += vmax_write_record(data + n, sizeof data - n, &r);
+    r.type = VMAX_SIDX;
+    r.codec = VMAX_RAW;
+    r.more = 0;
+    r.decoded_size = 0;
+    r.stored = (const uint8_t *)"\0\0\0\0";
+    r.size = 4;
+    n += vmax_write_record(data + n, sizeof data - n, &r);
+    e[1].data = e[2].data = (const char *)data;
+    e[1].length = e[2].length = n;
+    CHECK(!scene(e, 3, &s) && s.object_count == 2 && s.objects[0].contents_state == VMAX_CONTENTS_ERROR &&
+          s.objects[1].contents_state == VMAX_CONTENTS_ERROR);
+    vmax_scene_free(&s);
+    e[0].data = two;
+    CHECK(same(scene(e, 3, &s), "scene data inflates past 1 GiB"));
+    CHECK(!same(object(data, n, VMAX_CONTENTS), "scene data inflates past 1 GiB"));
 }
 
 static int scene_ok(const char *json) {
@@ -657,6 +717,8 @@ int main(void) {
     test_metadata_stream();
     test_lzfse_block_size();
     test_scenes();
+    test_central_directory();
+    test_scene_budget();
     test_shared_files();
     test_special_files();
     test_original();

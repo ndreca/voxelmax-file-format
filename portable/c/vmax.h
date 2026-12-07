@@ -2016,7 +2016,8 @@ static int vmax_cbor_encode(const vmax_value *v, vmax_buf *out, int depth) {
                      (uint32_t)(uint8_t)(s)[2] << 16 | (uint32_t)(uint8_t)(s)[3] << 24)
 #define VMAX_CHUNK_VOXELS 32768
 
-typedef struct { vmax_arena *a; size_t budget; } vmax_ctx;
+/* inflated: bytes inflated from compressed records and original streams, as a scene counts them */
+typedef struct { vmax_arena *a; size_t budget; uint64_t inflated; } vmax_ctx;
 /* An SDAT run keeps its stored bytes until a snapshot first reaches it; p is NULL until then. */
 typedef struct { uint32_t type; const uint8_t *p; size_t n; const uint8_t *stored; size_t stored_n; unsigned codec; } vmax_rec;
 
@@ -2104,16 +2105,16 @@ static const char *vmax_push_rec(vmax_recs *l, uint32_t type, const uint8_t *p, 
     return NULL;
 }
 
-typedef struct { unsigned seen; uint64_t total; } vmax_gate;
-
 /* Checked as each record is framed, before anything inflates: at most one META, SIDX and mask record, SDAT runs of
  * 1 byte to 1 MiB, and at most 1 GiB declared across the compressed records. */
-static const char *vmax_gate_check(vmax_gate *g, uint32_t type, uint64_t raw, int inflated) {
+static const char *vmax_gate_check(vmax_ctx *c, unsigned *seen, uint32_t type, uint64_t raw, int inflated) {
     unsigned bit = type == VMAX_4CC("META") ? 1 : type == VMAX_4CC("SIDX") ? 2 : type == VMAX_4CC("SDAT") ? 0 : 4;
     if (!bit && (!raw || raw > (1u << 20))) return "invalid snapshot run length";
-    if (g->seen & bit) return "duplicate record";
-    g->seen |= bit;
-    if (inflated && (g->total += raw) > VMAX_LIMIT) return "records inflate past 1 GiB";
+    if (*seen & bit) return "duplicate record";
+    *seen |= bit;
+    if (!inflated) return NULL;
+    if (raw > VMAX_LIMIT - c->inflated) return "records inflate past 1 GiB";
+    c->inflated += raw;
     return NULL;
 }
 
@@ -2138,7 +2139,7 @@ static const char *vmax_compact(vmax_ctx *c, const uint8_t *d, size_t n, unsigne
     static const char names[6][5] = {"NONE", "META", "SIDX", "SDAT", "SMSK", "MASK"};
     size_t at = 0;
     vmax_record r;
-    vmax_gate gate = {0, 0};
+    unsigned seen = 0;
     if ((unsigned)(d[4] >> 6) != kind) return "object file of the other kind";
     do {
         const uint8_t *payload;
@@ -2150,10 +2151,10 @@ static const char *vmax_compact(vmax_ctx *c, const uint8_t *d, size_t n, unsigne
         type = VMAX_4CC(names[r.type]);
         if (r.decoded_size == VMAX_UNKNOWN_SIZE) {
             if (r.size < 8) return "short metadata stream";
-            if ((error = vmax_inflate_lzfse(c, r.stored, r.size, (size_t)(VMAX_LIMIT - gate.total), 1, &payload, &size)) ||
-                (error = vmax_gate_check(&gate, type, size, 1)) || (error = vmax_push_rec(out, type, payload, size)))
+            if ((error = vmax_inflate_lzfse(c, r.stored, r.size, (size_t)(VMAX_LIMIT - c->inflated), 1, &payload, &size)) ||
+                (error = vmax_gate_check(c, &seen, type, size, 1)) || (error = vmax_push_rec(out, type, payload, size)))
                 return error;
-        } else if ((error = vmax_gate_check(&gate, type, r.decoded_size, r.codec != VMAX_RAW)) ||
+        } else if ((error = vmax_gate_check(c, &seen, type, r.decoded_size, r.codec != VMAX_RAW)) ||
                    (error = vmax_add_record(c, out, type, r.stored, r.size, r.decoded_size, r.codec)))
             return error;
     } while (r.more);
@@ -2169,7 +2170,7 @@ static int vmax_known(uint32_t type, unsigned kind) {
 static const char *vmax_fixed(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kind, vmax_recs *out) {
     size_t at = 32;
     uint32_t count, i;
-    vmax_gate gate = {0, 0};
+    unsigned seen = 0;
     if (n < 32) return "truncated container header";
     if (vmax_le16(d + 4) > 2) return "newer container major version";
     if (!VMAX_CHECKSUM_OK(vmax_crc32c(d, 28, 0), vmax_le32(d + 28))) return "container header checksum mismatch";
@@ -2198,7 +2199,7 @@ static const char *vmax_fixed(vmax_ctx *c, const uint8_t *d, size_t n, unsigned 
         if (((flags >> 8) & 0xff) > 3) return "unknown codec id";
         if (!(flags & 2) && raw != stored) return "record raw length differs from stored length";
         if (!vmax_known(type, kind)) continue;
-        if ((error = vmax_gate_check(&gate, type, raw, flags & 2)) ||
+        if ((error = vmax_gate_check(c, &seen, type, raw, flags & 2)) ||
             (error = vmax_add_record(c, out, type, p, (size_t)stored, raw, flags & 2 ? (flags >> 8) & 0xff : VMAX_RAW)))
             return error;
     }
@@ -2996,6 +2997,7 @@ static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_v
     if (n < 8 || memcmp(d, "bplist00", 8)) {
         if (vmax_inflate_lzfse(c, d, n, VMAX_BUDGET, 0, &p, &size) || size < 8 || memcmp(p, "bplist00", 8))
             return "expected a binary property list";
+        c->inflated += size;
     }
     if ((error = vmax_bplist_parse(p, size, c->a, root))) return error;
     return NULL;
@@ -3094,16 +3096,19 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
 
 /* Object API */
 
-const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
+static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out,
+                                    uint64_t *inflated) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
     uint8_t *copy;
     const char *error = NULL;
     memset(out, 0, sizeof *out);
+    *inflated = 0;
     if (kind != VMAX_CONTENTS && kind != VMAX_HISTORY) return "unknown object kind";
     out->kind = kind;
     if (!(c.a = vmax_arena_new())) return "out of memory";
     c.budget = VMAX_BUDGET;
+    c.inflated = 0;
     out->owner = c.a;
     if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) error = "out of memory";
     else if (size) memcpy(copy, data, size);
@@ -3126,7 +3131,13 @@ const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vm
     free(recs.r);
     if (!error && kind == VMAX_CONTENTS) out->legacy = vmax_version(out->metadata) < 4;
     if (error) vmax_object_free(out);
+    *inflated = c.inflated;
     return error;
+}
+
+const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
+    uint64_t inflated;
+    return vmax_object_load(data, size, kind, out, &inflated);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -4067,8 +4078,8 @@ static const char *vmax_zip_cp437(vmax_arena *a, vmax_zip_entry *e) {
 }
 
 static const char *vmax_zip_index(vmax_ctx *c, const uint8_t *z, size_t n, vmax_source *src) {
-    size_t eocd, at, end, count = 0, cap = 0, i, window, name_n = 0, extra_n = 0, comment_n = 0;
-    uint64_t size, offset, location, total;
+    size_t eocd, at, end, count = 0, cap = 0, i, window, name_n, extra_n, comment_n;
+    uint64_t size, offset, location, entries;
     if (n < 22) return "not a zip archive";
     if (vmax_le32(z + n - 22) == UINT32_C(0x06054b50) && !vmax_le16(z + n - 2)) eocd = n - 22;
     else {
@@ -4077,32 +4088,34 @@ static const char *vmax_zip_index(vmax_ctx *c, const uint8_t *z, size_t n, vmax_
         }
         if (vmax_le32(z + eocd) != UINT32_C(0x06054b50) || n - eocd < 22) return "zip end of central directory not found";
     }
+    entries = vmax_le16(z + eocd + 10);
     size = vmax_le32(z + eocd + 12);
     offset = vmax_le32(z + eocd + 16);
     location = eocd;
     if (eocd >= 20 && vmax_le32(z + eocd - 20) == UINT32_C(0x07064b50)) {
         if (vmax_le32(z + eocd - 16) || vmax_le32(z + eocd - 4) > 1) return "multi-disk zip archives are not supported";
         if (eocd >= 76 && vmax_le32(z + eocd - 76) == UINT32_C(0x06064b50)) {
+            entries = vmax_le64(z + eocd - 76 + 32);
             size = vmax_le64(z + eocd - 76 + 40);
             offset = vmax_le64(z + eocd - 76 + 48);
             location = eocd - 76;
         }
     }
-    if (size > location) return "malformed zip central directory";
-    at = (size_t)(location - size);
+    if (size > location || offset != location - size) return "zip central directory does not end at its end record";
+    at = (size_t)offset;
     end = (size_t)location;
     src->zip = z;
     src->zip_n = n;
-    for (total = 0; total < size; total += 46 + name_n + extra_n + comment_n) {
+    for (; entries; --entries) {
         vmax_zip_entry *e;
         const uint8_t *h = z + at;
-        size_t got;
         const char *error;
         if (end - at < 46) return "truncated zip central directory";
         if (vmax_le32(h) != UINT32_C(0x02014b50)) return "malformed zip central directory";
         name_n = vmax_le16(h + 28);
         extra_n = vmax_le16(h + 30);
         comment_n = vmax_le16(h + 32);
+        if (name_n + extra_n + comment_n > end - at - 46) return "truncated zip central directory";
         if (h[6] > 63) return "unsupported zip version";
         if (count == cap) {
             size_t grown = cap ? 2 * cap : 16;
@@ -4122,23 +4135,18 @@ static const char *vmax_zip_index(vmax_ctx *c, const uint8_t *z, size_t n, vmax_
         e->size = vmax_le32(h + 24);
         e->offset = vmax_le32(h + 42);
         at += 46;
-        got = name_n < end - at ? name_n : end - at;
         e->raw = z + at;
-        e->raw_n = got;
+        e->raw_n = name_n;
         e->name = e->raw;
-        e->name_n = got && memchr(e->raw, 0, got) ? (size_t)((const uint8_t *)memchr(e->raw, 0, got) - e->raw) : got;
-        if ((e->flags & 0x800) && !vmax_utf8_valid(e->raw, got)) return "invalid UTF-8 zip entry name";
+        e->name_n = name_n && memchr(e->raw, 0, name_n) ? (size_t)((const uint8_t *)memchr(e->raw, 0, name_n) - e->raw) : name_n;
+        if ((e->flags & 0x800) && !vmax_utf8_valid(e->raw, name_n)) return "invalid UTF-8 zip entry name";
         if (!(e->flags & 0x800) && (error = vmax_zip_cp437(c->a, e))) return error;
-        at += got;
-        got = extra_n < end - at ? extra_n : end - at;
-        if ((error = vmax_zip_extra(e, z + at, got))) return error;
-        at += got;
-        at += comment_n < end - at ? comment_n : end - at;
-        e->offset = e->offset > UINT64_MAX - (location - size) || e->offset + (location - size) < offset
-                        ? UINT64_MAX
-                        : e->offset + (location - size) - offset;
+        at += name_n;
+        if ((error = vmax_zip_extra(e, z + at, extra_n))) return error;
+        at += extra_n + comment_n;
         ++count;
     }
+    if (at != end) return "zip central directory holds more than its entry count";
     src->entry_count = count;
     if (count && !(src->sorted = (vmax_zip_entry **)vmax_alloc_array(c->a, count, sizeof *src->sorted))) return "out of memory";
     for (i = 0; i < count; ++i) src->sorted[i] = &src->entries[i];
@@ -4224,6 +4232,8 @@ static const char vmax_too_large[] = "scene files exceed the reader's budget";
 static int vmax_read_regular(const char *path, size_t limit, uint8_t **data, size_t *size) {
     vmax_buf b = {0, 0, 0};
     int r = 0;
+    *data = NULL;
+    *size = 0;
 #ifdef VMAX_POSIX
     struct stat st;
     long got = 1;
@@ -4410,6 +4420,8 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
     const uint8_t *data;
     size_t n;
     const char *error = NULL;
+    vmax_buf b = {0, 0, 0};
+    uint64_t inflated = 0, file = 0;
     int r;
     if (!vmax_plain_name(name)) {
         o->contents_state = VMAX_CONTENTS_ERROR;
@@ -4423,22 +4435,22 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
     }
     if (name->n >= 8 && !memcmp(name->s + name->n - 8, ".scndata", 8)) {
         int voxels = n >= 5 && !memcmp(data, "VXC\032", 4) && (data[4] & 0xc0) == 0x80;
-        if (!voxels && n >= 3 && !memcmp(data, "bvx", 3)) {
-            vmax_buf b = {0, 0, 0};
+        if (!voxels && n >= 3 && !memcmp(data, "bvx", 3) && !vmax_lzfse(data, n, &b, c->budget < VMAX_LIMIT ? c->budget : VMAX_LIMIT)) {
             size_t i;
-            if (!vmax_lzfse(data, n, &b, c->budget < VMAX_LIMIT ? c->budget : VMAX_LIMIT))
-                for (voxels = 1, i = 0; b.n >= 15 && i <= b.n - 15 && voxels; ++i)
-                    if (!memcmp(b.p + i, "NSKeyedArchiver", 15)) voxels = 0;
-            free(b.p);
+            for (voxels = 1, i = 0; b.n >= 15 && i <= b.n - 15 && voxels; ++i)
+                if (!memcmp(b.p + i, "NSKeyedArchiver", 15)) voxels = 0;
+            inflated = b.n;
+            data = b.p;
+            n = b.n;
         }
-        if (!voxels) {
-            o->contents_state = VMAX_CONTENTS_MESH;
-            return NULL;
-        }
+        if (!voxels) o->contents_state = VMAX_CONTENTS_MESH;
     }
-    if ((o->contents_error = vmax_object_read(data, n, VMAX_CONTENTS, &o->contents)))
+    if (o->contents_state != VMAX_CONTENTS_MESH &&
+        (o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents, &file)))
         o->contents_state = VMAX_CONTENTS_ERROR;
-    return NULL;
+    free(b.p);
+    c->inflated += inflated + file;
+    return c->inflated > VMAX_BUDGET ? "scene data inflates past 1 GiB" : NULL;
 }
 
 /* For each object, the first object whose key names the same file: a package file is decoded once per scene. */
@@ -4556,6 +4568,7 @@ static const char *vmax_scene_begin(vmax_scene *out, vmax_ctx *c) {
     memset(out, 0, sizeof *out);
     if (!(c->a = vmax_arena_new())) return "out of memory";
     c->budget = VMAX_BUDGET;
+    c->inflated = 0;
     out->owner = c->a;
     return NULL;
 }
