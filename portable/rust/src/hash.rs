@@ -61,35 +61,117 @@ fn slicing(seed: u32, bytes: &[u8]) -> u32 {
     update(&t[0], !c, rest)
 }
 
+const fn multiply(mut a: u32, mut b: u32) -> u32 {
+    let mut p = 0;
+    while a != 0 {
+        if a & 0x8000_0000 != 0 {
+            p ^= b;
+        }
+        a <<= 1;
+        b = if b & 1 != 0 {
+            (b >> 1) ^ 0x82f6_3b78
+        } else {
+            b >> 1
+        };
+    }
+    p
+}
+
+/// `t[k][b]` is the CRC register `b << 8k` after `n` more zero bytes.
+const fn zeros(n: usize) -> [[u32; 256]; 4] {
+    let mut x = 1u32 << 31;
+    let mut square = 1u32 << 30;
+    let mut bits = n * 8;
+    while bits != 0 {
+        if bits & 1 != 0 {
+            x = multiply(square, x);
+        }
+        square = multiply(square, square);
+        bits >>= 1;
+    }
+    let mut t = [[0u32; 256]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut b = 0;
+        while b < 256 {
+            t[k][b] = multiply(x, (b as u32) << (8 * k));
+            b += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+const LONG: usize = 8192;
+const SHORT: usize = 256;
+static LONG_ZEROS: [[u32; 256]; 4] = zeros(LONG);
+static SHORT_ZEROS: [[u32; 256]; 4] = zeros(SHORT);
+
+fn shift(t: &[[u32; 256]; 4], c: u32) -> u32 {
+    t[0][(c & 0xff) as usize]
+        ^ t[1][(c >> 8 & 0xff) as usize]
+        ^ t[2][(c >> 16 & 0xff) as usize]
+        ^ t[3][(c >> 24) as usize]
+}
+
+/// Three streams at once hide the latency of the CRC instruction; the
+/// register of the first stream then moves past the other two.
+#[inline(always)]
+fn interleaved(
+    seed: u32,
+    mut bytes: &[u8],
+    word: impl Fn(u32, u64) -> u32,
+    byte: impl Fn(u32, u8) -> u32,
+) -> u32 {
+    let mut c = !seed;
+    for (size, t) in [(LONG, &LONG_ZEROS), (SHORT, &SHORT_ZEROS)] {
+        while bytes.len() >= 3 * size {
+            let (a, rest) = bytes.split_at(size);
+            let (b, rest) = rest.split_at(size);
+            let (d, rest) = rest.split_at(size);
+            let (mut c1, mut c2) = (0, 0);
+            for ((x, y), z) in a
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<8>().0)
+                .zip(d.as_chunks::<8>().0)
+            {
+                c = word(c, u64::from_le_bytes(*x));
+                c1 = word(c1, u64::from_le_bytes(*y));
+                c2 = word(c2, u64::from_le_bytes(*z));
+            }
+            c = shift(t, shift(t, c) ^ c1) ^ c2;
+            bytes = rest;
+        }
+    }
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        c = word(c, u64::from_le_bytes(*w));
+    }
+    for &b in rest {
+        c = byte(c, b);
+    }
+    !c
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 fn hardware(seed: u32, bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
-    let (words, rest) = bytes.as_chunks::<8>();
-    let mut c = !seed;
-    for w in words {
-        c = __crc32cd(c, u64::from_le_bytes(*w));
-    }
-    for &b in rest {
-        c = __crc32cb(c, b);
-    }
-    !c
+    interleaved(seed, bytes, |c, w| __crc32cd(c, w), |c, b| __crc32cb(c, b))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 fn hardware(seed: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
-    let (words, rest) = bytes.as_chunks::<8>();
-    let mut c = u64::from(!seed);
-    for w in words {
-        c = _mm_crc32_u64(c, u64::from_le_bytes(*w));
-    }
-    let mut c = c as u32;
-    for &b in rest {
-        c = _mm_crc32_u8(c, b);
-    }
-    !c
+    interleaved(
+        seed,
+        bytes,
+        |c, w| _mm_crc32_u64(u64::from(c), w) as u32,
+        |c, b| _mm_crc32_u8(c, b),
+    )
 }
 
 /// CRC-32C with the seed convention of SPEC §4: `crc32c(header, crc32c(payload, 0))`.
@@ -253,6 +335,25 @@ mod tests {
             }
             c
         })
+    }
+
+    #[test]
+    fn interleaved_streams_match_one_stream_up_to_64_kib() {
+        let mut x = 7u32;
+        let bytes: Vec<u8> = (0..65536 + 8)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 24) as u8
+            })
+            .collect();
+        for n in 0..=65536 {
+            let (seed, b) = (
+                (n as u32).wrapping_mul(0x9e37_79b9),
+                &bytes[n % 8..n % 8 + n],
+            );
+            assert_eq!(crc32c(b, seed), slicing(seed, b), "{n}");
+        }
+        assert_eq!(shift(&SHORT_ZEROS, !0), !slicing(0, &[0; SHORT]));
     }
 
     #[test]
