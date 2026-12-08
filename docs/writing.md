@@ -9,7 +9,25 @@ This guide covers the choices a writer makes that [the specification](../SPEC.md
 | Records stored raw or with LZFSE, and every original-encoding and plist file | Swift's `VXSceneFormat` writer, and every portable writer |
 | Records stored with LZ4 | Every portable writer. Swift uses Apple's LZ4 encoder, which is not public, so its LZ4 bytes differ; the decompressed payloads are the same. |
 
-Converting a compact file to the compact encoding returns the input unchanged. A writer refuses (writes nothing) when its own reader would refuse the result, for example a snapshot that cannot be written in the original encoding because its stats do not cover its voxels.
+Converting a compact file to the compact encoding returns the input unchanged. A writer refuses (writes nothing) when its own reader would refuse the result, and when the result would hold fewer voxels than it was given.
+
+## What a writer refuses
+
+In every encoding, before writing anything:
+- metadata that is not a binary property list dictionary, or is over 1 GiB;
+- a session outside the signed 32-bit range, a chunk of 4096 or more, or a type of 256 or more;
+- an odd number of voxel bytes, or `first` plus the voxel count past 32768;
+- a layer mask that is not 0 or 256 bytes;
+- a snapshot's extras that are not exactly one CBOR map on their own;
+- a statistic outside 64 bits;
+- packed data past 4 GiB, or more than 1 GiB in compressed records.
+
+In the original and plist encodings only:
+- a snapshot whose statistics do not cover its voxels, which the reader would refuse (§9);
+- a snapshot that holds any voxel pair other than (0, 0) while its statistics count no voxels: `count` is 0, or for type 5, `count` or `scount` is 0. The reader would drop its voxels. Statistics that are wrong but not zero are written as given, as Swift writes them;
+- a property list its reader would refuse. In particular, strings and data must not pass 64 times the property list's size plus 64 MiB, counted as the reader counts them: every time a shared value is reached, dictionary keys included, and strings at their stored width (one byte per ASCII character, two per UTF-16 unit). Identical snapshots share one data value, so 4,096 identical full chunks pass this budget. The Python reference reads its property list back before compressing it.
+
+On the command line, `convert` and `convert-scene` also refuse special files and leave nothing behind when a write fails ([Command line and scenes](#command-line-and-scenes)).
 
 ## Compact files
 
@@ -125,7 +143,7 @@ Every writer's command line takes the same arguments (`convert_scene` in Python)
 - `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. It writes a temporary file beside OUT and renames it, so a refusal or a failed write exits 1 with a message and leaves no OUT.
 - `convert-scene (compact|original) IN_DIR OUT_DIR` writes a converted copy of a scene directory. OUT_DIR must not exist.
   - It converts every `contents{N}.vmaxb`, `contents{N}.selection.vmaxb` and `history{N}.vmaxhvsb`, and every `contents{N}.scndata` that holds voxel contents ([history](history.md#imported-meshes-and-textures)). It leaves a file as it is when it is empty or already in the target encoding: compact for compact, not compact for original. A file that does not read refuses the scene.
-  - It copies every other file byte for byte. Every file, `scene.json` included, must be a regular file once links are followed, as for the reader. It opens files without blocking, so a FIFO or a device refuses the scene at once. It refuses a link to a directory.
+  - It copies every other file byte for byte. It reads `scene.json` first. Every file, `scene.json` included, must be a regular file once links are followed, as for the reader: it follows a link to a regular file, and refuses a FIFO, a device, a dangling link, a link to anything else, a link to a directory, and a directory named `scene.json` or like an object file. It opens files without blocking, so a FIFO or a device refuses the scene at once.
   - Then it changes only the digits of `v` in `scene.json`, the value of the top-level key `v`: to compact, 3, 4 and 5 become 6; to original, 6 becomes 5. It refuses any `v` outside 0–6, and below 3 for compact.
   - It builds the copy in a temporary directory beside OUT_DIR and renames it at the end, so a refusal leaves no OUT_DIR.
 

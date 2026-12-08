@@ -3602,7 +3602,8 @@ def convert_scene(source, target, encoding):
     that holds voxel contents, unless the file is empty or already compact (to compact) or not compact (to original).
     Copies every other file byte for byte. Then changes only the digits of `v` in scene.json: to compact, versions 3
     to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Every file must
-    be a regular file once links are followed, as the reader requires; a link to a directory is refused. Builds the copy
+    be a regular file once links are followed, as the reader requires; a link to a directory, and a directory named
+    like scene.json or an object file, are refused. Builds the copy
     in a temporary directory beside `target` and renames it at the end, so a refusal leaves no `target`."""
     source, target = Path(source), Path(target)
     if encoding not in ("compact", "original"):
@@ -3619,7 +3620,8 @@ def convert_scene(source, target, encoding):
             root = Path(root)
             (staged / root.relative_to(source)).mkdir()
             for name in folders:
-                if (root / name).is_symlink():
+                if (root / name).is_symlink() or root == source and (
+                        name == "scene.json" or _SCENE_OBJECT_FILE.fullmatch(name)):
                     _fail("%s is not a regular file" % name)
             for name in names:
                 data = _regular_bytes(root / name)
