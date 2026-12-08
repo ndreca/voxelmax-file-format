@@ -172,6 +172,8 @@ The converter uses CBOR text for plist keys and strings, bytes for Data, arrays,
 
 The original on-disk file is one LZFSE-compressed Apple binary property list. The top-level value of an active snapshot history is an array of snapshot entries. The top-level value of object contents is a dictionary. A contents file has its own numeric `v`, independent of the scene version. The following are the object keys used by the app. Keep other keys and their nested values if rewriting the file.
 
+Readers check the whole property list, including keys and values the app never uses, and refuse a malformed one. This includes a repeated dictionary key and a byte above 0x7F in an ASCII string. Apple's decoder reads lazily and does not notice that damage in a value it never reaches, so Swift and the app can still read a damaged file that every portable reader refuses.
+
 | Object key | Value |
 | --- | --- |
 | `v` | Object schema version. Missing means raw version 0. Raw values 0–3 use the legacy chunk arrays. Raw value 4 introduces snapshots. |

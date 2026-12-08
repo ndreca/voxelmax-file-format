@@ -21,7 +21,7 @@ Read `MyBeacon.vmax/scene.json` to find the tower's UUID. The same UUID is the p
 | Rust | [Cargo crate](portable/rust) · [example](portable/rust/examples/vmax_summary.rs) | The same as C. Depends on `serde_json` and `miniz_oxide`. | The same as C. |
 | Python | [Python module](portable/python) · [generator](examples/make_beacon.py) | The same as C, with the standard library only (Python 3.9 or later). | The same as C. It is the reference the C and Rust writers are ported from. |
 
-Every implementation inflates LZ4, LZFSE and LZVN and parses binary property lists itself, on Linux and macOS alike; none needs an Apple library. The C, Rust and Python writers write the same bytes as each other. They match Swift's bytes except inside LZ4 records (Apple's LZ4 encoder is not public), in about one LZVN block in a thousand, and in an original file whose LZFSE stream passes 1 MiB; in each case every reader reads the same voxels. [Installation, reading and writing in each language](docs/languages.md) · [Writing object files byte for byte](docs/writing.md) · [Speed and memory against Swift](docs/performance.md)
+Every implementation inflates LZ4, LZFSE and LZVN and parses binary property lists itself, on Linux and macOS alike; none needs an Apple library. The C, Rust and Python writers write the same bytes as each other. They match Swift's bytes except inside LZ4 records (Apple's LZ4 encoder is not public), in about one LZVN block in a thousand, and in an original file whose LZFSE stream passes 1 MiB; in each case every reader reads the same voxels. [Installation, reading and writing in each language](docs/languages.md) · [Writing object files byte for byte](docs/writing.md)
 
 The readers bound the time and memory a hostile file can cost; a scene or history the app wrote past 1 GiB needs a larger `max_decoded` ([reader limits](interop/vectors/README.md#reader-limits)). On macOS an optional bridge, `VXSceneBridge`, exposes the Swift codec to C, Rust and Python ([Apple bridge](docs/languages.md#apple-bridge-optional)); nothing needs it.
 
@@ -57,5 +57,18 @@ python3 interop/convert.py python3 -I portable/python/vmax.py  # conversions, ro
 Pass your own reader or writer command in place of the Python one. `interop/c_reader.py` builds the C header with sanitizers and fuzzes it. On macOS, `swift test -c release` checks the Swift package, and `python3 interop/convert.py --swift VMAX_OBJECT COMMAND` also compares every conversion with Swift's `vmax-object`. GitHub Actions runs all of these on Ubuntu and macOS.
 
 To check your own scenes too, set `VXSCENE_CORPUS` to one or more folders of `.vmax` scenes, separated by `:`, before `swift test`. Without it, those tests are skipped.
+
+`interop/convert_matrix.py` is a local acceptance tool, too slow for CI. It checks every writer against the other writers, against Swift and against every reader, over the vectors and any folder of scenes. On 8 December 2026 it ran over the test vectors, the app's 404 sample object files and its 43 test scenes. The writers were Python, C and Rust; the readers were those three, Swift, and a reader built from the app's own package. Results:
+
+| Check | Result |
+| --- | --- |
+| Outputs written alike by the Python, C and Rust writers | 1,390 of 1,390 |
+| Same bytes as Swift | 1,300; 88 differ only inside LZ4 records, 1 in an LZVN block, 1 in an LZFSE stream past 1 MiB ([writing](docs/writing.md)) |
+| Inputs every reader refuses, which no writer converts | 58 of 58 |
+| Conversions refused, as Swift refuses them | 8 of 8 |
+| Outputs every reader reads back to the input's line | 1,390 of 1,390 |
+| Round trips between encodings | 8,316 of 8,316 |
+| Scenes converted, read back in both encodings and taken compact → original → compact → original | 43 of 43 |
+| Damaged outputs read alike or refused by every reader | 998 of 1,000; Swift and the app read the other 2, damaged in a part of the property list they never reach ([SPEC §9](SPEC.md#9-original-encoding-v1)) |
 
 Code, the Beacon sample in `Samples/` (the scene from `examples/make_beacon.py` and both downloads made from it) and the test vectors are [MIT licensed](LICENSE). The specifications and guides are [CC BY 4.0](LICENSE-SPEC). The repository contains no other artwork.

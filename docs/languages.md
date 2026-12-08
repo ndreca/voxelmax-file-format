@@ -55,7 +55,7 @@ cc -std=c99 -O2 portable/c/vmax_convert.c -o vmax_convert
 ./vmax_convert convert-scene compact Samples/Beacon.vmax Beacon-compact.vmax
 ```
 
-Scene conversion needs POSIX.1-2008: on Linux, define `_POSIX_C_SOURCE 200809L` before including vmax.h, as vmax_convert.c does. `vmax_convert` and `vmax_release` remain for programs that call Swift's codec through the `VXSceneBridge` library on macOS ([convert.c](../portable/c/convert.c)).
+Scene conversion needs POSIX.1-2008: on Linux, define `_POSIX_C_SOURCE 200809L` before including vmax.h, as vmax_convert.c does.
 
 ## Rust
 
@@ -104,7 +104,7 @@ cargo run --release --manifest-path portable/rust/Cargo.toml --bin vmax_convert 
   convert-scene compact Samples/Beacon.vmax Beacon-compact.vmax
 ```
 
-`convert-scene` converts every object file and changes only the digits of `v` in scene.json. The `apple-codec` feature still binds the Swift bridge as `vmax_records::apple`, but reading, writing and converting no longer need it.
+`convert-scene` converts every object file and changes only the digits of `v` in scene.json.
 
 ## Python
 
@@ -167,9 +167,18 @@ print(sum(c != 0 for c in obj["voxels"][0]), "occupied voxels")
 encoded = vx.write(kind, records)
 ```
 
-On macOS, `vmax_object` calls the Swift reference through the optional Apple bridge instead:
+When copying a complete scene, preserve other files, unknown fields and shared references. Stage changes in a new package and update its scene version only after every required conversion succeeds.
+
+## Apple bridge (optional)
+
+Every language above reads and writes on its own. On macOS, the dynamic library `VXSceneBridge` (`swift build -c release --product VXSceneBridge`) also exposes the Swift codec to other languages, for programs that want Apple's own encoder:
+
+- C: `vmax_convert` and `vmax_release` in [convert.c](../portable/c/convert.c) call it.
+- Rust: the `apple-codec` feature binds it as `vmax_records::apple`.
+- Python: `vmax_object` loads it:
 
 ```python
+from pathlib import Path
 from vmax_object import ObjectCodec
 
 codec = ObjectCodec("/path/to/libVXSceneBridge.dylib")
@@ -178,5 +187,3 @@ print(history[0]["s"]["ds"])  # layer 3, colour byte 7
 older = codec.dump(history, "history", "original")
 assert codec.load(older, "history") == history
 ```
-
-When copying a complete scene, preserve other files, unknown fields and shared references. Stage changes in a new package and update its scene version only after every required conversion succeeds.
