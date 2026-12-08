@@ -587,8 +587,9 @@ int vmax_write_file(const char *path, const uint8_t *data, size_t size);
 
 /* Writer (docs/writing.md), byte for byte as the other writers in this repository. output is VMAX_COMPACT_FILE,
  * VMAX_ORIGINAL_FILE or VMAX_BINARY_PLIST. On success *out is from malloc (free() it); on failure it is NULL and
- * nothing is written. Snapshots are refused where the reader would refuse them, and in the original encoding where
- * their stats do not cover their voxels. */
+ * nothing is written. Snapshots are refused where the reader would refuse them. The original and plist encodings
+ * also refuse a snapshot whose stats do not cover its voxels, one that holds voxels its stats count as none, and a
+ * property list whose strings and data, counted at each reference, pass 64 times its size plus 64 MiB. */
 /* Object contents or a saved selection from the binary plist of its metadata dictionary and its snapshots. */
 const char *vmax_write_contents(const uint8_t *metadata, size_t metadata_size, const vmax_snapshot *snapshots,
                                 size_t count, unsigned output, uint8_t **out, size_t *size);
@@ -6673,6 +6674,7 @@ typedef struct {
     size_t count, at_cap;
     uint32_t *slots, *hashes;      /* scalars shared by value: object index + 1, 0 when empty */
     size_t slot_cap, shared;
+    uint64_t bytes;                /* string and data bytes, once for each reference, as readers count them */
     const vmax_object *object;
     vmax_arena scratch;            /* one snapshot entry at a time */
 } vmax_pw;
@@ -6900,6 +6902,10 @@ static const char *vmax_pw_visit(vmax_pw *w, const vmax_value *v, uint32_t *inde
         return "unsupported property list value";
     }
     if (!ok) return vmax_out_of_memory;
+    if (v->type == VMAX_STRING || v->type == VMAX_DATA) {
+        const uint8_t *p = w->out.p + start;
+        w->bytes += w->out.n - start - ((p[0] & 15) == 15 ? 2 + (1u << (p[1] & 15)) : 1);
+    }
     return vmax_pw_share(w, start, index);
 }
 
@@ -6978,6 +6984,11 @@ static const char *vmax_plist_dumps(const vmax_value *root, const vmax_object *o
     w.object = object;
     if (!vmax_put(&w.out, "bplist00", 8)) return vmax_out_of_memory;
     if (!(error = vmax_pw_visit(&w, root, &top, 0))) error = vmax_pw_finish(&w, out, size);
+    if (!error && w.bytes > 64 * (uint64_t)*size + (UINT64_C(64) << 20)) {
+        free(*out);
+        *out = NULL;
+        error = "property list would hold strings and data past 64 times its size plus 64 MiB, which readers refuse";
+    }
     vmax_pw_free(&w);
     return error;
 }
@@ -7104,6 +7115,8 @@ static const char *vmax_cbor_plist(vmax_arena *a, const vmax_value *c, const vma
 
 static const char vmax_not_writable[] =
     "snapshot cannot be written in the original encoding: its statistics must cover its voxels";
+static const char vmax_voxels_dropped[] =
+    "snapshot cannot be written in the original encoding: it holds voxels but its statistics count none";
 
 /* _older_entry */
 static const char *vmax_pw_entry(vmax_pw *w, const vmax_snapshot *s, uint32_t *index, int depth) {
@@ -7118,6 +7131,11 @@ static const char *vmax_pw_entry(vmax_pw *w, const vmax_snapshot *s, uint32_t *i
         (error = vmax_cbor_plist(&w->scratch, &restored, NULL, &entry, 0)))
         return error;
     if (vmax_v1_entry(NULL, &entry, &check, 1)) return vmax_not_writable;
+    if (s->voxels == VMAX_VOXELS_SPAN && check.voxels != VMAX_VOXELS_SPAN) {
+        size_t i;
+        for (i = 0; i < 2 * (size_t)s->count; ++i)
+            if (s->bytes[i]) return vmax_voxels_dropped;
+    }
     return vmax_pw_visit(w, &entry, index, depth);
 }
 

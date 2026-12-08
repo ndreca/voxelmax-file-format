@@ -86,6 +86,34 @@ static void test_shared_crc(void) {
     CHECK(!write_one(s, 2, VMAX_HISTORY));
 }
 
+/* 4096 full chunks sharing one run make an original file whose data, counted at each reference, passes the readers'
+ * budget of 64 times the property list plus 64 MiB: refused up front, while compact stays fine. */
+static void test_data_budget(void) {
+    static uint8_t full[2 * VMAX_CHUNK_VOXELS];
+    vmax_snapshot *s = (vmax_snapshot *)calloc(4096, sizeof *s);
+    uint8_t *out;
+    size_t size, k;
+    if (!s) {
+        CHECK(!"memory for the data budget test");
+        return;
+    }
+    memset(full, 1, sizeof full);
+    for (k = 0; k < 4096; ++k) {
+        s[k].chunk = (int64_t)k;
+        s[k].voxels = VMAX_VOXELS_SPAN;
+        s[k].count = VMAX_CHUNK_VOXELS;
+        s[k].bytes = full;
+        s[k].stats.count = VMAX_CHUNK_VOXELS;
+        s[k].stats.max[3] = VMAX_CHUNK_VOXELS - 1;
+    }
+    CHECK(!vmax_write_history(s, 4096, VMAX_COMPACT_FILE, &out, &size));
+    free(out);
+    CHECK(vmax_write_history(s, 4096, VMAX_ORIGINAL_FILE, &out, &size) && !out);
+    CHECK(!vmax_write_history(s, 64, VMAX_ORIGINAL_FILE, &out, &size));
+    free(out);
+    free(s);
+}
+
 static void test_refusals(void) {
     static uint8_t voxels[4] = {1, 2, 3, 4}, mask[256];
     vmax_snapshot s;
@@ -104,6 +132,19 @@ static void test_refusals(void) {
     s.stats.max[3] = 2;
     CHECK(vmax_write_history(&s, 1, VMAX_ORIGINAL_FILE, &out, &size) && !out);
     s.stats.max[3] = 1;
+    s.stats.count = 0;
+    CHECK(vmax_write_history(&s, 1, VMAX_ORIGINAL_FILE, &out, &size) && !out);
+    CHECK(vmax_write_history(&s, 1, VMAX_BINARY_PLIST, &out, &size) && !out);
+    CHECK(!write_one(&s, 1, VMAX_HISTORY));
+    s.stats.count = 1;
+    CHECK(!vmax_write_history(&s, 1, VMAX_ORIGINAL_FILE, &out, &size));
+    free(out);
+    s.bytes = mask;
+    s.stats.count = 0;
+    CHECK(!vmax_write_history(&s, 1, VMAX_ORIGINAL_FILE, &out, &size));
+    free(out);
+    s.bytes = voxels;
+    s.stats.count = 2;
     s.chunk = 4096;
     CHECK(write_one(&s, 1, VMAX_HISTORY));
     s.chunk = 0;
@@ -141,6 +182,7 @@ static void test_refusals(void) {
     CHECK(!vmax_write_history(NULL, 0, VMAX_COMPACT_FILE, &out, &size) && size == 9);
     free(out);
     test_shared_crc();
+    test_data_budget();
     CHECK(live == 0);
 }
 
