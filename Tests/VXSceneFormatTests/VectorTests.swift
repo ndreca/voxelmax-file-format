@@ -167,6 +167,33 @@ final class VectorTests: XCTestCase {
         XCTAssertGreaterThan(checked, 50)
     }
 
+    func testReaderLimitVectors() throws {
+        let limits = Self.directory.appendingPathComponent("limits")
+        var differ: [String] = []
+        for line in try String(contentsOf: limits.appendingPathComponent("manifest.txt"), encoding: .utf8).split(separator: "\n") {
+            let fields = line.split(separator: " ").map(String.init)
+            guard fields[1] != "scene" else { continue }
+            let data = try Data(contentsOf: limits.appendingPathComponent(fields[0]))
+            let contents = fields[1] == "contents"
+            if fields[2] == "error" {
+                if (try? VectorSummary.read(data, contents: contents)) != nil { differ.append(fields[0]) }
+            } else if try String(contentsOf: limits.appendingPathComponent(fields[2]), encoding: .utf8) != (try? VectorSummary.text(data, contents: contents)) {
+                differ.append(fields[0])
+            }
+        }
+        XCTAssertEqual(differ, ["plist-shared.plist.vmaxb", "plist-depth-101.plist.vmaxb", "uid-metadata.plist.vmaxb"])
+    }
+
+    func testSnapshotsTheOriginalEncodingCannotHoldAreNotWritten() throws {
+        for name in ["history-dense-planes", "history-sparse-planes", "history-pair-runs", "history-mask-example"] {
+            let compact = try Data(contentsOf: Self.directory.appendingPathComponent("\(name).compact.vmaxhvsb"))
+            XCTAssertNoThrow(try ObjectSnapshotsFile.decode(compact), name)
+            for encoding in [ObjectTranscoder.Encoding.original, .binaryPlist] {
+                XCTAssertThrowsError(try ObjectTranscoder.convert(compact, kind: .history, to: encoding), "\(name) \(encoding)")
+            }
+        }
+    }
+
     func testWriteVectors() throws {
         guard ProcessInfo.processInfo.environment["VXSCENE_WRITE_VECTORS"] == "1" else { throw XCTSkip("set VXSCENE_WRITE_VECTORS=1 to regenerate") }
         let vectors = try Self.build()
@@ -536,6 +563,8 @@ final class VectorTests: XCTestCase {
         let noStats: [[String: Any]] = [["s": ["id": ["c": 1, "s": 1, "t": 4], "ds": Data([0, 1])]]]
         try add("bad-v1-missing-stats.original.vmaxhvsb", try V1File.lzfse(plist(noStats)), contents: false, valid: false)
         try add("bad-legacy-arrays.original.vmaxb", try V1File.lzfse(plist(["v": 2, "chunks": Data(count: 16)])), contents: true, valid: false)
+        let damaged = directory.appendingPathComponent("reject/bad-lzfse-damaged-block.compact.vmaxhvsb")
+        try add("bad-lzfse-damaged-block.compact.vmaxhvsb", try Data(contentsOf: damaged), contents: false, valid: false)
         return out
     }
 }

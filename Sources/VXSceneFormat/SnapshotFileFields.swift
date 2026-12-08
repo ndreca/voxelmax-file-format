@@ -20,9 +20,15 @@ enum SnapshotFileFields {
     }
 
     static func olderEntry(_ snapshot: HistorySnapshot) throws -> PlistValue {
-        let entry = generated(snapshot)
-        guard let fields = snapshot.v1Extras else { return entry }
-        return V1Values.plist(restore(CBOR.from(plist: entry.foundationValue), try CBORDecoder.decode(fields)))
+        var entry = generated(snapshot)
+        if let fields = snapshot.v1Extras {
+            entry = V1Values.plist(restore(CBOR.from(plist: entry.foundationValue), try CBORDecoder.decode(fields)))
+        }
+        guard let written = try PropertyListSerialization.propertyList(from: PlistValue.binary(entry), format: nil) as? [String: Any],
+              try HistoryCoder.snapshot(written).valid else {
+            throw VXFormatError.malformed("snapshot \(snapshot.chunk) cannot be written in the original encoding")
+        }
+        return entry
     }
 
     private static func changes(from base: CBOR, to value: CBOR) -> CBOR? {
