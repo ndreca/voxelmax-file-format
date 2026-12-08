@@ -1,0 +1,10 @@
+scene 3 objects 2 groups 0
+object 0 id A name - parent - data c0.vmaxb pal - hist - hidden 0
+object 0 transform - euler - -
+object 0 contents error
+object 0 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+object 1 id B name - parent - data c1.vmaxb pal - hist - hidden 0
+object 1 transform - euler - -
+object 1 contents error
+object 1 palette default colors 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+animation none
