@@ -269,22 +269,32 @@ static inline __attribute__((always_inline)) void copy8(uint8_t *p, size_t D, si
     for (i = 8; i < n; i += 8) memcpy(p + i, p + i - D, 8);
 }
 
+static void exact_match(uint8_t *p, size_t D, size_t M) {
+    if (D == 1) {
+        memset(p, p[-1], M);
+        return;
+    }
+    for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
+    memcpy(p, p - D, M);
+}
+
 static inline __attribute__((always_inline)) void copy_match(uint8_t *p, size_t D, size_t M) {
     static const uint8_t steps[8] = {0, 8, 8, 9, 8, 10, 12, 14};
-    size_t i;
+    size_t i, step;
+    uint8_t v[16];
     if (D >= 16) {
         copy16(p, p - D, M);
     } else if (D >= 8) {
         copy8(p, D, M);
     } else {
-        for (i = 0; i < M && i < (size_t)steps[D] - D; ++i) p[i] = (p - D)[i];
-        if (i < M) copy8(p + i, steps[D], M - i);
+        step = steps[D];
+        for (i = 0; i < step - D; ++i) p[i] = (p - D)[i];
+        for (; i < M && i < 16; i += 8) memcpy(p + i, p + i - step, 8);
+        if (i < M) {
+            memcpy(v, p, 16);
+            for (i = 16 - 16 % D; i < M; i += 16 - 16 % D) memcpy(p + i, v, 16);
+        }
     }
-}
-
-static void exact_match(uint8_t *p, size_t D, size_t M) {
-    for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
-    memcpy(p, p - D, M);
 }
 
 static int reserve(lzfse_out *out, size_t extra) {
