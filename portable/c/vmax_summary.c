@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * vmax_summary [read] contents FILE | [read] history FILE | [read] scene PATH
+ * vmax_summary [read] contents FILE | [read] [--max-decoded-mib N] (history FILE | scene PATH)
  * Prints the summaries of interop/vectors/README.md and the reader contract. With read, prints only the line
  * vmax-object prints: the snapshots, the voxel pairs they decode to, and a walk of every pair with a colour,
  * summing x << 36 | y << 26 | z << 16 | layer << 8 | colour modulo 2^64.
@@ -49,7 +49,7 @@ static const char *read_line(const totals *t, char **text) {
     return NULL;
 }
 
-static const char *summarize(int read, const char *command, const char *path, char **text) {
+static const char *summarize(int read, size_t max_decoded, const char *command, const char *path, char **text) {
     vmax_object object;
     vmax_scene scene;
     uint8_t *data;
@@ -57,7 +57,7 @@ static const char *summarize(int read, const char *command, const char *path, ch
     const char *error;
     int r;
     if (!strcmp(command, "scene")) {
-        if ((error = vmax_scene_open(path, &scene))) return error;
+        if ((error = vmax_scene_open_max(path, max_decoded, &scene))) return error;
         if (read) {
             totals t = {0, 0, 0, 0};
             size_t i;
@@ -72,7 +72,8 @@ static const char *summarize(int read, const char *command, const char *path, ch
     }
     if (strcmp(command, "contents") && strcmp(command, "history")) return "unknown command";
     if ((r = vmax_read_file(path, &data, &size))) return r > 0 ? "cannot open the file" : "cannot read the file";
-    error = vmax_object_read_owned(data, size, strcmp(command, "contents") ? VMAX_HISTORY : VMAX_CONTENTS, &object);
+    error = vmax_object_read_owned_max(data, size, strcmp(command, "contents") ? VMAX_HISTORY : VMAX_CONTENTS,
+                                       max_decoded, &object);
     if (error) return error;
     if (read) {
         totals t = {0, 0, 0, 0};
@@ -87,14 +88,28 @@ static const char *summarize(int read, const char *command, const char *path, ch
 int main(int argc, char **argv) {
     char *text = NULL;
     const char *error;
-    int read = argc == 4 && !strcmp(argv[1], "read");
+    size_t max_decoded = VMAX_BUDGET;
+    int read = argc > 1 && !strcmp(argv[1], "read"), at = 1 + read, flagged = 0;
+    if (argc > at + 1 && !strcmp(argv[at], "--max-decoded-mib")) {
+        flagged = 1;
+        char *end;
+        unsigned long long mib = strtoull(argv[at + 1], &end, 10);
+        if (*end || !mib || argv[at + 1][0] == '-' || mib > SIZE_MAX >> 20) at = argc;
+        else max_decoded = (size_t)mib << 20, at += 2;
+    }
     if (read) axes();
-    if (argc != 3 + read) {
-        fputs("usage: vmax_summary [read] contents FILE | [read] history FILE | [read] scene PATH\n", stderr);
+    if (argc != at + 2 || (flagged && !strcmp(argv[at], "contents"))) {
+        fputs("usage: vmax_summary [read] contents FILE | [read] [--max-decoded-mib N] (history FILE | scene PATH)\n",
+              stderr);
         return 2;
     }
-    if ((error = summarize(read, argv[1 + read], argv[2 + read], &text))) {
-        fprintf(stderr, "vmax_summary: %s: %s\n", argv[2 + read], error);
+    if ((error = summarize(read, max_decoded, argv[at], argv[at + 1], &text))) {
+        const char *past = strstr(error, " past max_decoded;");
+        if (past)
+            fprintf(stderr, "vmax_summary: %s: %.*s past %llu MiB;%s\n", argv[at + 1], (int)(past - error), error,
+                    (unsigned long long)(max_decoded >> 20), past + strlen(" past max_decoded;"));
+        else
+            fprintf(stderr, "vmax_summary: %s: %s\n", argv[at + 1], error);
         return 1;
     }
     fputs(text, stdout);

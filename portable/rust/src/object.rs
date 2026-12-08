@@ -9,7 +9,7 @@ use crate::{bad, codec, lzfse};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -135,11 +135,30 @@ pub(crate) fn read_contents_in(bytes: &[u8], budget: &Budget) -> Result<Contents
 }
 
 pub fn read_history(bytes: &[u8]) -> Result<Vec<Snapshot>> {
+    read_history_with_max_decoded(bytes, codec::LIMIT)
+}
+
+/// Like [`read_history`], with `max_decoded` bytes in place of the 1 GiB the
+/// file may inflate to. The app can write active histories past 1 GiB: a
+/// batch holds up to 100 sessions, and each saves the chunks it touched.
+pub fn read_history_with_max_decoded(bytes: &[u8], max_decoded: usize) -> Result<Vec<Snapshot>> {
     if bytes.starts_with(MAGIC) {
-        let (records, runs) = container(bytes, Kind::History, &Budget::default())?;
+        let budget = Budget::history(max_decoded);
+        let (records, runs) = container(bytes, Kind::History, &budget)?;
         return snapshots(records, &runs);
     }
-    let root = plist::parse_array(&Arc::new(v1_plist(bytes)?))?;
+    let plist = if bytes.starts_with(plist::MAGIC) {
+        bytes.to_vec()
+    } else {
+        inflate_plist(bytes, max_decoded).map_err(|e| {
+            if e.kind() == ErrorKind::OutOfMemory {
+                over("history inflates", max_decoded as u64)
+            } else {
+                e
+            }
+        })?
+    };
+    let root = plist::parse_array(&Arc::new(plist))?;
     let entries = root
         .as_array()
         .ok_or_else(|| bad("snapshot history is not an array"))?;
@@ -306,21 +325,57 @@ impl<'a> Run<'a> {
 
 type Records<'a> = (Vec<Record>, Vec<Run<'a>>);
 
-/// Bytes inflated from a scene's object data files, which share 1 GiB.
-#[derive(Default)]
-pub(crate) struct Budget(Cell<usize>);
+/// Bytes inflated from a scene's object data files, which share `limit`
+/// (1 GiB by default).
+pub(crate) struct Budget {
+    used: Cell<usize>,
+    limit: usize,
+    /// What one object file may inflate to: 1 GiB, except for a history read
+    /// on its own with a raised limit.
+    file_limit: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget::new(codec::LIMIT)
+    }
+}
+
+/// The refusal when a scene passes its budget, saying how to raise it.
+pub(crate) fn over(what: &str, limit: u64) -> Error {
+    bad(format!(
+        "{what} past {} MiB; pass a larger max_decoded (--max-decoded-mib) to read it",
+        limit >> 20
+    ))
+}
 
 impl Budget {
+    pub(crate) fn new(limit: usize) -> Budget {
+        Budget {
+            used: Cell::new(0),
+            limit,
+            file_limit: codec::LIMIT,
+        }
+    }
+
+    fn history(max_decoded: usize) -> Budget {
+        Budget {
+            used: Cell::new(0),
+            limit: max_decoded,
+            file_limit: max_decoded,
+        }
+    }
+
     pub(crate) fn take(&self, n: usize) -> Result<()> {
-        self.0.set(self.0.get().saturating_add(n));
+        self.used.set(self.used.get().saturating_add(n));
         if self.spent() {
-            return Err(bad("scene data inflates past 1 GiB"));
+            return Err(over("scene data inflates", self.limit as u64));
         }
         Ok(())
     }
 
     pub(crate) fn spent(&self) -> bool {
-        self.0.get() > codec::LIMIT
+        self.used.get() > self.limit
     }
 
     /// Runs `inflate` with `limit` lowered to what the scene has left. If it
@@ -330,10 +385,10 @@ impl Budget {
         limit: usize,
         inflate: impl FnOnce(usize) -> Result<T>,
     ) -> Result<T> {
-        let cap = limit.min(codec::LIMIT.saturating_sub(self.0.get()));
+        let cap = limit.min(self.limit.saturating_sub(self.used.get()));
         inflate(cap).inspect_err(|e| {
             if cap < limit && e.kind() == ErrorKind::OutOfMemory {
-                self.0.set(codec::LIMIT + 1);
+                self.used.set(self.limit.saturating_add(1));
             }
         })
     }
@@ -344,6 +399,7 @@ struct Gate<'b> {
     seen: u8,
     inflated: usize,
     budget: &'b Budget,
+    history: bool,
 }
 
 impl Gate<'_> {
@@ -359,8 +415,12 @@ impl Gate<'_> {
         self.seen |= 1 << group;
         if compressed {
             self.inflated = self.inflated.saturating_add(raw);
-            if self.inflated > codec::LIMIT {
-                return Err(bad("records inflate past 1 GiB"));
+            if self.inflated > self.budget.file_limit {
+                return Err(if self.history {
+                    over("history inflates", self.budget.file_limit as u64)
+                } else {
+                    bad("records inflate past 1 GiB")
+                });
             }
             self.budget.take(raw)?;
         }
@@ -368,7 +428,7 @@ impl Gate<'_> {
     }
 
     fn remaining(&self) -> usize {
-        codec::LIMIT - self.inflated
+        self.budget.file_limit.saturating_sub(self.inflated)
     }
 }
 
@@ -422,6 +482,7 @@ fn compact<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Records<'
         seen: 0,
         inflated: 0,
         budget,
+        history: kind == Kind::History,
     };
     let mut at = 4;
     loop {
@@ -522,6 +583,7 @@ fn fixed_headers<'a>(bytes: &'a [u8], kind: Kind, budget: &Budget) -> Result<Rec
         seen: 0,
         inflated: 0,
         budget,
+        history: kind == Kind::History,
     };
     let mut at = 32;
     for _ in 0..count {
@@ -1595,9 +1657,9 @@ mod tests {
         let fresh = Budget::default();
         assert!(read_contents_in(stream, &fresh).is_ok() && !fresh.spent());
         let nearly = Budget::default();
-        nearly.0.set(codec::LIMIT - 16);
+        nearly.used.set(codec::LIMIT - 16);
         assert!(read_contents_in(stream, &nearly).is_err());
-        assert!(nearly.spent() && nearly.0.get() == codec::LIMIT + 1);
+        assert!(nearly.spent() && nearly.used.get() == codec::LIMIT + 1);
     }
 
     #[test]
@@ -1881,7 +1943,10 @@ mod tests {
         );
         fails(&[(SIDX, &[0; 4], None), (SIDX, &[0; 4], None)], "duplicate");
         let gib = Some(codec::LIMIT);
-        fails(&[(MASK, garbage, gib), (SIDX, garbage, Some(4))], "1 GiB");
+        fails(
+            &[(MASK, garbage, gib), (SIDX, garbage, Some(4))],
+            "--max-decoded-mib",
+        );
         fails(
             &[(MASK, garbage, Some(1025)), (SIDX, &[0; 4], None)],
             "larger",

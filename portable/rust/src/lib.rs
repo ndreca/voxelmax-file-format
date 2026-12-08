@@ -16,7 +16,9 @@ pub mod plist;
 pub mod scene;
 pub mod summary;
 
-pub use object::{read_contents, read_history, Contents, Kind, Snapshot};
+pub use object::{
+    read_contents, read_history, read_history_with_max_decoded, Contents, Kind, Snapshot,
+};
 pub use scene::Scene;
 
 const MAGIC: &[u8] = b"VXC\x1a";
