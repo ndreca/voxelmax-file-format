@@ -40,20 +40,20 @@ python3 -I interop/bench.py --swift .build/release/vmax-object --app DIR --max-l
 
 ## Writing
 
-Each converter reads a file and writes it in the target encoding. Every figure is the median CPU time (user plus system) and the largest peak resident memory of the converting process. The converters take turns: one warm-up round, then 5 rounds in which each converter runs once, so all of them meet the same machine. A converter whose warm-up takes over a minute runs only that once; this was Python on the three rows marked (1 run). Before each run, the 1-minute load average was 3.0 to 5.0, median 4.3.
+Each converter reads a file and writes it in the target encoding. The writing table was measured at commit a82f4ac, which made the Rust writer faster. Every figure is the median CPU time (user plus system) and the largest peak resident memory of the converting process. The converters take turns: one warm-up round, then 5 rounds in which each converter runs once, so all of them meet the same machine. A converter whose warm-up takes over a minute runs only that once; this was Python on the three rows marked (1 run). Before each run, the 1-minute load average was 3.2 to 5.0, median 4.2.
 
 | Input | To | Swift | Python | C | Rust |
 | --- | --- | --- | --- | --- | --- |
-| Largest app object, original | compact | 0.12 s / 120 MiB | 36.6 s / 132 MiB | 0.11 s / 54 MiB | 0.10 s / 52 MiB |
-| Largest app object, original | original | 0.55 s / 196 MiB | 85.8 s / 171 MiB (1 run) | 0.32 s / 123 MiB | 0.27 s / 87 MiB |
-| Largest app object, original | plist | 0.56 s / 228 MiB | 37.1 s / 203 MiB | 0.15 s / 116 MiB | 0.04 s / 78 MiB |
-| Largest app object, compact | original | 0.43 s / 93 MiB | 46.8 s / 171 MiB | 0.20 s / 81 MiB | 0.26 s / 84 MiB |
-| Largest app history, original | compact | 0.06 s / 65 MiB | 5.2 s / 81 MiB | 0.03 s / 24 MiB | 0.04 s / 24 MiB |
-| Largest app history, original | original | 0.24 s / 105 MiB | 17.3 s / 101 MiB | 0.08 s / 60 MiB | 0.08 s / 43 MiB |
-| Synthetic maximum object, original | compact | 0.91 s / 938 MiB | 381 s / 714 MiB (1 run) | 0.90 s / 431 MiB | 1.11 s / 426 MiB |
-| Synthetic maximum object, compact | original | 2.37 s / 699 MiB | 562 s / 1,041 MiB (1 run) | 1.98 s / 674 MiB | 2.35 s / 686 MiB |
+| Largest app object, original | compact | 0.12 s / 119 MiB | 35.0 s / 136 MiB | 0.12 s / 54 MiB | 0.10 s / 52 MiB |
+| Largest app object, original | original | 0.54 s / 196 MiB | 81.6 s / 154 MiB (1 run) | 0.31 s / 121 MiB | 0.20 s / 85 MiB |
+| Largest app object, original | plist | 0.56 s / 228 MiB | 36.3 s / 196 MiB | 0.15 s / 114 MiB | 0.04 s / 78 MiB |
+| Largest app object, compact | original | 0.43 s / 94 MiB | 47.8 s / 166 MiB | 0.20 s / 81 MiB | 0.19 s / 84 MiB |
+| Largest app history, original | compact | 0.05 s / 65 MiB | 5.1 s / 80 MiB | 0.03 s / 24 MiB | 0.03 s / 24 MiB |
+| Largest app history, original | original | 0.24 s / 106 MiB | 17.1 s / 105 MiB | 0.08 s / 60 MiB | 0.05 s / 43 MiB |
+| Synthetic maximum object, original | compact | 0.95 s / 938 MiB | 410 s / 445 MiB (1 run) | 0.93 s / 431 MiB | 0.76 s / 426 MiB |
+| Synthetic maximum object, compact | original | 2.40 s / 699 MiB | 556 s / 1,040 MiB (1 run) | 1.89 s / 674 MiB | 1.96 s / 686 MiB |
 
-C and Rust write with less memory than Swift, and as fast or faster, except Rust converting the synthetic maximum object to compact, which takes 1.2 times Swift's time. Python writes the same bytes, but its LZFSE and LZ4 encoders are pure Python, so it is 65 to 420 times slower than Swift. For bulk conversion, use C or Rust.
+C and Rust write as fast as Swift or faster, and with less memory. Python writes the same bytes, but its LZFSE and LZ4 encoders are pure Python, so it is 65 to 430 times slower than Swift. For bulk conversion, use C or Rust.
 
 To repeat the writing measurements, build `vmax-object` as above, the C converter from portable/c/vmax_convert.c and the Rust one with `cargo build --release --bin vmax_convert` in portable/rust, then run:
 

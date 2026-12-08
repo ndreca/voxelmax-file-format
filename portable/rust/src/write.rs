@@ -277,43 +277,38 @@ fn packed_plane(plane: &[u8], out: &mut Vec<u8>) {
     out.push(entries as u8);
     out.extend_from_slice(&table[..entries]);
     if let Some(step) = 8usize.checked_div(bits) {
-        for group in plane.chunks(step) {
-            let byte = group
+        out.extend(plane.chunks(step).map(|group| {
+            group
                 .iter()
                 .enumerate()
-                .fold(0u8, |b, (j, &v)| b | index[usize::from(v)] << (j * bits));
-            out.push(byte);
-        }
+                .fold(0u8, |b, (j, &v)| b | index[usize::from(v)] << (j * bits))
+        }));
     }
 }
 
 fn pack(data: &[u8], s: &mut Scratch) -> usize {
     let count = data.len() / 2;
     let bitmap = count.div_ceil(8);
+    let pairs = data.as_chunks::<2>().0;
+    let occupied = pairs.iter().filter(|p| p[0] | p[1] != 0).count();
     s.packed.clear();
-    s.packed.resize(bitmap, 0);
     s.layers.clear();
     s.colours.clear();
-    for (i, p) in data.as_chunks::<2>().0.iter().enumerate() {
-        if p[0] | p[1] != 0 {
-            s.packed[i >> 3] |= 1 << (i & 7);
-            s.layers.push(p[0]);
-            s.colours.push(p[1]);
-        }
-    }
-    let occupied = s.layers.len();
     if bitmap + 2 * occupied < data.len() {
+        s.packed.resize(bitmap, 0);
+        for (i, p) in pairs.iter().enumerate() {
+            if p[0] | p[1] != 0 {
+                s.packed[i >> 3] |= 1 << (i & 7);
+                s.layers.push(p[0]);
+                s.colours.push(p[1]);
+            }
+        }
         packed_plane(&s.layers, &mut s.packed);
         packed_plane(&s.colours, &mut s.packed);
         return occupied;
     }
-    s.packed.clear();
-    s.layers.clear();
-    s.colours.clear();
-    for p in data.as_chunks::<2>().0 {
-        s.layers.push(p[0]);
-        s.colours.push(p[1]);
-    }
+    s.layers.extend(pairs.iter().map(|p| p[0]));
+    s.colours.extend(pairs.iter().map(|p| p[1]));
     packed_plane(&s.layers, &mut s.packed);
     packed_plane(&s.colours, &mut s.packed);
     count

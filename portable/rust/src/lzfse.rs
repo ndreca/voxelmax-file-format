@@ -986,20 +986,20 @@ impl<'a> Encoder<'a> {
     fn encode(mut self, stream: bool) -> Vec<u8> {
         let src = self.src;
         let end = src.len();
-        let mut rows = vec![
-            Row {
-                pos: [-4 * D_MAX; 4],
-                value: [0; 4],
-            };
-            1 << 14
-        ];
+        let empty = Row {
+            pos: [-4 * D_MAX; 4],
+            value: [0; 4],
+        };
+        let mut rows: Box<[Row; 1 << 14]> = vec![empty; 1 << 14]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
         let mut pending = Piece::default();
         let mut begin = 0;
         for (origin, fill, stop) in passes(end, stream) {
             for pos in begin..stop {
                 let x = codec::load32(src, pos);
-                let line = (x.wrapping_mul(2_654_435_761) >> 18) as usize;
-                let row = rows[line];
+                let row = &mut rows[(x.wrapping_mul(2_654_435_761) >> 18) as usize];
                 if pos >= self.literal {
                     let (mut best, mut best_ref) = (0, 0);
                     let limit = fill - pos - 8;
@@ -1069,10 +1069,8 @@ impl<'a> Encoder<'a> {
                         }
                     }
                 }
-                rows[line] = Row {
-                    pos: [pos as i32, row.pos[0], row.pos[1], row.pos[2]],
-                    value: [x, row.value[0], row.value[1], row.value[2]],
-                };
+                row.pos = [pos as i32, row.pos[0], row.pos[1], row.pos[2]];
+                row.value = [x, row.value[0], row.value[1], row.value[2]];
             }
             begin = stop;
         }
