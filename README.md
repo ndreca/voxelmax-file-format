@@ -14,16 +14,16 @@ Read `MyBeacon.vmax/scene.json` to find the tower's UUID. The same UUID is the p
 
 ## Choose a library
 
-| Language | Start here | What you can do |
-| --- | --- | --- |
-| Swift | [Swift package](Package.swift) · [examples](docs/languages.md#swift) | Decode and encode object contents, selections and history snapshots on Apple platforms. Read voxel spans, palette/layer bytes, metadata and masks. Convert between compact and original files. |
-| C99 | [Single header](portable/c/vmax.h) · [example](portable/c/vmax_summary.c) | Read scenes, object files in every encoding, palettes and animations with no dependencies. Inspect and write compact records. Link the optional Apple codec to encode complete object files through the same header. |
-| Rust | [Cargo crate](portable/rust) · [example](portable/rust/examples/inspect.rs) | Read borrowed record payloads and write compact files with the standard library. The optional `apple-codec` feature adds full object conversion. |
-| Python | [Python module](portable/python) · [generator](examples/make_beacon.py) | Inspect and write compact records with the standard library. Use `json` to work with animation. The optional Apple codec exposes complete objects and histories as Python dictionaries, lists and bytes. |
+| Language | Start here | Reads | Writes |
+| --- | --- | --- | --- |
+| Swift | [Swift package](Package.swift) · [examples](docs/languages.md#swift) | Object contents, selections and active history in the compact, original and plist encodings, on Apple platforms. The app reads with this package. | The same files in all three encodings; `vmax-object` converts files. |
+| C99 | [Single header](portable/c/vmax.h) · [example](portable/c/vmax_summary.c) | Whole scenes (directories and ZIP archives), palettes, animation, and object files in every encoding. No dependencies. | Object files in all three encodings, and whole scenes converted between compact and original. |
+| Rust | [Cargo crate](portable/rust) · [example](portable/rust/examples/vmax_summary.rs) | The same as C. Depends on `serde_json` and `miniz_oxide`. | The same as C. |
+| Python | [Python module](portable/python) · [generator](examples/make_beacon.py) | The same as C, with the standard library only (Python 3.9 or later). | The same as C. It is the reference the C and Rust writers are ported from. |
 
-The portable APIs verify record framing and stored checksums. Their payloads stay compressed when the file says LZ4 or LZFSE. The Apple codec expands those records and interprets snapshot data. The original encoding uses LZFSE-compressed binary plists. [Installation, reading and writing in each language](docs/languages.md) · [Writing object files byte for byte](docs/writing.md)
+Every implementation inflates LZ4, LZFSE and LZVN and parses binary property lists itself, on Linux and macOS alike; none needs an Apple library. The C, Rust and Python writers write the same bytes as each other. They match Swift's bytes except inside LZ4 records (Apple's LZ4 encoder is not public), in about one LZVN block in a thousand, and in an original file whose LZFSE stream passes 1 MiB; in each case every reader reads the same voxels. [Installation, reading and writing in each language](docs/languages.md) · [Writing object files byte for byte](docs/writing.md) · [Speed and memory against Swift](docs/performance.md)
 
-The C, Rust and Python readers run on Linux and macOS but cannot inflate LZ4 or LZFSE themselves, so they decline the original encoding with an error that points to the Apple codec. The compact Beacon keeps its metadata raw, so Python reads its voxels with `plistlib`. Files saved by Voxel Max usually compress that record with LZFSE. C and Rust hand you the stored bytes and include no property-list, PNG or JSON parser. The Swift package and the Apple codec need macOS, iOS or Mac Catalyst.
+The readers bound the time and memory a hostile file can cost; a scene or history the app wrote past 1 GiB needs a larger `max_decoded` ([reader limits](interop/vectors/README.md#reader-limits)). On macOS an optional bridge, `VXSceneBridge`, exposes the Swift codec to C, Rust and Python ([Apple bridge](docs/languages.md#apple-bridge-optional)); nothing needs it.
 
 ## Readers in other languages
 
@@ -42,15 +42,19 @@ Readers in more languages are welcome, in this repository under `portable/<langu
 | `history*.vmaxhvsb` | Active undo snapshots. Other history files have their own layouts. |
 | `animations.vmaxa` | Clips, tracks, keys, markers and playback assignments. Its version is independent of the scene version. |
 
-## Verify a reader
+## Verify an implementation
 
-Run `python3 interop/check.py` with a C99 compiler and Cargo. It checks the same checked-in beacon and history bytes with three independent implementations, including corrupt and truncated input. Then run `python3 interop/samples.py`. It reads both Beacon downloads and the unpacked scene, compares voxel positions, colour indices, palette and animation with [the shared summary](interop/vectors/beacon-summary.txt), and reads back the files that Python, C and Rust write. On macOS, pass the path of `libVXSceneBridge.dylib` to `samples.py` to include the original encoding and the Swift writer; `swift test` checks the same summary in Swift. GitHub Actions runs these checks on Ubuntu and macOS. On macOS, also run:
+With a C99 compiler, Cargo and Python 3.9 or later, run:
 
 ```sh
-swift test -c release
-swift build -c release --product VXSceneBridge
-python3 interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
+python3 interop/check.py                                        # C, Rust and Python agree on the checked-in records
+python3 interop/vectors.py python3 -I portable/python/vmax.py   # every vector read or refused as expected
+python3 interop/hostile.py python3 -I portable/python/vmax.py   # hostile inputs refused fast and small
+python3 interop/samples.py                                      # the Beacon in both encodings, read and rewritten
+python3 interop/convert.py python3 -I portable/python/vmax.py  # conversions, round trips and scene conversion
 ```
+
+Pass your own reader or writer command in place of the Python one. `interop/c_reader.py` builds the C header with sanitizers and fuzzes it. On macOS, `swift test -c release` checks the Swift package, and `python3 interop/convert.py --swift VMAX_OBJECT COMMAND` also compares every conversion with Swift's `vmax-object`. GitHub Actions runs all of these on Ubuntu and macOS.
 
 To check your own scenes too, set `VXSCENE_CORPUS` to one or more folders of `.vmax` scenes, separated by `:`, before `swift test`. Without it, those tests are skipped.
 
