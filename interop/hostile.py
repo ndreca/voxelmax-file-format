@@ -8,9 +8,10 @@ property list data value, a scene
 whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
 expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
 
-Some scene cases pass `--max-decoded-mib N` before KIND, so COMMAND must accept it: the scene budget is a reader option
-because the app can write scenes past 1 GiB. A scene whose active history file is a 1 GiB bomb must still read: a
-history file never makes a scene fail.
+Some scene and history cases pass `--max-decoded-mib N` before KIND, so COMMAND must accept it: the scene budget, and
+what a history file read on its own may inflate to, are reader options because the app can write scenes and active
+histories past 1 GiB. A scene whose active history file is a 1 GiB bomb must still read: a history file never makes a
+scene fail.
 """
 import json
 import os
@@ -68,8 +69,9 @@ def record(kind, code, payload, raw=None, final=False):
 
 
 def shared_runs(kind, descriptors, blobs, voxels=32768):
-    """Contents (kind 0x80) or history (0xC0) whose SDAT holds `blobs` runs of `voxels` zero pairs, and whose SIDX
-    has `descriptors` snapshots, snapshot k using run k % blobs. With one run the SIDX is LZ4, so it stays small."""
+    """Contents (kind 0x80) or history (0xC0) whose SDAT holds `blobs` runs of `voxels` zero pairs, in records of at
+    most 1 MiB, and whose SIDX has `descriptors` snapshots, snapshot k using run k % blobs. With one run the SIDX is
+    LZ4, so it stays small."""
     size = 2 * voxels
     check = crc32c(bytes(size))
     entry = lambda k: struct.pack("<iHBBHHHIII", 0, k % 4096, 0, 4, 0, voxels, voxels, (k % blobs) * size, size, check)
@@ -81,7 +83,9 @@ def shared_runs(kind, descriptors, blobs, voxels=32768):
     else:
         index = record(kind, 2, sidx, final=True)
     meta = record(kind, 1, plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY)) if kind == 0x80 else b""
-    return b"VXC\x1a" + meta + record(kind, 3, lz4_copies([(b"\x00", 1, blobs * size - 1)]), blobs * size) + index
+    total = blobs * size
+    runs = [min(1 << 20, total - at) for at in range(0, total, 1 << 20)]
+    return b"VXC\x1a" + meta + b"".join(record(kind, 3, lz4_copies([(b"\x00", 1, n - 1)]), n) for n in runs) + index
 
 
 def sdat_bomb(runs, size):
@@ -178,6 +182,8 @@ def cases(directory):
     (scene / "scene.json").write_text('{"v": 6, "objects": [' + "[" * 100000 + "]" * 100000 + "]}")
     yield "scene", scene.name, None, "error"
     yield "history", "sdat-shared-16000.vmaxhvsb", shared_runs(0xC0, 16000, 1), "summary"
+    yield "history", "history-2mib.vmaxhvsb", shared_runs(0xC0, 64, 32), "summary"
+    yield "history", "history-2mib.vmaxhvsb", shared_runs(0xC0, 64, 32), "error", ["--max-decoded-mib", "1"]
     scene = directory / "Fanout-1000.vmax"
     scene.mkdir()
     (scene / "c.vmaxb").write_bytes(shared_runs(0x80, 16, 16))

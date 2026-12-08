@@ -1376,8 +1376,8 @@ def _over(what, limit):
 class _Budget:
     """Bytes inflated from a scene's object data files, which share `limit` (1 GiB by default) between them."""
 
-    def __init__(self, limit=LIMIT):
-        self.used, self.limit = 0, limit
+    def __init__(self, limit=LIMIT, file_limit=LIMIT):
+        self.used, self.limit, self.file_limit = 0, limit, file_limit
 
     def take(self, n):
         self.used += n
@@ -1400,8 +1400,8 @@ class _Gate:
     """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
     1 MiB, and at most 1 GiB inflated across the file, which also counts against the scene's budget."""
 
-    def __init__(self, budget=None):
-        self.seen, self.total, self.budget = set(), 0, budget or _Budget()
+    def __init__(self, budget=None, history=False):
+        self.seen, self.total, self.budget, self.history = set(), 0, budget or _Budget(), history
 
     def check(self, name, raw, inflated):
         group = "MASK" if name == "SMSK" else name
@@ -1413,7 +1413,9 @@ class _Gate:
         self.seen.add(group)
         if inflated:
             self.total += raw
-            if self.total > LIMIT:
+            if self.total > self.budget.file_limit:
+                if self.history:
+                    _over("history inflates", self.budget.file_limit)
                 _fail("records inflate past 1 GiB")
             self.budget.take(raw)
 
@@ -1426,7 +1428,7 @@ def _compact_records(data, expected, budget=None):
     r = _Reader(data, 4)
     records = []
     count = 0
-    gate = _Gate(budget)
+    gate = _Gate(budget, expected == "OSNP")
     while True:
         start = r.at
         tag = r.u8()
@@ -1464,7 +1466,7 @@ def _compact_records(data, expected, budget=None):
             elif codec == 0:
                 records.append((name, bytes(payload)))
             else:
-                inflated, end = gate.budget.inflate(payload, LIMIT - gate.total)
+                inflated, end = gate.budget.inflate(payload, gate.budget.file_limit - gate.total)
                 if end != len(payload):
                     _fail("metadata stream length")
                 gate.check(name, len(inflated), True)
@@ -1490,7 +1492,7 @@ def _vxc_records(data, expected, budget=None):
     if count > (len(data) - 32) // 32:
         _fail("record count exceeds data")
     records = []
-    gate = _Gate(budget)
+    gate = _Gate(budget, expected == "OSNP")
     for _ in range(count):
         name, flags, stored, raw, crc, _ = struct.unpack("<4sIQQII", r.take(32, "record header"))
         name = name.decode("latin-1")
@@ -1874,14 +1876,22 @@ def _reencoded(root):
     return visit(root)
 
 
-def read_history(data):
-    """Decode an active snapshot history file in any encoding."""
+def read_history(data, max_decoded=LIMIT):
+    """Decode an active snapshot history file in any encoding.
+
+    The file may inflate to `max_decoded` bytes, 1 GiB by default. The app can write active histories past 1 GiB: a
+    batch holds up to 100 sessions, and each saves the chunks it touched. Raise it to read them."""
     data = bytes(data)
+    budget = _Budget(max_decoded, max_decoded)
     if data.startswith(MAGIC):
-        encoding, records = _object_records(data, "OSNP")
+        encoding, records = _object_records(data, "OSNP", budget)
         return History(encoding, _snapshots(records))
     encoding = "plist" if data.startswith(PLIST) else "original"
-    entries = plist_loads(_inflate_v1(data))
+    try:
+        plist = _inflate_v1(data, budget)
+    except _OverLimit:
+        _over("history inflates", max_decoded)
+    entries = plist_loads(plist)
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         _fail("snapshot list")
     return History(encoding, [_v1_snapshot(e) for e in entries])
@@ -2463,11 +2473,11 @@ def main(argv):
     read = argv[:1] == ["read"]
     if read:
         argv = argv[1:]
-    max_decoded = LIMIT
-    if argv[:1] == ["--max-decoded-mib"] and len(argv) > 1 and argv[1].isdigit() and int(argv[1]) > 0:
+    max_decoded, flagged = LIMIT, argv[:1] == ["--max-decoded-mib"]
+    if flagged and len(argv) > 1 and argv[1].isascii() and argv[1].isdigit() and 0 < int(argv[1]) < 1 << 44:
         max_decoded, argv = int(argv[1]) << 20, argv[2:]
-    if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
-        sys.stderr.write("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] [--max-decoded-mib N] scene PATH\n")
+    if len(argv) != 2 or argv[0] not in ("contents", "history", "scene") or flagged and argv[0] == "contents":
+        sys.stderr.write("usage: vmax.py [read] contents FILE | vmax.py [read] [--max-decoded-mib N] (history FILE|scene PATH)\n")
         return 2
     try:
         if argv[0] == "scene":
@@ -2483,7 +2493,7 @@ def main(argv):
                 contents = read_contents(data)
                 text = _read_line(contents.snapshots) if read else contents_summary(contents)
             else:
-                history = read_history(data)
+                history = read_history(data, max_decoded)
                 text = _read_line(history.snapshots) if read else history_summary(history)
     except (FormatError, OSError, ValueError, zipfile.BadZipFile) as error:
         sys.stderr.write("%s: %s\n" % (argv[1], error))

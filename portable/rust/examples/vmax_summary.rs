@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::{env, fs, process};
 use vmax_records::object::Voxels;
 use vmax_records::scene::{ObjectContents, Scene};
-use vmax_records::{read_contents, read_history, summary, Kind, Snapshot};
+use vmax_records::{read_contents, read_history_with_max_decoded, summary, Kind, Snapshot};
 
 /// x, y and z of each Morton index: axis bit b sits at bit 3b + axis.
 fn axes() -> Vec<[u64; 3]> {
@@ -50,7 +50,9 @@ fn read_line<'a>(snapshots: impl Iterator<Item = &'a Snapshot>) -> String {
 fn read(command: &str, path: &str, max_decoded: usize) -> io::Result<String> {
     match command {
         "contents" => Ok(read_line(read_contents(&fs::read(path)?)?.snapshots.iter())),
-        "history" => Ok(read_line(read_history(&fs::read(path)?)?.iter())),
+        "history" => Ok(read_line(
+            read_history_with_max_decoded(&fs::read(path)?, max_decoded)?.iter(),
+        )),
         "scene" => {
             let scene = Scene::open_with_max_decoded(Path::new(path), max_decoded)?;
             let mut seen = HashSet::new();
@@ -72,14 +74,15 @@ fn read(command: &str, path: &str, max_decoded: usize) -> io::Result<String> {
 fn run(args: &[String]) -> io::Result<String> {
     let usage = || {
         io::Error::other(
-            "usage: vmax_summary [read] (contents|history) FILE | \
-             vmax_summary [read] [--max-decoded-mib N] scene PATH",
+            "usage: vmax_summary [read] contents FILE | \
+             vmax_summary [read] [--max-decoded-mib N] (history FILE | scene PATH)",
         )
     };
     let (read_mode, args) = match args {
         [mode, rest @ ..] if mode == "read" => (true, rest),
         _ => (false, args),
     };
+    let flagged = args.first().is_some_and(|a| a == "--max-decoded-mib");
     let (max_decoded, args) = match args {
         [flag, mib, rest @ ..] if flag == "--max-decoded-mib" => {
             let mib = mib.parse::<usize>().ok().filter(|&m| m > 0);
@@ -93,10 +96,15 @@ fn run(args: &[String]) -> io::Result<String> {
     let [command, path] = args else {
         return Err(usage());
     };
+    if flagged && command == "contents" {
+        return Err(usage());
+    }
     match (read_mode, command.as_str()) {
         (true, command) => read(command, path, max_decoded),
         (false, "contents") => summary::object_summary(&fs::read(path)?, Kind::Contents),
-        (false, "history") => summary::object_summary(&fs::read(path)?, Kind::History),
+        (false, "history") => {
+            summary::object_summary_with_max_decoded(&fs::read(path)?, Kind::History, max_decoded)
+        }
         (false, "scene") => {
             Ok(Scene::open_with_max_decoded(Path::new(path), max_decoded)?.summary())
         }
@@ -111,7 +119,11 @@ fn main() {
         Ok(_) => process::exit(1),
         Err(e) => {
             eprintln!("vmax_summary: {e}");
-            process::exit(1);
+            process::exit(if e.to_string().starts_with("usage:") {
+                2
+            } else {
+                1
+            });
         }
     }
 }
