@@ -219,21 +219,14 @@ fn scenes_follow_links_to_files_and_refuse_other_special_files() {
     }
     let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
     for name in ["scene.json", "contents.vmaxb", "palette.png"] {
-        let cases: [(&str, Box<dyn Fn(&Path)>); 6] = [
-            (
-                "pipe",
-                Box::new(|at| {
-                    let made = std::process::Command::new("mkfifo").arg(at).status();
-                    assert!(made.unwrap().success());
-                }),
-            ),
-            ("device", Box::new(|at| link(Path::new("/dev/zero"), at))),
-            ("dangling", Box::new(|at| link(&work.join("nowhere"), at))),
-            ("folder link", Box::new(|at| link(&outside, at))),
-            ("folder", Box::new(|at| fs::create_dir(at).unwrap())),
-            ("file link", Box::new(|at| link(&outside.join(name), at))),
-        ];
-        for (case, make) in cases {
+        for case in [
+            "pipe",
+            "device",
+            "dangling",
+            "folder link",
+            "folder",
+            "file link",
+        ] {
             if case == "folder" && name == "palette.png" {
                 continue;
             }
@@ -243,7 +236,18 @@ fn scenes_follow_links_to_files_and_refuse_other_special_files() {
                 fs::write(scene.join(file), bytes).unwrap();
             }
             fs::remove_file(scene.join(name)).unwrap();
-            make(&scene.join(name));
+            let at = scene.join(name);
+            match case {
+                "pipe" => {
+                    let made = std::process::Command::new("mkfifo").arg(&at).status();
+                    assert!(made.unwrap().success());
+                }
+                "device" => link(Path::new("/dev/zero"), &at),
+                "dangling" => link(&work.join("nowhere"), &at),
+                "folder link" => link(&outside, &at),
+                "folder" => fs::create_dir(&at).unwrap(),
+                _ => link(&outside.join(name), &at),
+            }
             let out = work.join("out.vmax");
             let started = std::time::Instant::now();
             let result = convert_scene(&scene, &out, Encoding::Original);
@@ -267,4 +271,24 @@ fn scenes_follow_links_to_files_and_refuse_other_special_files() {
         }
     }
     fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn scene_file_names_match_exactly() {
+    let work = std::env::temp_dir().join(format!("vmax-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir(&work).unwrap();
+    for entry in fs::read_dir(repository().join("Samples/Beacon.vmax")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let name = if name == "contents.vmaxb" {
+            "Contents.vmaxb".to_owned()
+        } else {
+            name
+        };
+        fs::copy(entry.path(), work.join(name)).unwrap();
+    }
+    let summary = Scene::open(&work).unwrap().summary();
+    fs::remove_dir_all(&work).unwrap();
+    assert!(summary.contains("object 0 contents missing\n"), "{summary}");
 }
