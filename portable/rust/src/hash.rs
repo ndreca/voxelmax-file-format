@@ -77,7 +77,6 @@ const fn multiply(mut a: u32, mut b: u32) -> u32 {
     p
 }
 
-/// `t[k][b]` is the CRC register `b << 8k` after `n` more zero bytes.
 const fn zeros(n: usize) -> [[u32; 256]; 4] {
     let mut x = 1u32 << 31;
     let mut square = 1u32 << 30;
@@ -114,8 +113,6 @@ fn shift(t: &[[u32; 256]; 4], c: u32) -> u32 {
         ^ t[3][(c >> 24) as usize]
 }
 
-/// Three streams at once hide the latency of the CRC instruction; the
-/// register of the first stream then moves past the other two.
 #[inline(always)]
 fn interleaved(
     seed: u32,
