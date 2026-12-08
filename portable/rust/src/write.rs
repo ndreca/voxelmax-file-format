@@ -475,7 +475,8 @@ fn encode_runs(
     };
     let small_batch = (4096..=65536).contains(&voxel_size);
     let mut scratch = Scratch::default();
-    let mut offsets: HashMap<u32, Vec<(&[u8], Piece)>> = HashMap::new();
+    let mut offsets: HashMap<u32, (&[u8], Piece)> = HashMap::new();
+    let mut collided: HashMap<&[u8], Piece> = HashMap::new();
     let mut previous: Option<(&[u8], Piece)> = None;
     let mut data_bytes = Vec::new();
     let mut single_run = None;
@@ -504,11 +505,14 @@ fn encode_runs(
             Some((_, p)) => p,
             None => {
                 let crc = crc32c(data, 0);
-                let known = offsets
-                    .get(&crc)
-                    .and_then(|list| list.iter().find(|(d, _)| *d == data));
+                let first = offsets.get(&crc).copied();
+                let known = match first {
+                    Some((d, p)) if d == data => Some(p),
+                    Some(_) => collided.get(data).copied(),
+                    None => None,
+                };
                 match known {
-                    Some(&(_, p)) => p,
+                    Some(p) => p,
                     None => {
                         let (mode, occupied, sealed) =
                             representation(data, small_batch, n == 1, &mut scratch);
@@ -533,7 +537,11 @@ fn encode_runs(
                             length: packed.len(),
                             crc,
                         };
-                        offsets.entry(crc).or_default().push((data, p));
+                        if first.is_some() {
+                            collided.insert(data, p);
+                        } else {
+                            offsets.insert(crc, (data, p));
+                        }
                         data_bytes.extend_from_slice(packed);
                         total += packed.len();
                         p
@@ -1070,31 +1078,25 @@ fn scene_file(data: &[u8], kind: &str, encoding: Encoding) -> Result<Option<Vec<
     convert(data, kind, encoding).map(Some)
 }
 
+fn not_regular(name: &std::ffi::OsStr) -> std::io::Error {
+    bad(format!("{} is not a regular file", name.to_string_lossy()))
+}
+
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            symlink(&fs::read_link(&source)?, &target)?;
-        } else if kind.is_dir() {
+        if kind.is_dir() {
             copy_tree(&source, &target)?;
-        } else {
+        } else if kind.is_file() {
             fs::copy(&source, &target)?;
+        } else {
+            return Err(not_regular(&entry.file_name()));
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn symlink(original: &Path, link: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(original, link)
-}
-
-#[cfg(not(unix))]
-fn symlink(_: &Path, _: &Path) -> Result<()> {
-    Err(bad("symbolic links are not supported here"))
 }
 
 fn staging_dir(target: &Path) -> Result<std::path::PathBuf> {
@@ -1134,12 +1136,6 @@ fn convert_staged(
             continue;
         };
         let path = staged.join(&name);
-        if !fs::symlink_metadata(&path)?.is_file() {
-            return Err(bad(format!(
-                "{} is not a regular file",
-                name.to_string_lossy()
-            )));
-        }
         let converted = scene_file(&fs::read(&path)?, kind, encoding)
             .map_err(|e| bad(format!("{}: {e}", name.to_string_lossy())))?;
         if let Some(bytes) = converted {
@@ -1168,7 +1164,11 @@ pub fn convert_scene(source: &Path, target: &Path, encoding: Encoding) -> Result
     if fs::symlink_metadata(target).is_ok() {
         return Err(bad(format!("{} already exists", target.display())));
     }
-    let manifest = scene_version(&fs::read(source.join("scene.json"))?, encoding)?;
+    let scene = source.join("scene.json");
+    if !fs::symlink_metadata(&scene)?.is_file() {
+        return Err(not_regular("scene.json".as_ref()));
+    }
+    let manifest = scene_version(&fs::read(scene)?, encoding)?;
     let staging = staging_dir(target)?;
     let name = target
         .file_name()
@@ -1240,6 +1240,36 @@ mod tests {
     }
 
     #[test]
+    fn distinct_snapshots_with_one_crc_are_all_kept() {
+        let mut pattern = [0u8; 5];
+        for d in 0..=32 {
+            let bit = d == 0 || (0x1edc_6f41u32 >> (32 - d)) & 1 != 0;
+            pattern[d / 8] |= u8::from(bit) << (d % 8);
+        }
+        let snapshots: Vec<Snapshot> = (0..32_000usize)
+            .map(|i| {
+                let mut data = vec![0u8; 128];
+                for k in (0..15).filter(|k| i >> k & 1 != 0) {
+                    for (j, p) in pattern.iter().enumerate() {
+                        data[5 * k + 6 + j] ^= p;
+                    }
+                }
+                let mut s = snapshot(0, data);
+                s.chunk = (i % 4096) as i64;
+                s
+            })
+            .collect();
+        let crc = |s: &Snapshot| crc32c(span(s).map(|(_, d)| d).unwrap_or_default(), 0);
+        assert!(snapshots.iter().all(|s| crc(s) == crc(&snapshots[0])));
+        let written = write_history(&snapshots).unwrap();
+        let read = object::read_history(&written).unwrap();
+        assert_eq!(read.len(), snapshots.len());
+        for (a, b) in read.iter().zip(&snapshots) {
+            assert_eq!(span(a), span(b));
+        }
+    }
+
+    #[test]
     fn writers_refuse_what_readers_refuse() {
         let good = snapshot(0, vec![0, 3]);
         let mut cases = Vec::new();
@@ -1267,6 +1297,11 @@ mod tests {
             assert!(write_history(one).is_err(), "{s:?}");
             assert!(history_plist(one).is_err(), "{s:?}");
         }
+        let (mut a, mut b) = (good.clone(), good.clone());
+        a.extras = Some(vec![0xa0, 0x01, 0xa1].into());
+        b.extras = Some(vec![0xa0].into());
+        assert!(write_history(&[a.clone(), b.clone()]).is_err());
+        assert!(history_plist(&[a, b]).is_err());
         assert!(write_contents(b"<plist/>", &[]).is_err());
     }
 }

@@ -17,16 +17,43 @@ fn encoding(name: &str) -> Option<Encoding> {
 
 fn convert_file(kind: Kind, encoding: Encoding, input: &str, output: &str) -> io::Result<()> {
     let bytes = convert(&fs::read(input)?, kind, encoding)?;
+    let output = Path::new(output);
+    let name = output
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output has no name"))?;
+    let temp = output.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(output)?;
-    file.write_all(&bytes).inspect_err(|_| {
-        let _ = fs::remove_file(output);
-    })
+        .open(&temp)?;
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&temp, output));
+    drop(file);
+    let _ = fs::remove_file(&temp);
+    written
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ignore_file_size_signal() {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(25, 1);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ignore_file_size_signal() {}
+
 fn main() -> ExitCode {
+    ignore_file_size_signal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
@@ -57,7 +84,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{}: {e}", args[args.len() - 2]);
+            let _ = writeln!(io::stderr(), "{}: {e}", args[args.len() - 2]);
             ExitCode::FAILURE
         }
     }

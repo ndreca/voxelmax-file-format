@@ -202,3 +202,41 @@ fn scenes_convert_both_ways_and_refuse_without_leaving_output() {
     assert_eq!(left.len(), 2, "{left:?}");
     fs::remove_dir_all(&work).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn scenes_refuse_pipes_and_links_to_devices() {
+    let work = std::env::temp_dir().join(format!("vmax-special-scene-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir(&work).unwrap();
+    let source = repository().join("Samples/Beacon.vmax");
+    for name in ["scene.json", "contents.vmaxb", "palette.png"] {
+        for pipe in [true, false] {
+            let scene = work.join("in.vmax");
+            fs::create_dir(&scene).unwrap();
+            for (file, bytes) in files(&source) {
+                fs::write(scene.join(file), bytes).unwrap();
+            }
+            fs::remove_file(scene.join(name)).unwrap();
+            if pipe {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(scene.join(name))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            } else {
+                std::os::unix::fs::symlink("/dev/zero", scene.join(name)).unwrap();
+            }
+            let started = std::time::Instant::now();
+            let error = convert_scene(&scene, &work.join("out.vmax"), Encoding::Compact)
+                .unwrap_err()
+                .to_string();
+            assert!(started.elapsed().as_secs() < 5);
+            assert_eq!(error, format!("{name} is not a regular file"));
+            fs::remove_dir_all(&scene).unwrap();
+            let left = fs::read_dir(&work).unwrap().count();
+            assert_eq!(left, 0, "{name} {pipe}");
+        }
+    }
+    fs::remove_dir_all(&work).unwrap();
+}

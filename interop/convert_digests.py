@@ -6,7 +6,8 @@ usage: python3 -I interop/convert_digests.py [--swift VMAX_OBJECT] COMMAND [ARGS
 interop/vectors/convert-digests.txt lists, for every decodable contents and history vector and each encoding, the
 SHA-256 of the Python reference writer's output, or `error` where the writer refuses. COMMAND ARGS... convert KIND
 ENCODING IN OUT must write exactly those bytes, read back by the Python reader to the same snapshots as the vector, and
-exit 1 leaving no OUT where the list says error.
+exit 1 leaving no OUT where the list says error. A conversion that cannot write OUT (a file size limit of 0) must exit
+1 and leave nothing behind.
 
 With --swift, Swift's vmax-object converts every vector the list does not mark error, and its output must match except
 in the stored bytes of LZ4 records. --write regenerates the list with PYTHON_WRITER, a vmax.py that has convert.
@@ -14,6 +15,7 @@ in the stored bytes of LZ4 records. --write regenerates the list with PYTHON_WRI
 from hashlib import sha256
 import importlib.util
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -114,7 +116,20 @@ def run(command, swift=None):
                 print("FAIL %s %s: %s" % (path, encoding, problem))
     print("%d of %d conversions match%s: %s" % (len(expected) - failures, len(expected),
                                                  " (and Swift)" if swift else "", " ".join(command)))
+    if not unwritable(command):
+        failures += 1
+        print("FAIL a conversion that cannot write its output must exit 1 and leave nothing")
     return 1 if failures else 0
+
+
+def unwritable(command):
+    path, kind = next(sources())
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    with tempfile.TemporaryDirectory() as temp:
+        result = subprocess.run(command + ["convert", kind, "compact", str(vectors / path), str(Path(temp) / "out")],
+                                capture_output=True,
+                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, hard)))
+        return result.returncode == 1 and not any(Path(temp).iterdir())
 
 
 def main(argv):
