@@ -12,7 +12,8 @@ which covers streamed LZFSE past 768 KiB. COMMAND ARGS... convert-scene must con
 compact and back, change only the digits of v, and refuse what it cannot convert without leaving OUT_DIR.
 
 With --swift, Swift's vmax-object also converts every vector: its output must equal the expected one except in the
-stored bytes of LZ4 records, and it must read every expected output to the same read line as the vector. Swift writes
+stored bytes of LZ4 records and of original-file LZFSE streams over 1 MiB (docs/writing.md), and it must read every
+expected output to the same read line as the vector. Swift writes
 the conversions marked error, whose snapshots its own reader refuses (issue #32), and it must convert the generated
 history to the same bytes. --write regenerates the expected outputs with the Python reference writer.
 """
@@ -109,6 +110,14 @@ def lz4_only(a, b):
         return False
 
 
+def same_output(swift, want, encoding):
+    """Whether Swift's output is the expected one, allowing other stored bytes in LZ4 records, and in an original
+    file's LZFSE stream past Swift's first 1 MiB output piece when it decodes to the same property list."""
+    if swift == want or encoding == "compact" and lz4_only(swift, want):
+        return True
+    return encoding == "original" and len(swift) > 1 << 20 and vmax._inflate_v1(swift) == vmax._inflate_v1(want)
+
+
 def check_files(conv, swift, temp):
     failures = []
     jobs = [line.split() for line in (converted / "manifest.txt").read_text().splitlines() if line]
@@ -128,7 +137,7 @@ def check_files(conv, swift, temp):
         if swift:
             ref = temp / ("swift-%s-%s" % (Path(path).name, encoding))
             subprocess.run([swift, kind, encoding, vectors / path, ref], check=True, capture_output=True)
-            if ref.read_bytes() != want and not (encoding == "compact" and lz4_only(ref.read_bytes(), want)):
+            if not same_output(ref.read_bytes(), want, encoding):
                 problems.append("%s to %s: Swift writes other bytes" % (path, encoding))
             lines = [subprocess.run([swift, kind, "read", f], capture_output=True, text=True).stdout
                      for f in (vectors / path, vectors / expected)]
@@ -200,7 +209,7 @@ def check_large(conv, swift, temp):
         if swift:
             ref = temp / ("swift-large-%s" % encoding)
             subprocess.run([swift, "history", encoding, source, ref], check=True, capture_output=True)
-            if ref.read_bytes() != want and not (encoding == "compact" and lz4_only(ref.read_bytes(), want)):
+            if not same_output(ref.read_bytes(), want, encoding):
                 failures.append("large history to %s: Swift writes other bytes" % encoding)
     return 3, failures
 
