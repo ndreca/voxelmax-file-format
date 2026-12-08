@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Fuzz harness for vmax.h. The first input byte picks the parser.
+ * Fuzz harness for vmax.h. The first input byte picks the parser, or the converter: an object file converted to each
+ * encoding must be refused or read back to the same snapshots.
  *
  * libFuzzer:  clang -std=c99 -g -O1 -DVMAX_LIBFUZZER -fsanitize=fuzzer,address,undefined portable/c/fuzz.c
  * Standalone: cc -std=c99 -g -O1 -fsanitize=address,undefined portable/c/fuzz.c -o fuzz
@@ -14,7 +15,10 @@
 #include <time.h>
 
 enum { FUZZ_CONTENTS, FUZZ_HISTORY, FUZZ_PLIST, FUZZ_LZFSE, FUZZ_LZ4, FUZZ_INFLATE, FUZZ_PNG, FUZZ_JSON, FUZZ_ZIP, FUZZ_CBOR,
-       FUZZ_TARGETS };
+       FUZZ_CONVERT_CONTENTS, FUZZ_CONVERT_HISTORY, FUZZ_TARGETS };
+
+static unsigned long converted, refused;
+static void fuzz_failed(const char *why);
 
 static void fuzz_object(const uint8_t *d, size_t n, unsigned kind) {
     vmax_object o;
@@ -24,12 +28,54 @@ static void fuzz_object(const uint8_t *d, size_t n, unsigned kind) {
     vmax_object_free(&o);
 }
 
+/* The original encoding, as Swift writes it, places voxels from the statistics' first index, keeps those of a
+ * snapshot that counts none in its extension map, and lets the extension map override any field. */
+static int fuzz_same_voxels(const vmax_snapshot *a, const vmax_snapshot *b, unsigned output) {
+    size_t n = a->voxels == VMAX_VOXELS_SPAN && (output == VMAX_COMPACT_FILE || a->stats.count) ? a->count : 0;
+    int64_t first = output == VMAX_COMPACT_FILE ? a->first : a->type == 5 ? a->stats.selected_min[3] : a->stats.min[3];
+    unsigned k;
+    if (output != VMAX_COMPACT_FILE && a->extras) return 1;
+    if (a->session != b->session || a->chunk != b->chunk || a->type != b->type ||
+        n != (b->voxels == VMAX_VOXELS_SPAN ? b->count : 0) || memcmp(&a->stats, &b->stats, sizeof a->stats))
+        return 0;
+    if (n && (first != b->first || memcmp(a->bytes, b->bytes, 2 * n))) return 0;
+    for (k = 0; k < 2; ++k)
+        if (a->mask[k] != b->mask[k] || (a->mask[k] == VMAX_MASK_PRESENT && memcmp(a->mask_bytes[k], b->mask_bytes[k], 256)))
+            return 0;
+    return 1;
+}
+
+static void fuzz_convert(const uint8_t *d, size_t n, unsigned kind) {
+    vmax_object o, back;
+    unsigned output;
+    size_t i;
+    if (vmax_object_read(d, n, kind, &o)) return;
+    for (output = VMAX_ORIGINAL_FILE; output <= VMAX_BINARY_PLIST; ++output) {
+        uint8_t *out;
+        size_t size;
+        if (vmax_convert_object(kind, output, d, n, &out, &size)) {
+            ++refused;
+            continue;
+        }
+        ++converted;
+        if (vmax_object_read(out, size, kind, &back)) fuzz_failed("a converted file does not read");
+        else {
+            if (back.snapshot_count != o.snapshot_count) fuzz_failed("a converted file has other snapshots");
+            for (i = 0; i < o.snapshot_count && i < back.snapshot_count; ++i)
+                if (!fuzz_same_voxels(&o.snapshots[i], &back.snapshots[i], output)) fuzz_failed("a converted snapshot differs");
+            vmax_object_free(&back);
+        }
+        free(out);
+    }
+    vmax_object_free(&o);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     const uint8_t *d = data + 1;
     size_t n = size ? size - 1 : 0;
-    vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0};
+    vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0, NULL};
     vmax_buf b = {0, 0, 0};
     if (!size) return 0;
     if (!(c.a = vmax_arena_new())) return 0;
@@ -90,13 +136,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         vmax_cbor_skip(&r, 0, c.a);
         break;
     }
+    case FUZZ_CONVERT_CONTENTS: fuzz_convert(d, n, VMAX_CONTENTS); break;
+    case FUZZ_CONVERT_HISTORY: fuzz_convert(d, n, VMAX_HISTORY); break;
     }
     free(b.p);
     vmax_owner_free(c.a);
     return 0;
 }
 
-#ifndef VMAX_LIBFUZZER
+#ifdef VMAX_LIBFUZZER
+static void fuzz_failed(const char *why) {
+    fprintf(stderr, "%s\n", why);
+    abort();
+}
+#else
 #if defined(__SANITIZE_ADDRESS__)
 #define FUZZ_ASAN 1
 #elif defined(__has_feature)
@@ -139,6 +192,12 @@ static void fuzz_save(const char *label) {
 static void fuzz_crash(void) { fuzz_save("crash"); }
 #endif
 
+static void fuzz_failed(const char *why) {
+    fprintf(stderr, "%s\n", why);
+    fuzz_save("mismatch");
+    abort();
+}
+
 static void fuzz_add(unsigned target, const uint8_t *p, size_t n) {
     fuzz_seed *s;
     if (seed_count == seed_cap) {
@@ -177,6 +236,8 @@ static void fuzz_sniff(const uint8_t *p, size_t n) {
         vmax_record r;
         fuzz_add(FUZZ_CONTENTS, p, n);
         fuzz_add(FUZZ_HISTORY, p, n);
+        fuzz_add(FUZZ_CONVERT_CONTENTS, p, n);
+        fuzz_add(FUZZ_CONVERT_HISTORY, p, n);
         if (n >= 5 && p[4] >> 6 >= 2)
             do {
                 if (!vmax_next(p, n, &at, &r)) break;
@@ -189,12 +250,16 @@ static void fuzz_sniff(const uint8_t *p, size_t n) {
         fuzz_add(FUZZ_PLIST, p, n);
         fuzz_add(FUZZ_CONTENTS, p, n);
         fuzz_add(FUZZ_HISTORY, p, n);
+        fuzz_add(FUZZ_CONVERT_CONTENTS, p, n);
+        fuzz_add(FUZZ_CONVERT_HISTORY, p, n);
     } else if (n >= 3 && !memcmp(p, "bvx", 3)) {
         fuzz_add(FUZZ_LZFSE, p, n);
         fuzz_add(FUZZ_CONTENTS, p, n);
         fuzz_add(FUZZ_HISTORY, p, n);
+        fuzz_add(FUZZ_CONVERT_CONTENTS, p, n);
+        fuzz_add(FUZZ_CONVERT_HISTORY, p, n);
     } else if (n >= 4 && !memcmp(p, "PK\003\004", 4)) {
-        vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0};
+        vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0, NULL};
         vmax_source src;
         size_t i;
         fuzz_add(FUZZ_ZIP, p, n);
@@ -355,7 +420,8 @@ int main(int argc, char **argv) {
         }
         ++iterations;
     }
-    printf("%lu executions, %lu seeds, %lu slow inputs\n", iterations, (unsigned long)seed_count, slow);
+    printf("%lu executions, %lu seeds, %lu slow inputs, %lu conversions read back, %lu refused\n", iterations,
+           (unsigned long)seed_count, slow, converted, refused);
     for (i = 0; (size_t)i < seed_count; ++i) free(seeds[i].p);
     free(seeds);
     free(buf);

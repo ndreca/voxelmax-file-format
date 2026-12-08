@@ -29,3 +29,5 @@ nonfinite-animation.vmax scene nonfinite-animation.txt
 json-depth-100.vmax scene json-depth-100.txt
 json-depth-101.vmax scene json-depth-101.txt
 scene-depth-101.vmax scene error
+budget-1gib.vmax scene budget-1gib.txt
+budget-1gib-plus-1.vmax scene error

@@ -137,7 +137,7 @@ The app's own names: index 0 has no number (`contents.vmaxb`, `palette.png`, `hi
 
 Keep these suffixes. A name without the suffix gives a derived name equal to the original.
 
-In a directory scene, a named file counts only if, after following symbolic links, it is a regular file. Readers treat a FIFO, a device or a folder as missing and never open it. In a ZIP scene, names match exactly after decoding ([zipped scenes](compatibility.md#zipped-scenes)).
+Names match exactly, byte for byte, in a directory as in a ZIP: on a case-insensitive filesystem, `Contents.vmaxb` does not name `contents.vmaxb`. In a directory scene, a named file counts only if, after following symbolic links, it is a regular file. Readers treat a FIFO, a device or a folder as missing and never open it. In a ZIP scene, names match after decoding ([zipped scenes](compatibility.md#zipped-scenes)).
 
 **`pal`.** Every code path that names a new object's palette uses `paletteFileName`, so `pal` always ends in `.png`. The PNG itself is a legacy file:
 

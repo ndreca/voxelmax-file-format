@@ -194,6 +194,96 @@ final class VectorTests: XCTestCase {
         }
     }
 
+    func testSnapshotsAreNotWrittenWithFewerVoxels() throws {
+        var pairs = Data(count: 2 * ChunkVoxels.voxelsPerChunk)
+        for i in stride(from: 0, to: ChunkVoxels.voxelsPerChunk, by: 8) {
+            pairs[2 * i] = 1
+            pairs[2 * i + 1] = UInt8(1 + i % 200)
+        }
+        let voxels = ChunkVoxels(first: 0, data: pairs)
+        func compact(count: Int, type: Int = 0, selected: Int = 0) throws -> Data {
+            let stats = Self.stats(0, ChunkVoxels.voxelsPerChunk - 1, count: count, selected: selected)
+            return try ObjectSnapshotsFile.encode([HistorySnapshot(session: 1, chunk: 0, type: type, stats: stats, voxels: voxels)])
+        }
+        for (count, type, selected) in [(0, 0, 0), (0, 5, 4096)] {
+            let input = try compact(count: count, type: type, selected: selected)
+            XCTAssertEqual(try ObjectSnapshotsFile.decode(input).first?.voxels, voxels)
+            for encoding in [ObjectTranscoder.Encoding.original, .binaryPlist] {
+                XCTAssertThrowsError(try ObjectTranscoder.convert(input, kind: .history, to: encoding), "count \(count) type \(type) \(encoding)")
+            }
+        }
+        for (count, type, selected) in [(1, 0, 0), (9999, 0, 0), (5000, 5, 1), (5000, 5, 4097)] {
+            let original = try ObjectTranscoder.convert(try compact(count: count, type: type, selected: selected), kind: .history, to: .original)
+            XCTAssertEqual(try ObjectSnapshotsFile.v1Snapshots(V1File.plist(original)).first?.voxels, voxels, "count \(count) type \(type)")
+        }
+    }
+
+    static func readBackEntry(_ snapshot: HistorySnapshot) throws -> PlistValue {
+        let entry = SnapshotFileFields.generated(snapshot)
+        guard let written = try PropertyListSerialization.propertyList(from: PlistValue.binary(entry), format: nil) as? [String: Any] else {
+            throw VXFormatError.malformed("entry")
+        }
+        func occupied(_ voxels: ChunkVoxels?) -> Int { voxels.map { v in (0..<v.count).filter { v.data[v.data.startIndex + 2 * $0] | v.data[v.data.startIndex + 2 * $0 + 1] != 0 }.count } ?? 0 }
+        let (read, valid) = try HistoryCoder.snapshot(written)
+        guard valid, occupied(read.voxels) >= occupied(snapshot.voxels) else { throw VXFormatError.malformed("entry") }
+        return entry
+    }
+
+    static func sameDecision(_ snapshot: HistorySnapshot) -> Bool? {
+        switch (Result { try PlistValue.binary(readBackEntry(snapshot)) }, Result { try PlistValue.binary(SnapshotFileFields.olderEntry(snapshot)) }) {
+        case (.success(let a), .success(let b)): return a == b ? true : nil
+        case (.failure, .failure): return false
+        default: return nil
+        }
+    }
+
+    func testOriginalEncodingChecksMatchReadingTheEntryBack() throws {
+        var state: UInt64 = 29
+        func random(_ n: Int) -> Int {
+            guard n > 1 else { return 0 }
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return Int((z ^ (z >> 31)) % UInt64(n))
+        }
+        let edges = [-2, -1, 0, 1, 2, 7, 31, 4095, 4096, 32766, 32767, 32768]
+        func value(_ near: Int) -> Int { random(3) == 0 ? edges[random(edges.count)] : near }
+        var accepted = 0, refused = 0
+        for _ in 0..<6000 {
+            let type = [0, 1, 5, 5, 3][random(5)]
+            let first = random(4) == 0 ? edges[random(edges.count)] : random(32768)
+            let last = random(4) == 0 ? edges[random(edges.count)] : first + random(min(64, 32768 - first))
+            let sFirst = value(first + random(4)), sLast = value(max(sFirst, last - random(4)))
+            let count = [0, 0, 1, 5, 400, -1][random(6)], selected = [0, 0, 1, 3, -1][random(5)]
+            func w(_ v: Int) -> SIMD4<Int> { SIMD4(random(2), random(2), random(2), v) }
+            let extent = random(3) == 0 ? (value(first), value(last)) : (first, last)
+            let stats = SnapshotStats(count: count, selectedCount: selected, min: w(first), max: w(last),
+                                      extentMin: random(2) == 0 ? w(extent.0) : SIMD4(0, 0, 0, extent.0), extentMax: w(extent.1),
+                                      selectedMin: w(sFirst), selectedMax: w(sLast), extentOrder: random(8), extentRegion: nil,
+                                      positionSum: random(2) == 0 ? nil : [1, -2, 3], extentCount: random(2) == 0 ? nil : 4, selectedPositionSum: nil)
+            let span = type == 5 ? (selected > 0 ? sLast - sFirst + 1 : 0) : last - first + 1
+            let length = max(0, [span, span, span + 1, span - 1, 0, 3][random(6)])
+            var pairs = Data(count: 2 * min(length, 32768))
+            if random(3) > 0 { for _ in 0..<random(9) where !pairs.isEmpty { pairs[random(pairs.count)] = UInt8(1 + random(255)) } }
+            let voxels = random(6) == 0 ? nil : ChunkVoxels(first: max(0, type == 5 ? sFirst : first), data: pairs)
+            let masks = random(4) == 0 ? try SnapshotLayerMasks(occupied: Data(repeating: 1, count: 256), deselected: nil) : nil
+            let chunk = random(8) == 0 ? edges[random(edges.count)] : random(4096)
+            let snapshot = HistorySnapshot(session: random(5), chunk: chunk, type: type, stats: stats, voxels: voxels, masks: masks)
+            switch Self.sameDecision(snapshot) {
+            case true?: accepted += 1
+            case false?: refused += 1
+            case nil: XCTFail("\(snapshot)")
+            }
+        }
+        XCTAssertGreaterThan(accepted, 1000)
+        XCTAssertGreaterThan(refused, 1000)
+        for file in try FileManager.default.contentsOfDirectory(atPath: Self.directory.path) where file.contains(".compact") && file.hasSuffix(".vmaxhvsb") {
+            guard let snapshots = try? ObjectSnapshotsFile.decode(Data(contentsOf: Self.directory.appendingPathComponent(file))) else { continue }
+            for snapshot in snapshots where snapshot.v1Extras == nil { XCTAssertNotNil(Self.sameDecision(snapshot), file) }
+        }
+    }
+
     func testWriteVectors() throws {
         guard ProcessInfo.processInfo.environment["VXSCENE_WRITE_VECTORS"] == "1" else { throw XCTSkip("set VXSCENE_WRITE_VECTORS=1 to regenerate") }
         let vectors = try Self.build()

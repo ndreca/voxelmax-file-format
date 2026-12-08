@@ -47,16 +47,15 @@ cc -std=c99 -O2 portable/c/vmax_summary.c -o vmax_summary
 
 `./vmax_summary read KIND PATH` only decodes, and prints `snapshots N voxels M` as the Swift `vmax-object KIND read` does, for benchmarks. The Rust and Python readers take the same `read` mode, and `interop/bench.py` times them against Swift.
 
-For the full codec on macOS, build once and link the same header to the SwiftPM dynamic library:
+To write an object, `vmax_write_contents(metadata, metadata_size, snapshots, count, output, &out, &size)` takes the binary plist of the object's metadata dictionary and its snapshots, and `vmax_write_history(snapshots, count, output, &out, &size)` takes the snapshots of a history. `output` is `VMAX_COMPACT_FILE`, `VMAX_ORIGINAL_FILE` or `VMAX_BINARY_PLIST`, and the bytes are those Swift and the Python writer write ([writing.md](writing.md)). `vmax_convert_object(kind, output, data, size, &out, &out_size)` converts an object file in any encoding, and `vmax_convert_scene(output, in_dir, out_dir)` a scene directory. Each returns NULL on success, or the reason it refuses input the reader would refuse; free `out` with `free`.
 
 ```sh
-swift build -c release --product VXSceneBridge
-LIB="$(swift build -c release --show-bin-path)"
-cc -std=c99 portable/c/convert.c -L"$LIB" -lVXSceneBridge -Wl,-rpath,"$LIB" -o history-plist
-./history-plist interop/vectors/one-voxel.vmaxhvsb > history.plist
+cc -std=c99 -O2 portable/c/vmax_convert.c -o vmax_convert
+./vmax_convert convert history plist interop/vectors/one-voxel.vmaxhvsb history.plist
+./vmax_convert convert-scene compact Samples/Beacon.vmax Beacon-compact.vmax
 ```
 
-Call `vmax_convert(kind, output, input, length, &out, &out_length)` for contents or history. Choose compact, original or binary plist output. On success, release the returned buffer with `vmax_release`.
+Scene conversion needs POSIX.1-2008: on Linux, define `_POSIX_C_SOURCE 200809L` before including vmax.h, as vmax_convert.c does. `vmax_convert` and `vmax_release` remain for programs that call Swift's codec through the `VXSceneBridge` library on macOS ([convert.c](../portable/c/convert.c)).
 
 ## Rust
 
@@ -111,7 +110,7 @@ cargo run --release --manifest-path portable/rust/Cargo.toml --bin vmax_convert 
 
 Install locally with `python3 -m pip install ./portable/python` or set `PYTHONPATH=portable/python` for a source checkout. Python 3.9 or later is enough, with no other packages.
 
-`vmax` reads whole scenes on any platform: directories and ZIP archives, `scene.json`, object contents, saved selections and active history in every encoding, palettes and animation.
+`vmax` reads whole scenes on any platform: directories and ZIP archives, `scene.json`, object contents, saved selections and active history in every encoding, palettes and animation. It also writes object files in all three encodings and converts whole scenes, with no native code.
 
 ```python
 import vmax
@@ -126,6 +125,29 @@ print(history.snapshots[0].chunk, history.snapshots[0].voxels[:2])
 ```
 
 A file that is not valid raises `vmax.FormatError`. `read_scene(path, max_decoded=4 << 30)` and `read_history(data, max_decoded=4 << 30)` read a scene or history past the 1 GiB default (see [Reader limits](../interop/vectors/README.md#reader-limits)). `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
+
+Convert files and scenes, or write an object from its metadata and snapshots. The output matches Swift's writer byte for byte, except inside LZ4 records and in the rare LZVN and LZFSE cases [writing](writing.md) lists:
+
+```python
+from pathlib import Path
+import vmax
+
+compact = Path("interop/vectors/one-voxel.vmaxhvsb").read_bytes()
+older = vmax.convert(compact, "history", "original")
+history = vmax.read_history(older)
+assert vmax.write_history(history.snapshots) == vmax.convert(older, "history", "compact")
+
+contents = vmax.read_contents(Path("Samples/Beacon.vmax/contents.vmaxb").read_bytes())
+rewritten = vmax.write_contents(contents.metadata_bytes, contents.snapshots)
+vmax.convert_scene("Samples/Beacon.vmax", "Beacon-original.vmax", "original")
+```
+
+Writing refuses, with `vmax.FormatError`, anything the reader would refuse, such as an odd number of voxel bytes, a chunk ID of 4096 or more, or a snapshot the original encoding cannot hold. The same conversions run from the command line; the output path must not exist yet:
+
+```sh
+python3 portable/python/vmax.py convert history plist interop/vectors/one-voxel.vmaxhvsb history.plist
+python3 portable/python/vmax.py convert-scene original Samples/Beacon.vmax Beacon-original.vmax
+```
 
 Property list data values, which hold the voxels of original and plist files and the data values of object metadata in every encoding, are read-only `memoryview`s of the decompressed property list, not copies, so its bytes are in memory once. `bytes(value)` makes an owned copy. A view keeps the whole decompressed property list alive. `vmax.DATA` is the tuple of types a data value can be, for `isinstance`. `==` on two memoryviews compares them item by item and is slow on large values: compare `bytes(a) == bytes(b)` or their hashes instead. `ObjectContents.metadata_bytes` can be that property list as a `bytearray` shared by the views. vmax never changes it, and it is not copied into `bytes` because that would hold the property list twice: copy it with `bytes()` before changing it, or the views change with it.
 
@@ -145,7 +167,7 @@ print(sum(c != 0 for c in obj["voxels"][0]), "occupied voxels")
 encoded = vx.write(kind, records)
 ```
 
-For an arbitrary supported object, use the optional Apple bridge to decompress records, unpack snapshots and preserve conversion metadata. The same call accepts original and compact input.
+On macOS, `vmax_object` calls the Swift reference through the optional Apple bridge instead:
 
 ```python
 from vmax_object import ObjectCodec
