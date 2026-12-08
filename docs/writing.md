@@ -6,7 +6,8 @@ This guide covers the choices a writer makes that [the specification](../SPEC.md
 
 | Output | Must be byte-identical with |
 |---|---|
-| Records stored raw or with LZFSE, and every original-encoding and plist file | Swift's `VXSceneFormat` writer, and every portable writer |
+| Records stored raw, and every plist file | Swift's `VXSceneFormat` writer, and every portable writer |
+| Records stored with LZFSE, and every original-encoding file | Every portable writer, and Swift's writer while its LZFSE stream fits in its first output piece: 1 MiB for an original file, 64 KiB for `META` ([streamed LZFSE](#compressors)). Past that, and in the rare LZVN case [below](#compressors), only the decompressed payload is the same. |
 | Records stored with LZ4 | Every portable writer. Swift uses Apple's LZ4 encoder, which is not public, so its LZ4 bytes differ; the decompressed payloads are the same. |
 
 Converting a compact file to the compact encoding returns the input unchanged. A writer refuses (writes nothing) when its own reader would refuse the result, and when the result would hold fewer voxels than it was given.

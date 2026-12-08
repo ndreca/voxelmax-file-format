@@ -3616,7 +3616,10 @@ def convert_scene(source, target, encoding):
     staging = Path(tempfile.mkdtemp(prefix="." + target.name + ".", dir=target.parent))
     try:
         staged = staging / target.name
-        for root, folders, names in os.walk(source):
+        def unreadable(error):
+            _fail("%s: %s" % (Path(error.filename).name, error.strerror))
+
+        for root, folders, names in os.walk(source, onerror=unreadable):
             root = Path(root)
             (staged / root.relative_to(source)).mkdir()
             for name in folders:
