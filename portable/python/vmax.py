@@ -3326,6 +3326,11 @@ def _restore(value, fields):
 
 
 def _older_entry(s):
+    stats = s.stats
+    if s.voxels and bytes(s.voxels).count(0) != len(s.voxels) and (
+            stats.count == 0 or s.type == 5 and stats.selected_count == 0):
+        _fail("snapshot of chunk %d holds voxels but its statistics count none, so the original encoding would drop "
+              "them" % s.chunk)
     entry = _from_plist(_generated(s))
     if s.extras is not None:
         entry = _restore(entry, cbor_loads(s.extras))
@@ -3469,7 +3474,9 @@ def convert(data, kind, encoding):
 
     Compact input converted to compact comes back unchanged once it reads. Raises FormatError for input the reader
     refuses, and for snapshots the target encoding cannot hold: the original and plist encodings refuse a snapshot
-    whose statistics do not cover its voxels, as their reader would."""
+    whose statistics do not cover its voxels, as their reader would, a snapshot that holds voxels while its statistics
+    count none (type 5: count or selected count none), and a property list whose repeated data would pass the
+    reader's 64 times its size plus 64 MiB."""
     data = bytes(data)
     if kind not in ("contents", "history") or encoding not in ("compact", "original", "plist"):
         _fail("unknown kind or encoding")
@@ -3488,6 +3495,10 @@ def convert(data, kind, encoding):
         plist = _contents_v1(compact)
     else:
         plist = plist_dumps([_older_entry(s) for s in read_history(compact).snapshots])
+    try:
+        plist_loads(plist)
+    except FormatError as error:
+        _fail("the %s encoding of this file would not read back: %s" % (encoding, error))
     return lzfse_encode(plist, True) if encoding == "original" else bytes(plist)
 
 
