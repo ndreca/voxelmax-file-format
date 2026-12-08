@@ -73,6 +73,36 @@ class FormatTests(unittest.TestCase):
                           for k in track["keyframes"]], [(0, 0), (12, 3), (24, 0)])
 
 
+class ReaderTests(unittest.TestCase):
+    def test_sparse_planes(self):
+        import random
+        rng = random.Random(5)
+        count = 32768
+        for bitmap in (b"\x55" * 4096, b"\xff" * 100 + bytes(3000) + b"\x0f" * 996, bytes(rng.randrange(256) for _ in range(4096))):
+            occupied = sum(bin(b).count("1") for b in bitmap)
+            layers, colours = bytes(rng.randrange(1, 9) for _ in range(occupied)), bytes(rng.randrange(1, 256) for _ in range(occupied))
+            want, k = bytearray(2 * count), 0
+            for i in range(count):
+                if bitmap[i // 8] >> (i % 8) & 1:
+                    want[2 * i], want[2 * i + 1] = layers[k], colours[k]
+                    k += 1
+            packed = bitmap + b"\x00" + layers + b"\x00" + colours
+            self.assertEqual(vmax._expand(packed, 2, count, occupied), want)
+            for bad in (occupied - 1, occupied + 1):
+                with self.assertRaises(vmax.FormatError):
+                    vmax._expand(packed, 2, count, bad)
+        table = bytes(range(10, 26))
+        for entries, bits in ((2, 1), (4, 2), (16, 4)):
+            indices = [rng.randrange(entries) for _ in range(1001)]
+            packed = bytearray((len(indices) * bits + 7) // 8)
+            for i, k in enumerate(indices):
+                packed[i * bits // 8] |= k << (i * bits % 8)
+            plane = bytes([entries]) + table[:entries] + bytes(packed)
+            self.assertEqual(vmax._unpack_plane(plane, 0, len(plane), len(indices)), (bytes(table[k] for k in indices), len(plane)))
+        with self.assertRaises(vmax.FormatError):
+            vmax._unpack_plane(b"\x03\x01\x02\x03\xff", 0, 5, 4)
+
+
 class WriterTests(unittest.TestCase):
     def test_writes_what_it_reads(self):
         data = (ROOT / "interop/vectors/converted/contents-modes.original.to-compact.vmaxb").read_bytes()
