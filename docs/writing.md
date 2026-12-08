@@ -122,10 +122,10 @@ Swift hands `compression_stream` its output in pieces: 1 MiB at a time for origi
 
 Every writer's command line takes the same arguments (`convert_scene` in Python):
 
-- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. On a refusal it exits 1 with a message and leaves no OUT.
+- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. It writes a temporary file beside OUT and renames it, so a refusal or a failed write exits 1 with a message and leaves no OUT.
 - `convert-scene (compact|original) IN_DIR OUT_DIR` writes a converted copy of a scene directory. OUT_DIR must not exist.
   - It converts every `contents{N}.vmaxb`, `contents{N}.selection.vmaxb` and `history{N}.vmaxhvsb`, and every `contents{N}.scndata` that holds voxel contents ([history](history.md#imported-meshes-and-textures)). It leaves a file as it is when it is empty or already in the target encoding: compact for compact, not compact for original. A file that does not read refuses the scene.
-  - It copies every other file byte for byte, and refuses an object file that is a link.
+  - It copies every other file byte for byte. Every file, `scene.json` included, must be a regular file once links are followed, as for the reader. It opens files without blocking, so a FIFO or a device refuses the scene at once. It refuses a link to a directory.
   - Then it changes only the digits of `v` in `scene.json`, the value of the top-level key `v`: to compact, 3, 4 and 5 become 6; to original, 6 becomes 5. It refuses any `v` outside 0–6, and below 3 for compact.
   - It builds the copy in a temporary directory beside OUT_DIR and renames it at the end, so a refusal leaves no OUT_DIR.
 

@@ -95,6 +95,8 @@ class WriterTests(unittest.TestCase):
         for change in bad:
             with self.subTest(change=change), self.assertRaises(vmax.FormatError):
                 vmax.write_history([replace(snapshot, **change)])
+        with self.assertRaises(vmax.FormatError):
+            vmax.write_history([replace(snapshot, extras=b"\xa0\x01\xa1"), replace(snapshot, chunk=1, extras=b"\xa0")])
         metadata = plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY)
         for bad_metadata in (b"<plist/>", plistlib.dumps([4], fmt=plistlib.FMT_BINARY), metadata[:-1]):
             with self.assertRaises(vmax.FormatError):
