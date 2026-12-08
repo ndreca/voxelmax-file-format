@@ -7,15 +7,19 @@ interop/vectors/convert-digests.txt lists, for every decodable contents and hist
 SHA-256 of the Python reference writer's output, or `error` where the writer refuses. COMMAND ARGS... convert KIND
 ENCODING IN OUT must write exactly those bytes, read back by the Python reader to the same snapshots as the vector, and
 exit 1 leaving no OUT where the list says error. A conversion that cannot write OUT (a file size limit of 0) must exit
-1 and leave nothing behind.
+1 and leave nothing behind. COMMAND ARGS... convert-scene original must follow a symbolic link to a regular file in
+Samples/Beacon.vmax, writing the target's bytes as a regular file, and must refuse a FIFO or a link to /dev/zero in
+place of scene.json, contents.vmaxb or palette.png within 10 seconds, with exit 1 and nothing left behind.
 
 With --swift, Swift's vmax-object converts every vector the list does not mark error, and its output must match except
 in the stored bytes of LZ4 records. --write regenerates the list with PYTHON_WRITER, a vmax.py that has convert.
 """
 from hashlib import sha256
 import importlib.util
+import os
 from pathlib import Path
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -119,7 +123,51 @@ def run(command, swift=None):
     if not unwritable(command):
         failures += 1
         print("FAIL a conversion that cannot write its output must exit 1 and leave nothing")
+    for case in special_scenes(command):
+        failures += 1
+        print("FAIL convert-scene with %s" % case)
     return 1 if failures else 0
+
+
+def tree(directory):
+    return {str(p.relative_to(directory)): (p.is_symlink(), p.read_bytes() if p.is_file() else None)
+            for p in directory.rglob("*")} if directory.exists() else None
+
+
+def special_scenes(command):
+    source = root / "Samples/Beacon.vmax"
+    failures = []
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        outside, plain, out = temp / "outside", temp / "plain.vmax", temp / "out.vmax"
+        shutil.copytree(source, outside)
+        subprocess.run(command + ["convert-scene", "original", str(source), str(plain)], check=True, capture_output=True)
+        for name in ("scene.json", "contents.vmaxb", "palette.png"):
+            for case in ("a link to a regular file", "a FIFO", "a link to /dev/zero"):
+                scene = temp / "in.vmax"
+                shutil.copytree(source, scene)
+                (scene / name).unlink()
+                if case == "a FIFO":
+                    os.mkfifo(scene / name)
+                else:
+                    (scene / name).symlink_to(outside / name if "regular" in case else "/dev/zero")
+                try:
+                    result = subprocess.run(command + ["convert-scene", "original", str(scene), str(out)],
+                                            capture_output=True, timeout=10).returncode
+                except subprocess.TimeoutExpired:
+                    result = None
+                shutil.rmtree(scene)
+                if "regular" in case:
+                    good = result == 0 and tree(out) == tree(plain)
+                    shutil.rmtree(out, ignore_errors=True)
+                else:
+                    good = result == 1 and not out.exists()
+                if not good or sorted(p.name for p in temp.iterdir()) != ["outside", "plain.vmax"]:
+                    failures.append("%s as %s" % (name, case))
+                    for p in temp.iterdir():
+                        if p.name not in ("outside", "plain.vmax"):
+                            shutil.rmtree(p, ignore_errors=True)
+    return failures
 
 
 def unwritable(command):
