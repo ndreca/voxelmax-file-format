@@ -90,3 +90,23 @@ fn damaged_scene_archives_never_panic() {
         );
     }
 }
+
+#[test]
+fn scene_file_names_match_exactly() {
+    let work = std::env::temp_dir().join(format!("vmax-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir(&work).unwrap();
+    for entry in fs::read_dir(repository().join("Samples/Beacon.vmax")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let name = if name == "contents.vmaxb" {
+            "Contents.vmaxb".to_owned()
+        } else {
+            name
+        };
+        fs::copy(entry.path(), work.join(name)).unwrap();
+    }
+    let summary = Scene::open(&work).unwrap().summary();
+    fs::remove_dir_all(&work).unwrap();
+    assert!(summary.contains("object 0 contents missing\n"), "{summary}");
+}
