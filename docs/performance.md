@@ -1,6 +1,6 @@
 # Speed and memory against Swift
 
-Measured on 8 December 2026 at commit e8ac092, on an Apple silicon Mac. Before each input, the run waited for a 1-minute load average under 5; the reader runs started at 2.9 to 4.9, median 4.3. Inputs were the app's test scenes and a synthetic maximum object: 4,096 dense chunks of 32,768 voxels, 268 MB decoded. Swift is this package's `vmax-object`. The C, Rust and Python columns are the portable readers and writers in this repository, built with `-O2`, `--release` and Python 3.9 respectively.
+Measured on 8 December 2026 at commit cb7380a, on an Apple silicon Mac. Before each input, the run waited for a 1-minute load average under 5; the reader runs started at 2.3 to 4.9, median 3.6. Inputs were the app's test scenes and a synthetic maximum object: 4,096 dense chunks of 32,768 voxels, 268 MB decoded. Swift is this package's `vmax-object`. The C, Rust and Python columns are the portable readers and writers in this repository, built with `-O2`, `--release` and Python 3.9 respectively.
 
 ## Reading
 
@@ -8,27 +8,27 @@ Each reader decodes every snapshot and walks every voxel into a checksum, which 
 
 | Input | Decoded MB | Swift | Python | C | Rust |
 | --- | --- | --- | --- | --- | --- |
-| 39 scenes | 201 | 657 ms | 15,610 ms (23.8×) | 292 ms (0.44×) | 298 ms (0.45×) |
-| Largest scene | 120 | 241 ms | 4,178 ms (17.3×) | 109 ms (0.45×) | 93 ms (0.38×) |
-| 324 contents files, compact | 460 | 2,273 ms | 66,839 ms (29.4×) | 1,217 ms (0.54×) | 1,284 ms (0.56×) |
-| The same, original encoding | 460 | 2,986 ms | 66,269 ms (22.2×) | 1,322 ms (0.44×) | 1,369 ms (0.46×) |
-| 32 history files, compact | 88 | 235 ms | 7,948 ms (33.8×) | 136 ms (0.58×) | 139 ms (0.59×) |
-| The same, original encoding | 88 | 379 ms | 7,323 ms (19.3×) | 151 ms (0.40×) | 147 ms (0.39×) |
-| Synthetic maximum object, compact | 268 | 374 ms | 9,508 ms (25.5×) | 234 ms (0.63×) | 196 ms (0.52×) |
+| 39 scenes | 201 | 711 ms | 16,501 ms (23.2×) | 331 ms (0.47×) | 343 ms (0.48×) |
+| Largest scene | 120 | 264 ms | 4,451 ms (16.9×) | 134 ms (0.51×) | 168 ms (0.64×) |
+| 324 contents files, compact | 460 | 1,969 ms | 63,369 ms (32.2×) | 1,091 ms (0.55×) | 1,131 ms (0.57×) |
+| The same, original encoding | 460 | 2,879 ms | 65,215 ms (22.7×) | 1,292 ms (0.45×) | 1,314 ms (0.46×) |
+| 32 history files, compact | 88 | 207 ms | 7,543 ms (36.5×) | 122 ms (0.59×) | 124 ms (0.60×) |
+| The same, original encoding | 88 | 377 ms | 7,334 ms (19.4×) | 150 ms (0.40×) | 149 ms (0.40×) |
+| Synthetic maximum object, compact | 268 | 346 ms | 14,724 ms (42.5×) | 229 ms (0.66×) | 185 ms (0.53×) |
 
-CPU time (user plus system) from the same runs gives the same ordering. C and Rust read 1.6 to 2.6 times as fast as Swift, and Python 17 to 34 times slower.
+CPU time (user plus system) from the same runs gives the same ordering. C and Rust read 1.5 to 2.5 times as fast as Swift, and Python 17 to 43 times slower.
 
 Peak resident memory, the largest of the row's files, in MiB:
 
 | Input | Swift | Python | C | Rust |
 | --- | --- | --- | --- | --- |
-| 39 scenes | 146 | 125 | 109 | 85 |
-| Largest scene | 176 | 176 | 188 | 140 |
+| 39 scenes | 149 | 128 | 95 | 87 |
+| Largest scene | 178 | 176 | 167 | 142 |
 | Contents, compact | 46 | 92 | 40 | 42 |
-| Contents, original encoding | 112 | 81 | 49 | 44 |
+| Contents, original encoding | 112 | 82 | 44 | 44 |
 | History, compact | 27 | 58 | 21 | 22 |
-| History, original encoding | 63 | 60 | 26 | 23 |
-| Synthetic maximum object | 336 | 493 | 325 | 329 |
+| History, original encoding | 63 | 60 | 22 | 23 |
+| Synthetic maximum object | 337 | 493 | 325 | 329 |
 
 To repeat the reading measurements, build `vmax-object` with `swift build -c release --product vmax-object` and the C and Rust readers as [Reading and writing objects](languages.md) shows, then run:
 
@@ -40,17 +40,25 @@ python3 -I interop/bench.py --swift .build/release/vmax-object --app DIR --max-l
 
 ## Writing
 
-Each converter reads a file and writes it in the target encoding. Every figure is the median CPU time (user plus system) and the largest peak resident memory of the converting process. Runs: 5 after one warm-up, 3 for Python, and 1 for Python on the maximum object.
+Each converter reads a file and writes it in the target encoding. Every figure is the median CPU time (user plus system) and the largest peak resident memory of the converting process. The converters take turns: one warm-up round, then 5 rounds in which each converter runs once, so all of them meet the same machine. A converter whose warm-up takes over a minute runs only that once; this was Python on the three rows marked (1 run). Before each run, the 1-minute load average was 3.0 to 5.0, median 4.3.
 
 | Input | To | Swift | Python | C | Rust |
 | --- | --- | --- | --- | --- | --- |
-| Largest app object, original | compact | 0.11 s / 119 MiB | 34.4 s / 129 MiB | 0.11 s / 64 MiB | 0.11 s / 52 MiB |
-| Largest app object, original | original | 0.55 s / 197 MiB | 81.0 s / 184 MiB | 0.31 s / 125 MiB | 0.27 s / 85 MiB |
-| Largest app object, original | plist | 0.57 s / 230 MiB | 35.7 s / 206 MiB | 0.14 s / 114 MiB | 0.04 s / 78 MiB |
-| Largest app object, compact | original | 0.43 s / 93 MiB | 46.8 s / 163 MiB | 0.20 s / 88 MiB | 0.26 s / 84 MiB |
-| Largest app history, original | compact | 0.05 s / 65 MiB | 5.1 s / 80 MiB | 0.03 s / 29 MiB | 0.04 s / 24 MiB |
-| Largest app history, original | original | 0.24 s / 105 MiB | 17.2 s / 101 MiB | 0.08 s / 60 MiB | 0.08 s / 43 MiB |
-| Synthetic maximum object, original | compact | 0.92 s / 938 MiB | 357 s / 715 MiB | 0.91 s / 545 MiB | 1.14 s / 428 MiB |
-| Synthetic maximum object, compact | original | 2.39 s / 699 MiB | 668 s / 1,066 MiB | 3.32 s / 743 MiB | 3.92 s / 616 MiB |
+| Largest app object, original | compact | 0.12 s / 120 MiB | 36.6 s / 132 MiB | 0.11 s / 54 MiB | 0.10 s / 52 MiB |
+| Largest app object, original | original | 0.55 s / 196 MiB | 85.8 s / 171 MiB (1 run) | 0.32 s / 123 MiB | 0.27 s / 87 MiB |
+| Largest app object, original | plist | 0.56 s / 228 MiB | 37.1 s / 203 MiB | 0.15 s / 116 MiB | 0.04 s / 78 MiB |
+| Largest app object, compact | original | 0.43 s / 93 MiB | 46.8 s / 171 MiB | 0.20 s / 81 MiB | 0.26 s / 84 MiB |
+| Largest app history, original | compact | 0.06 s / 65 MiB | 5.2 s / 81 MiB | 0.03 s / 24 MiB | 0.04 s / 24 MiB |
+| Largest app history, original | original | 0.24 s / 105 MiB | 17.3 s / 101 MiB | 0.08 s / 60 MiB | 0.08 s / 43 MiB |
+| Synthetic maximum object, original | compact | 0.91 s / 938 MiB | 381 s / 714 MiB (1 run) | 0.90 s / 431 MiB | 1.11 s / 426 MiB |
+| Synthetic maximum object, compact | original | 2.37 s / 699 MiB | 562 s / 1,041 MiB (1 run) | 1.98 s / 674 MiB | 2.35 s / 686 MiB |
 
-C and Rust write as fast as Swift or faster, and mostly with less memory. The exception is the synthetic maximum object in the original encoding, which takes them 1.4 and 1.6 times Swift's time; their LZFSE encoder is slower there than Apple's. Python writes the same bytes, but its LZFSE and LZ4 encoders are pure Python, so it is 60 to 400 times slower than Swift. For bulk conversion, use C or Rust.
+C and Rust write with less memory than Swift, and as fast or faster, except Rust converting the synthetic maximum object to compact, which takes 1.2 times Swift's time. Python writes the same bytes, but its LZFSE and LZ4 encoders are pure Python, so it is 65 to 420 times slower than Swift. For bulk conversion, use C or Rust.
+
+To repeat the writing measurements, build `vmax-object` as above, the C converter from portable/c/vmax_convert.c and the Rust one with `cargo build --release --bin vmax_convert` in portable/rust, then run:
+
+```sh
+python3 -I interop/bench_writers.py --swift .build/release/vmax-object --app DIR \
+  "Python=python3 -I portable/python/vmax.py" "C=./vmax_convert" \
+  "Rust=portable/rust/target/release/vmax_convert"
+```
