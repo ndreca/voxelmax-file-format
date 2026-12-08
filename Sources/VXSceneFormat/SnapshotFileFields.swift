@@ -28,7 +28,7 @@ enum SnapshotFileFields {
             throw VXFormatError.malformed("snapshot \(snapshot.chunk) cannot be written in the original encoding")
         }
         let (read, valid) = try HistoryCoder.snapshot(written)
-        guard valid, occupied(read.voxels) >= occupied(snapshot.voxels) else {
+        guard valid, read.voxels == snapshot.voxels || occupied(read.voxels) >= occupied(snapshot.voxels) else {
             throw VXFormatError.malformed("snapshot \(snapshot.chunk) cannot be written in the original encoding")
         }
         return entry
@@ -36,7 +36,16 @@ enum SnapshotFileFields {
 
     private static func occupied(_ voxels: ChunkVoxels?) -> Int {
         guard let voxels else { return 0 }
-        return voxels.data.withUnsafeBytes { raw in stride(from: 0, to: raw.count, by: 2).reduce(0) { $0 + (raw[$1] | raw[$1 + 1] != 0 ? 1 : 0) } }
+        return voxels.data.withUnsafeBytes { raw in
+            var count = 0, i = 0
+            while i + 8 <= raw.count {
+                let w = raw.loadUnaligned(fromByteOffset: i, as: UInt64.self)
+                count += ((((w | w >> 8) & 0x00FF_00FF_00FF_00FF) &+ 0x00FF_00FF_00FF_00FF) & 0x0100_0100_0100_0100).nonzeroBitCount
+                i += 8
+            }
+            for j in stride(from: i, to: raw.count, by: 2) where raw[j] | raw[j + 1] != 0 { count += 1 }
+            return count
+        }
     }
 
     private static func changes(from base: CBOR, to value: CBOR) -> CBOR? {
