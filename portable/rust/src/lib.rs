@@ -17,7 +17,9 @@ pub mod scene;
 pub mod summary;
 pub mod write;
 
-pub use object::{read_contents, read_history, Contents, Kind, Snapshot};
+pub use object::{
+    read_contents, read_history, read_history_with_max_decoded, Contents, Kind, Snapshot,
+};
 pub use scene::Scene;
 pub use write::{convert, convert_scene, Encoding};
 

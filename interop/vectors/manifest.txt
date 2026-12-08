@@ -118,3 +118,4 @@ reject/bad-meta-lzfse.compact.vmaxb contents error
 reject/bad-v1-ds-length.original.vmaxhvsb history error
 reject/bad-v1-missing-stats.original.vmaxhvsb history error
 reject/bad-legacy-arrays.original.vmaxb contents error
+reject/bad-lzfse-damaged-block.compact.vmaxhvsb history error

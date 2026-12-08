@@ -38,7 +38,7 @@ cc -std=c99 -O2 portable/c/inspect.c -o inspect
 ./inspect Samples/Beacon.vmax/contents.vmaxb
 ```
 
-To read whole scenes and object files, define `VMAX_IMPLEMENTATION` in one source file before including vmax.h. `vmax_scene_open` reads a scene directory or zip with its palettes and animations. `vmax_object_read` decodes contents or history in the compact, fixed or original encoding, and `vmax_object_voxels` visits the voxels in order. Free each result with its `_free` function.
+To read whole scenes and object files, define `VMAX_IMPLEMENTATION` in one source file before including vmax.h. `vmax_scene_open` reads a scene directory or zip with its palettes and animations; `vmax_scene_open_max` takes a scene budget other than 1 GiB, and `vmax_object_read_max` a history limit other than 1 GiB (see [Reader limits](../interop/vectors/README.md#reader-limits)). `vmax_object_read` decodes contents or history in the compact, fixed or original encoding, and `vmax_object_voxels` visits the voxels in order. Free each result with its `_free` function.
 
 ```sh
 cc -std=c99 -O2 portable/c/vmax_summary.c -o vmax_summary
@@ -70,6 +70,8 @@ for object in &scene.objects {
     }
 }
 let history = vmax_records::read_history(&std::fs::read("interop/vectors/one-voxel.vmaxhvsb")?)?;
+// Past the 1 GiB default: Scene::open_with_max_decoded(path, 4 << 30) and
+// vmax_records::read_history_with_max_decoded(bytes, 4 << 30)
 ```
 
 `cargo run --manifest-path portable/rust/Cargo.toml --example vmax_summary -- scene Samples/Beacon.vmax` prints the scene summary; `contents FILE` and `history FILE` print the object summary that `interop/vectors.py` checks. The record API below walks compact records without inflating them:
@@ -123,7 +125,7 @@ history = vmax.read_history(open("interop/vectors/one-voxel.vmaxhvsb", "rb").rea
 print(history.snapshots[0].chunk, history.snapshots[0].voxels[:2])
 ```
 
-A file that is not valid raises `vmax.FormatError`. `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
+A file that is not valid raises `vmax.FormatError`. `read_scene(path, max_decoded=4 << 30)` and `read_history(data, max_decoded=4 << 30)` read a scene or history past the 1 GiB default (see [Reader limits](../interop/vectors/README.md#reader-limits)). `python3 portable/python/vmax.py scene|contents|history PATH` prints the summaries from [the test vectors](../interop/vectors/README.md).
 
 Property list data values, which hold the voxels of original and plist files and the data values of object metadata in every encoding, are read-only `memoryview`s of the decompressed property list, not copies, so its bytes are in memory once. `bytes(value)` makes an owned copy. A view keeps the whole decompressed property list alive. `vmax.DATA` is the tuple of types a data value can be, for `isinstance`. `==` on two memoryviews compares them item by item and is slow on large values: compare `bytes(a) == bytes(b)` or their hashes instead. `ObjectContents.metadata_bytes` can be that property list as a `bytearray` shared by the views. vmax never changes it, and it is not copied into `bytes` because that would hold the property list twice: copy it with `bytes()` before changing it, or the views change with it.
 
