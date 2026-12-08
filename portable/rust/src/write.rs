@@ -877,19 +877,53 @@ fn older_entry(s: &Snapshot) -> Result<Value> {
     if let Some(x) = &s.extras {
         entry = restore(entry, &cbor::decode(x)?, None);
     }
-    object::v1_entry(&entry).map_err(|e| {
+    let back = object::v1_entry(&entry).map_err(|e| {
         bad(format!(
             "snapshot of chunk {} cannot be written in the original encoding ({e}): its statistics must cover its voxels",
             s.chunk
         ))
     })?;
+    if span(&back).is_none() && span(s).is_some_and(|(_, d)| d.iter().any(|&b| b != 0)) {
+        return Err(bad(format!(
+            "snapshot of chunk {} holds voxels but its statistics count none, so the original encoding would drop them",
+            s.chunk
+        )));
+    }
     Ok(entry)
+}
+
+fn stored(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        2 * s.encode_utf16().count()
+    }
+}
+
+fn payload(v: &Value) -> usize {
+    match v {
+        Value::String(s) => stored(s),
+        Value::Data(d) => d.len(),
+        Value::Array(items) => items.iter().map(payload).sum(),
+        Value::Dict(pairs) => pairs.iter().map(|(k, v)| stored(k) + payload(v)).sum(),
+        _ => 0,
+    }
+}
+
+fn readable(root: &Value) -> Result<Vec<u8>> {
+    let plist = plist::write(root)?;
+    if payload(root) > plist.len().saturating_mul(64).saturating_add(64 << 20) {
+        return Err(bad(
+            "the property list's strings and data would expand past 64 times its size plus 64 MiB, which readers refuse",
+        ));
+    }
+    Ok(plist)
 }
 
 pub fn history_plist(snapshots: &[Snapshot]) -> Result<Vec<u8>> {
     check(snapshots)?;
     let entries = snapshots.iter().map(older_entry).collect::<Result<_>>()?;
-    plist::write(&Value::Array(entries))
+    readable(&Value::Array(entries))
 }
 
 pub fn contents_plist(metadata: &[u8], snapshots: &[Snapshot]) -> Result<Vec<u8>> {
@@ -918,7 +952,7 @@ pub fn contents_plist(metadata: &[u8], snapshots: &[Snapshot]) -> Result<Vec<u8>
     pairs.retain(|(k, _)| &**k != "snapshots");
     pairs.push(("snapshots".into(), entries));
     sort(&mut pairs);
-    plist::write(&Value::Dict(pairs))
+    readable(&Value::Dict(pairs))
 }
 
 fn encoded(plist: Vec<u8>, encoding: Encoding) -> Vec<u8> {
@@ -1267,6 +1301,48 @@ mod tests {
         for (a, b) in read.iter().zip(&snapshots) {
             assert_eq!(span(a), span(b));
         }
+    }
+
+    #[test]
+    fn original_keeps_voxels_or_refuses() {
+        let lost = |s: &Snapshot| {
+            let one = std::slice::from_ref(s);
+            assert!(write_history(one).is_ok());
+            history_plist(one).is_err()
+        };
+        let mut s = snapshot(3, vec![1, 5]);
+        s.stats.count = 0;
+        assert!(lost(&s));
+        s.voxels = Voxels::Span {
+            first: 3,
+            bytes: vec![0, 0].into(),
+        };
+        assert!(!lost(&s));
+        let mut s = snapshot(3, vec![0, 5]);
+        s.stats.count = 7;
+        assert!(!lost(&s));
+        let back = object::read_history(&history_plist(&[s.clone()]).unwrap()).unwrap();
+        assert_eq!(span(&back[0]), span(&s));
+        s.snapshot_type = 5;
+        s.stats.selected_count = 0;
+        assert!(lost(&s));
+    }
+
+    #[test]
+    fn plists_stay_within_what_readers_expand() {
+        let full: Vec<Snapshot> = (0..4096)
+            .map(|chunk| {
+                let mut s = snapshot(0, vec![1; 2 * VOXELS_PER_CHUNK]);
+                s.chunk = chunk;
+                s.stats.max = object::split(VOXELS_PER_CHUNK as i64 - 1);
+                s.stats.extent_max = s.stats.max;
+                s
+            })
+            .collect();
+        assert!(write_history(&full).is_ok());
+        let error = history_plist(&full).unwrap_err().to_string();
+        assert!(error.contains("64 MiB"), "{error}");
+        assert!(history_plist(&full[..64]).is_ok());
     }
 
     #[test]
