@@ -1,6 +1,6 @@
 //! Apple binary property lists (`bplist00`).
 use crate::bad;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Result;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
@@ -419,9 +419,240 @@ impl Parser<'_> {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum Scalar<'a> {
+    Bool(bool),
+    Int(i128),
+    Real32(u32),
+    Real64(u64),
+    Date(u64),
+    String(&'a str),
+    Data(Content<'a>),
+}
+
+#[derive(PartialEq, Eq)]
+struct Content<'a>(&'a [u8]);
+
+impl std::hash::Hash for Content<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(crate::hash::crc32c(self.0, 0));
+        state.write_usize(self.0.len());
+    }
+}
+
+enum Object<'a> {
+    Value(&'a Value),
+    Key(&'a str),
+}
+
+struct Writer<'a> {
+    objects: Vec<Object<'a>>,
+    refs: Vec<(usize, usize)>,
+    flat: Vec<usize>,
+    unique: HashMap<Scalar<'a>, usize>,
+}
+
+impl<'a> Writer<'a> {
+    fn scalar(&mut self, key: Scalar<'a>, object: Object<'a>) -> usize {
+        *self.unique.entry(key).or_insert_with(|| {
+            self.objects.push(object);
+            self.refs.push((0, 0));
+            self.objects.len() - 1
+        })
+    }
+
+    fn visit(&mut self, v: &'a Value) -> Result<usize> {
+        let key = match v {
+            Value::Array(_) | Value::Dict(_) => {
+                let index = self.objects.len();
+                self.objects.push(Object::Value(v));
+                self.refs.push((0, 0));
+                let children = match v {
+                    Value::Array(items) => items.iter().map(|x| self.visit(x)).collect(),
+                    Value::Dict(pairs) => {
+                        let mut refs: Vec<usize> = pairs
+                            .iter()
+                            .map(|(k, _)| self.scalar(Scalar::String(k), Object::Key(k)))
+                            .collect();
+                        for (_, x) in pairs {
+                            refs.push(self.visit(x)?);
+                        }
+                        Ok(refs)
+                    }
+                    _ => unreachable!(),
+                }?;
+                let start = self.flat.len();
+                self.flat.extend(children);
+                self.refs[index] = (start, self.flat.len());
+                return Ok(index);
+            }
+            Value::Real32(f) if f.is_nan() => None,
+            Value::Real64(d) | Value::Date(d) if d.is_nan() => None,
+            Value::Bool(b) => Some(Scalar::Bool(*b)),
+            Value::Int(i) => Some(Scalar::Int(*i)),
+            Value::Real32(f) => Some(Scalar::Real32((f + 0.0).to_bits())),
+            Value::Real64(d) => Some(Scalar::Real64((d + 0.0).to_bits())),
+            Value::Date(d) => Some(Scalar::Date((d + 0.0).to_bits())),
+            Value::String(s) => Some(Scalar::String(s)),
+            Value::Data(b) => Some(Scalar::Data(Content(b))),
+            Value::Null | Value::Uid(_) => return Err(bad("value has no property list form")),
+        };
+        Ok(match key {
+            Some(key) => self.scalar(key, Object::Value(v)),
+            None => {
+                self.objects.push(Object::Value(v));
+                self.refs.push((0, 0));
+                self.objects.len() - 1
+            }
+        })
+    }
+}
+
+fn width(n: usize) -> usize {
+    ((usize::BITS - n.leading_zeros()) as usize)
+        .div_ceil(8)
+        .max(1)
+}
+
+fn put_int(out: &mut Vec<u8>, n: i128) {
+    match n {
+        0..0x100 => out.extend_from_slice(&[0x10, n as u8]),
+        0x100..0x1_0000 => {
+            out.push(0x11);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        0x1_0000..0x1_0000_0000 => {
+            out.push(0x12);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+        _ if i64::try_from(n).is_ok() => {
+            out.push(0x13);
+            out.extend_from_slice(&(n as i64).to_be_bytes());
+        }
+        _ => {
+            out.push(0x14);
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+}
+
+fn put_length(out: &mut Vec<u8>, marker: u8, n: usize) {
+    if n < 15 {
+        out.push(marker | n as u8);
+    } else {
+        out.push(marker | 15);
+        put_int(out, n as i128);
+    }
+}
+
+fn put_string(out: &mut Vec<u8>, s: &str) {
+    if s.is_ascii() {
+        put_length(out, 0x50, s.len());
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        put_length(out, 0x60, s.encode_utf16().count());
+        s.encode_utf16()
+            .for_each(|u| out.extend_from_slice(&u.to_be_bytes()));
+    }
+}
+
+pub fn write(root: &Value) -> Result<Vec<u8>> {
+    let mut w = Writer {
+        objects: Vec::new(),
+        refs: Vec::new(),
+        flat: Vec::new(),
+        unique: HashMap::new(),
+    };
+    w.visit(root)?;
+    let count = w.objects.len();
+    let ref_size = width(count);
+    let mut out = MAGIC.to_vec();
+    let mut offsets = Vec::with_capacity(count);
+    for (object, &(start, end)) in w.objects.iter().zip(&w.refs) {
+        offsets.push(out.len());
+        let v = match object {
+            Object::Key(k) => {
+                put_string(&mut out, k);
+                continue;
+            }
+            Object::Value(v) => v,
+        };
+        match v {
+            Value::Bool(b) => out.push(if *b { 0x09 } else { 0x08 }),
+            Value::Int(i) => put_int(&mut out, *i),
+            Value::Real32(f) => {
+                out.push(0x22);
+                out.extend_from_slice(&f.to_bits().to_be_bytes());
+            }
+            Value::Date(d) => {
+                out.push(0x33);
+                out.extend_from_slice(&d.to_bits().to_be_bytes());
+            }
+            Value::Real64(d) => {
+                out.push(0x23);
+                out.extend_from_slice(&d.to_bits().to_be_bytes());
+            }
+            Value::String(s) => put_string(&mut out, s),
+            Value::Data(b) => {
+                put_length(&mut out, 0x40, b.len());
+                out.extend_from_slice(b);
+            }
+            Value::Array(items) => put_length(&mut out, 0xa0, items.len()),
+            Value::Dict(pairs) => put_length(&mut out, 0xd0, pairs.len()),
+            Value::Null | Value::Uid(_) => unreachable!(),
+        }
+        for &r in &w.flat[start..end] {
+            out.extend_from_slice(&r.to_be_bytes()[usize::BITS as usize / 8 - ref_size..]);
+        }
+    }
+    let table = out.len();
+    let offset_size = width(table);
+    for o in offsets {
+        out.extend_from_slice(&o.to_be_bytes()[usize::BITS as usize / 8 - offset_size..]);
+    }
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, offset_size as u8, ref_size as u8]);
+    out.extend_from_slice(&(count as u64).to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(&(table as u64).to_be_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_lists_read_back_and_share_scalars() {
+        let data = Value::Data(vec![1, 2, 3].into());
+        let root = Value::Dict(vec![
+            (
+                "a".into(),
+                Value::Array(vec![data.clone(), data, Value::Int(1 << 40)]),
+            ),
+            ("b".into(), Value::Real64(-0.0)),
+            ("c".into(), Value::Real64(0.0)),
+            ("d".into(), Value::String("é".into())),
+            ("e".into(), Value::Int(u64::MAX.into())),
+            ("f".into(), Value::Real32(f32::NAN)),
+            ("g".into(), Value::Real32(f32::NAN)),
+            ("h".into(), Value::Bool(true)),
+            ("i".into(), Value::Int(1)),
+        ]);
+        let bytes = write(&root).unwrap();
+        let back = parse(&bytes).unwrap();
+        assert_eq!(back.get("c"), Some(&Value::Real64(-0.0)));
+        assert_eq!(back.get("e"), Some(&Value::Int(u64::MAX.into())));
+        assert_eq!(back.get("a"), root.get("a"));
+        assert_eq!(back.get("d"), root.get("d"));
+        let count = u64::from_be_bytes(
+            bytes[bytes.len() - 24..bytes.len() - 16]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(count, 1 + 9 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1);
+        assert!(write(&Value::Array(vec![Value::Uid(1)])).is_err());
+        assert!(write(&Value::Null).is_err());
+    }
 
     fn plist(objects: &[&[u8]], top: u8) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
