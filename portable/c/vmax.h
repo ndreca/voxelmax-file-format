@@ -690,6 +690,22 @@ static void vmax_arena_free(vmax_arena *a) {
     a->owned = NULL;
 }
 
+static void vmax_arena_reset(vmax_arena *a) {
+    vmax_owned *o;
+    vmax_block *b;
+    for (o = a->owned; o; o = o->next) free(o->p);
+    a->owned = NULL;
+    if (!a->head) return;
+    for (b = a->head->h.next; b;) {
+        vmax_block *next = b->h.next;
+        free(b);
+        b = next;
+    }
+    a->head->h.next = NULL;
+    memset(a->head + 1, 0, a->head->h.used);
+    a->head->h.used = 0;
+}
+
 static vmax_arena *vmax_arena_new(void) { return (vmax_arena *)calloc(1, sizeof(vmax_arena)); }
 
 void vmax_owner_free(void *owner) {
@@ -3439,7 +3455,9 @@ static const char *vmax_changes(vmax_arena *a, const vmax_value *base, const vma
 
 /* SnapshotFileFields.read */
 /* fields_only: check and read the typed fields, without the extension map. */
-static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snapshot *out, int fields_only) {
+/* temp holds the values used only to find the extension fields; the caller resets it. */
+static const char *vmax_v1_entry(vmax_ctx *c, vmax_arena *temp, const vmax_value *entry, vmax_snapshot *out,
+                                 int fields_only) {
     const vmax_value *s = vmax_dict_get(entry, "s"), *id, *st, *ds;
     int64_t count, selected, mn, mx, emn, emx, smn = 0, smx = -1, expected;
     int valid = 0;
@@ -3498,8 +3516,8 @@ static const char *vmax_v1_entry(vmax_ctx *c, const vmax_value *entry, vmax_snap
     if ((error = vmax_plist_stats(st, &out->stats))) return error;
     if (!valid) return "invalid file snapshot";
     if (fields_only) return NULL;
-    if (!(base = vmax_generated(c->a, out))) return "out of memory";
-    if ((error = vmax_plist_cbor(c->a, entry, &stored, 0)) || (error = vmax_changes(c->a, base, &stored, &diff, &valid)))
+    if (!(base = vmax_generated(temp, out))) return "out of memory";
+    if ((error = vmax_plist_cbor(temp, entry, &stored, 0)) || (error = vmax_changes(temp, base, &stored, &diff, &valid)))
         return error;
     if (!valid) return NULL;
     if (!vmax_cbor_encode(&diff, &extras, 0)) {
@@ -3578,6 +3596,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
     vmax_value *root;
     const vmax_value *list;
     const char *error;
+    vmax_arena temp = {NULL, NULL};
     size_t i;
     if ((error = vmax_v1_plist(c, d, n, &root, &o->metadata_bytes, &o->metadata_size))) return error;
     if (kind == VMAX_CONTENTS) {
@@ -3616,19 +3635,24 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
     if (!list->n) return NULL;
     if (!(o->snapshots = (vmax_snapshot *)vmax_alloc_array(c->a, list->n, sizeof(vmax_snapshot)))) return "out of memory";
     o->snapshot_count = list->n;
-    for (i = 0; i < list->n; ++i)
-        if ((error = vmax_v1_entry(c, &list->items[i], &o->snapshots[i], 0))) return error;
-    return NULL;
+    for (i = 0, error = NULL; i < list->n && !error; ++i) {
+        error = vmax_v1_entry(c, &temp, &list->items[i], &o->snapshots[i], 0);
+        vmax_arena_reset(&temp);
+    }
+    vmax_arena_free(&temp);
+    return error;
 }
 
 /* Object API */
 
-/* owned, when not NULL, is data from malloc: the object keeps it instead of a copy, and it is freed on every error. */
+/* owned, when not NULL, is data from malloc: the object keeps it instead of a copy, and it is freed on every error.
+ * borrow: the object reads data in place, so data must outlive it. */
 static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out, uint64_t room,
-                                    size_t max_decoded, uint64_t *inflated, uint8_t *owned, uint8_t *scratch) {
+                                    size_t max_decoded, uint64_t *inflated, uint8_t *owned, uint8_t *scratch,
+                                    int borrow) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
-    uint8_t *copy = owned;
+    const uint8_t *copy = owned;
     const char *error = NULL;
     memset(out, 0, sizeof *out);
     *inflated = 0;
@@ -3648,12 +3672,15 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
     c.room = room;
     c.scratch = scratch;
     out->owner = c.a;
-    if (owned && size) {
+    if (borrow) copy = data;
+    else if (owned && size) {
         if (!vmax_adopt(c.a, owned)) error = "out of memory";
     } else {
+        uint8_t *p = (uint8_t *)vmax_alloc(c.a, size);
         free(owned);
-        if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) error = "out of memory";
-        else if (size) memcpy(copy, data, size);
+        if (!p) error = "out of memory";
+        else if (size) memcpy(p, data, size);
+        copy = p;
     }
     if (error) {
     } else if (size >= 4 && !memcmp(copy, "VXC\032", 4)) {
@@ -3692,13 +3719,13 @@ const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vm
 
 const char *vmax_object_read_max(const uint8_t *data, size_t size, unsigned kind, size_t max_decoded, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, NULL, NULL);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, NULL, NULL, 0);
 }
 
 const char *vmax_object_read_owned_max(uint8_t *data, size_t size, unsigned kind, size_t max_decoded,
                                        vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, data, NULL);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, data, NULL, 0);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -5039,7 +5066,7 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
         if (owned) b.p = NULL;
         if ((o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
                                                   c->inflated < c->room ? c->room - c->inflated : 0, VMAX_LIMIT,
-                                                  &file, owned, NULL)))
+                                                  &file, owned, NULL, 0)))
             o->contents_state = VMAX_CONTENTS_ERROR;
     }
     free(b.p);
@@ -6680,22 +6707,6 @@ typedef struct {
     vmax_arena scratch;            /* one snapshot entry at a time */
 } vmax_pw;
 
-static void vmax_arena_reset(vmax_arena *a) {
-    vmax_owned *o;
-    vmax_block *b;
-    for (o = a->owned; o; o = o->next) free(o->p);
-    a->owned = NULL;
-    if (!a->head) return;
-    for (b = a->head->h.next; b;) {
-        vmax_block *next = b->h.next;
-        free(b);
-        b = next;
-    }
-    a->head->h.next = NULL;
-    memset(a->head + 1, 0, a->head->h.used);
-    a->head->h.used = 0;
-}
-
 static int vmax_pw_add(vmax_pw *w, size_t start) {
     if (start > VMAX_LIMIT) return 0;
     if (w->count == w->at_cap) {
@@ -7127,7 +7138,7 @@ static const char *vmax_pw_entry(vmax_pw *w, const vmax_snapshot *s, uint32_t *i
                        (error = vmax_restore(&w->scratch, generated, &fields, &restored, 0)))) ||
         (error = vmax_cbor_plist(&w->scratch, &restored, NULL, &entry, 0)))
         return error;
-    if (vmax_v1_entry(NULL, &entry, &check, 1)) return vmax_not_writable;
+    if (vmax_v1_entry(NULL, NULL, &entry, &check, 1)) return vmax_not_writable;
     return vmax_pw_visit(w, &entry, index, depth);
 }
 
@@ -7169,12 +7180,13 @@ static const char *vmax_object_plist(const vmax_object *o, uint8_t **plist, size
     return NULL;
 }
 
-/* The compact object o in the original encoding or as its plist, into out. */
-static const char *vmax_encode_object(const vmax_object *o, unsigned output, vmax_buf *out) {
+/* The compact object o in the original encoding or as its plist, into out. Frees o, as soon as its plist is built. */
+static const char *vmax_encode_object(vmax_object *o, unsigned output, vmax_buf *out) {
     uint8_t *plist;
     const uint8_t *keep;
     size_t size;
     const char *error = vmax_object_plist(o, &plist, &size, &keep);
+    if (error || plist) vmax_object_free(o);
     if (error) return error;
     if (plist) {
         vmax_arena *a = vmax_arena_new();
@@ -7197,6 +7209,7 @@ static const char *vmax_encode_object(const vmax_object *o, unsigned output, vma
         return NULL;
     } else if (!vmax_put(out, keep, size)) error = vmax_out_of_memory;
     free(plist);
+    vmax_object_free(o);
     return error;
 }
 
@@ -7221,7 +7234,6 @@ static const char *vmax_from_compact(unsigned kind, unsigned output, vmax_buf *c
     memset(c, 0, sizeof *c);
     if (!error) {
         error = vmax_encode_object(&o, output, &b);
-        vmax_object_free(&o);
     }
     return vmax_finish_output(error, &b, out, size);
 }
@@ -7269,25 +7281,24 @@ const char *vmax_convert_object(unsigned kind, unsigned output, const uint8_t *d
     vmax_buf c = {0, 0, 0};
     uint8_t *meta = NULL;
     size_t meta_size = 0;
+    uint64_t inflated;
     const char *error;
     *out = NULL;
     *out_size = 0;
     if (output < VMAX_ORIGINAL_FILE || output > VMAX_BINARY_PLIST) return "unknown output encoding";
     if (size >= 4 && !memcmp(data, "VXC\032", 4) && output == VMAX_COMPACT_FILE) {
         uint8_t *scratch = (uint8_t *)malloc(2 * VMAX_CHUNK_VOXELS);
-        uint64_t inflated;
         if (!scratch) return vmax_out_of_memory;
-        if (!(error = vmax_object_load(data, size, kind, &o, UINT64_MAX, VMAX_LIMIT, &inflated, NULL, scratch))) {
+        if (!(error = vmax_object_load(data, size, kind, &o, UINT64_MAX, VMAX_LIMIT, &inflated, NULL, scratch, 1))) {
             vmax_object_free(&o);
             error = vmax_put(&c, data, size) ? NULL : vmax_out_of_memory;
         }
         free(scratch);
         return vmax_finish_output(error, &c, out, out_size);
     }
-    if ((error = vmax_object_read(data, size, kind, &o))) return error;
+    if ((error = vmax_object_load(data, size, kind, &o, UINT64_MAX, VMAX_LIMIT, &inflated, NULL, NULL, 1))) return error;
     if (size >= 4 && !memcmp(data, "VXC\032", 4)) {
         error = vmax_encode_object(&o, output, &c);
-        vmax_object_free(&o);
         return vmax_finish_output(error, &c, out, out_size);
     }
     if (kind == VMAX_CONTENTS && !o.metadata_bytes) error = vmax_plist_dumps(o.metadata, NULL, &meta, &meta_size);
