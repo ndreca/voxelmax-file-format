@@ -429,7 +429,7 @@ impl Package {
 
 /// Whether a value lies deeper than [`MAX_DEPTH`]; object keys are one level
 /// below their object.
-fn too_deep(json: &Json) -> bool {
+pub(crate) fn too_deep(json: &Json) -> bool {
     let mut stack = vec![(json, 0)];
     while let Some((value, depth)) = stack.pop() {
         match value {
@@ -613,7 +613,7 @@ fn palette(package: &Package, pal: Option<&str>) -> Result<Palette> {
 
 /// The inflated property list of an LZFSE `.scndata` file, or `None` for a
 /// mesh. It inflates once, for both the mesh check and the read.
-fn scndata_plist(bytes: &[u8], budget: &object::Budget) -> Option<Result<Vec<u8>>> {
+pub(crate) fn scndata_plist(bytes: &[u8], budget: &object::Budget) -> Option<Result<Vec<u8>>> {
     if !bytes.starts_with(b"bvx") {
         return None;
     }

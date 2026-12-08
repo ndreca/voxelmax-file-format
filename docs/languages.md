@@ -84,13 +84,27 @@ for record in &file.records {
 let encoded = vmax_records::write(&file)?;
 ```
 
-Run the [complete example](../portable/rust/examples/inspect.rs) with `cargo run --manifest-path portable/rust/Cargo.toml --example inspect -- Samples/Beacon.vmax/contents.vmaxb`. To decode the complete history on macOS, build the Swift bridge and set `LIB` as in the C instructions, then run:
+Run the [complete example](../portable/rust/examples/inspect.rs) with `cargo run --manifest-path portable/rust/Cargo.toml --example inspect -- Samples/Beacon.vmax/contents.vmaxb`.
+
+The crate also writes every encoding, on any platform and with no bridge: compact files, original files compressed with its own LZFSE encoder, and plists, byte for byte as [Writing objects](writing.md) describes. `convert` takes an object file in any encoding:
+
+```rust
+use vmax_records::{convert, Encoding, Kind};
+let source = std::fs::read("interop/vectors/one-voxel.vmaxhvsb")?;
+let plist = convert(&source, Kind::History, Encoding::Plist)?;
+let compact = vmax_records::write::write_history(&vmax_records::read_history(&source)?)?;
+```
+
+`write::write_contents(metadata, snapshots)` writes a compact contents file from the object's metadata property list and its snapshots. Every writer refuses what the reader would refuse. From the command line:
 
 ```sh
-RUSTFLAGS="-L native=$LIB" DYLD_LIBRARY_PATH="$LIB" cargo run --quiet \
-  --manifest-path portable/rust/Cargo.toml --features apple-codec --example decode \
-  -- interop/vectors/one-voxel.vmaxhvsb > history.plist
+cargo run --release --manifest-path portable/rust/Cargo.toml --bin vmax_convert -- \
+  convert history plist interop/vectors/one-voxel.vmaxhvsb history.plist
+cargo run --release --manifest-path portable/rust/Cargo.toml --bin vmax_convert -- \
+  convert-scene compact Samples/Beacon.vmax Beacon-compact.vmax
 ```
+
+`convert-scene` converts every object file and changes only the digits of `v` in scene.json. The `apple-codec` feature still binds the Swift bridge as `vmax_records::apple`, but reading, writing and converting no longer need it.
 
 ## Python
 

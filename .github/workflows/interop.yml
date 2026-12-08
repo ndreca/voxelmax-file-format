@@ -14,6 +14,8 @@ jobs:
         with: {persist-credentials: false}
       - run: cargo clippy --locked --all-targets --manifest-path portable/rust/Cargo.toml -- -D warnings
       - run: python3 -I interop/check.py
+      - run: cargo build --release --locked --manifest-path portable/rust/Cargo.toml --bin vmax_convert
+      - run: python3 -I interop/convert_digests.py portable/rust/target/release/vmax_convert
       - run: python3 -I interop/samples.py
       - run: python3 -I interop/vectors.py python3 -I portable/python/vmax.py
       - run: python3 -I interop/hostile.py python3 -I portable/python/vmax.py
@@ -36,3 +38,6 @@ jobs:
       - run: cargo clippy --locked --all-targets --features apple-codec --manifest-path portable/rust/Cargo.toml -- -D warnings
       - run: python3 -I interop/test_bridge.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
       - run: python3 -I interop/samples.py "$(swift build -c release --show-bin-path)/libVXSceneBridge.dylib"
+      - run: swift build -c release --product vmax-object
+      - run: cargo build --release --locked --manifest-path portable/rust/Cargo.toml --bin vmax_convert
+      - run: python3 -I interop/convert_digests.py --swift "$(swift build -c release --show-bin-path)/vmax-object" portable/rust/target/release/vmax_convert
