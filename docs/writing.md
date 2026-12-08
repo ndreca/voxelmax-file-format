@@ -102,7 +102,9 @@ On 220 generated inputs of 4 KiB to 600 KiB, this matches Apple byte for byte on
 - The next window starts 262,144 bytes before the position where that pass stopped, and holds 786,432 bytes or the rest of the input.
 - The last window searches up to 8 bytes before the end of the input, as `compression_encode_buffer` does.
 
-Everything else, including the hash table and the blocks, carries over from pass to pass. This matches Apple's `compression_stream` byte for byte on 43 generated inputs of 700 KB to 2.6 MB, on a generated 1.6 MB history (`interop/convert.py`), and on every original-encoding conversion of the app's sample scenes but one. Apple's encoder can also move its window when a block fills just before a long match, which this model does not do: from 7 MB of input on, a stream can then differ from Swift's. The one exception is the largest object file in the sample scenes, a 32 MB property list, whose streams part at 8.1 MB. Every reader accepts both.
+Everything else, including the hash table and the blocks, carries over from pass to pass. When the caller gives `compression_stream` one output buffer large enough for the whole stream, this matches Apple byte for byte: on 43 generated inputs of 700 KB to 2.6 MB, on generated inputs of 9, 12, 20 and 40 MB, and on a 34 MB property list.
+
+Swift hands `compression_stream` its output in pieces: 1 MiB at a time for original files (`Codec.streamProcess`), and 64 KiB, 64 KiB, 128 KiB and so on for `META` (`Codec.compressMetadata`). Each time a piece fills, Apple's encoder resumes from the end of a block with its window moved, and the stream can then differ from this model. So the reference matches Swift whenever Swift's stream fits in its first piece: an original file whose stream is at most 1 MiB, or a `META` record whose stream is at most 64 KiB. That covers every original-encoding conversion of the app's sample scenes but one, a 34 MB property list whose stream is 7.2 MB. There the streams first differ in block 69, at 8.6 MB of input. Longer streams still decode to the same property list, and every reader accepts both.
 
 **LZVN** (`_lzvn_encode`). The open-source reference `lzvn_encode_buffer` with a 16-bit hash table: h = (((v mod 2²⁴) × 4161) >> 10) mod 2¹⁶, 4 entries per hash. This matches Apple on 999 of 1,000 generated inputs under 4 KiB. On the rest, Apple chooses a different match; every reader accepts both.
 
@@ -120,10 +122,10 @@ Everything else, including the hash table and the blocks, carries over from pass
 
 Every writer's command line takes the same arguments (`convert_scene` in Python):
 
-- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. On a refusal it exits 1 with a message and leaves no OUT.
+- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. It writes a temporary file beside OUT and renames it, so a refusal or a failed write exits 1 with a message and leaves no OUT.
 - `convert-scene (compact|original) IN_DIR OUT_DIR` writes a converted copy of a scene directory. OUT_DIR must not exist.
   - It converts every `contents{N}.vmaxb`, `contents{N}.selection.vmaxb` and `history{N}.vmaxhvsb`, and every `contents{N}.scndata` that holds voxel contents ([history](history.md#imported-meshes-and-textures)). It leaves a file as it is when it is empty or already in the target encoding: compact for compact, not compact for original. A file that does not read refuses the scene.
-  - It copies every other file byte for byte, and refuses an object file that is a link.
+  - It copies every other file byte for byte. Every file, `scene.json` included, must be a regular file once links are followed, as for the reader. It opens files without blocking, so a FIFO or a device refuses the scene at once. It refuses a link to a directory.
   - Then it changes only the digits of `v` in `scene.json`, the value of the top-level key `v`: to compact, 3, 4 and 5 become 6; to original, 6 becomes 5. It refuses any `v` outside 0–6, and below 3 for compact.
   - It builds the copy in a temporary directory beside OUT_DIR and renames it at the end, so a refusal leaves no OUT_DIR.
 

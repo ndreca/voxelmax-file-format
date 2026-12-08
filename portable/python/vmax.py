@@ -51,6 +51,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -3167,9 +3168,9 @@ def _encode_runs(snapshots, limit, emit):
         if previous is not None and previous[0] == data:
             piece = previous[1]
         else:
-            crc = crc32c(data)
-            piece = next((p for d, p in offsets.get(crc, ()) if d == data), None)
+            piece = offsets.get(data)
             if piece is None:
+                crc = crc32c(data)
                 (packed, occupied, mode), sealed = _representation(data, small_batch, len(snapshots) == 1)
                 if sealed is not None:
                     single_run = sealed
@@ -3179,7 +3180,7 @@ def _encode_runs(snapshots, limit, emit):
                 if total + len(packed) > 0xFFFFFFFF:
                     _fail("snapshot data exceeds 4 GiB")
                 piece = (mode, occupied, total, len(packed), crc)
-                offsets.setdefault(crc, []).append((data, piece))
+                offsets[data] = piece
                 data_bytes += packed
                 total += len(packed)
         previous = (data, piece)
@@ -3190,6 +3191,12 @@ def _encode_runs(snapshots, limit, emit):
     for s in snapshots:
         _write_stats(table, s.stats)
     extras = [(i, s.extras) for i, s in enumerate(snapshots) if s.extras is not None]
+    for i, value in extras:
+        try:
+            if not isinstance(cbor_loads(value), dict):
+                raise FormatError("not a map")
+        except FormatError:
+            _fail("extras of snapshot %d are not one CBOR map" % i)
     if extras:
         fields = bytearray()
         _cbor_head(5, len(extras), fields)
@@ -3229,8 +3236,8 @@ def write_contents(metadata, snapshots=()):
     ObjectContents.metadata_bytes holds it; `snapshots` are Snapshot values in file order. Raises FormatError, and
     returns nothing, for input the reader would refuse: metadata that is not a binary plist dictionary or is over
     1 GiB, a session outside 32 bits, chunk 4096 or more, type 256 or more, an odd voxel byte length, first + count
-    past 32768, a layer mask that is not 0 or 256 bytes, extension bytes that are not one CBOR map, a statistic outside
-    64 bits, packed data over 4 GiB, or more than 1 GiB in compressed records."""
+    past 32768, a layer mask that is not 0 or 256 bytes, a snapshot's extras that are not exactly one CBOR map, a
+    statistic outside 64 bits, packed data over 4 GiB, or more than 1 GiB in compressed records."""
     metadata, snapshots = bytes(metadata), list(snapshots)
     if not metadata.startswith(PLIST):
         _fail("expected binary object metadata")
@@ -3534,6 +3541,19 @@ def _scene_version(manifest, encoding):
     _fail("scene.json has no version digits")
 
 
+def _regular_bytes(path):
+    """The bytes of `path`, which must be a regular file once links are followed. Opening does not block, so a FIFO
+    or a device is refused before anything is read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        _fail("%s: %s" % (path.name, error.strerror))
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            _fail("%s is not a regular file" % path.name)
+        return file.read()
+
+
 def _scene_file(data, kind, encoding):
     """The converted bytes of a scene's object file, or None to copy it: empty files, files already in the target
     encoding family, and .scndata meshes."""
@@ -3552,7 +3572,8 @@ def convert_scene(source, target, encoding):
     Converts every contents{N}.vmaxb, contents{N}.selection.vmaxb and history{N}.vmaxhvsb, and every contents{N}.scndata
     that holds voxel contents, unless the file is empty or already compact (to compact) or not compact (to original).
     Copies every other file byte for byte. Then changes only the digits of `v` in scene.json: to compact, versions 3
-    to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Builds the copy
+    to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Every file must
+    be a regular file once links are followed, as the reader requires; a link to a directory is refused. Builds the copy
     in a temporary directory beside `target` and renames it at the end, so a refusal leaves no `target`."""
     source, target = Path(source), Path(target)
     if encoding not in ("compact", "original"):
@@ -3561,25 +3582,27 @@ def convert_scene(source, target, encoding):
         _fail("%s is not a scene directory" % source)
     if os.path.lexists(target):
         _fail("%s already exists" % target)
-    manifest = _scene_version((source / "scene.json").read_bytes(), encoding)
+    manifest = _scene_version(_regular_bytes(source / "scene.json"), encoding)
     staging = Path(tempfile.mkdtemp(prefix="." + target.name + ".", dir=target.parent))
     try:
         staged = staging / target.name
-        shutil.copytree(source, staged, symlinks=True)
-        for path in sorted(staged.iterdir()):
-            if not _SCENE_OBJECT_FILE.fullmatch(path.name):
-                continue
-            if path.is_symlink() or not path.is_file():
-                _fail("%s is not a regular file" % path.name)
-            kind = "history" if path.suffix == ".vmaxhvsb" else "scndata" if path.suffix == ".scndata" else "contents"
-            try:
-                converted = _scene_file(path.read_bytes(), kind, encoding)
-            except FormatError as error:
-                _fail("%s: %s" % (path.name, error))
-            if converted is not None:
-                path.write_bytes(converted)
-        (staged / "scene.json").unlink()
-        (staged / "scene.json").write_bytes(manifest)
+        for root, folders, names in os.walk(source):
+            root = Path(root)
+            (staged / root.relative_to(source)).mkdir()
+            for name in folders:
+                if (root / name).is_symlink():
+                    _fail("%s is not a regular file" % name)
+            for name in names:
+                data = _regular_bytes(root / name)
+                if root == source and _SCENE_OBJECT_FILE.fullmatch(name):
+                    kind = "history" if name.endswith(".vmaxhvsb") else "scndata" if name.endswith(".scndata") else "contents"
+                    try:
+                        data = _scene_file(data, kind, encoding) or data
+                    except FormatError as error:
+                        _fail("%s: %s" % (name, error))
+                elif root == source and name == "scene.json":
+                    data = manifest
+                (staged / root.relative_to(source) / name).write_bytes(data)
         if os.path.lexists(target):
             _fail("%s already exists" % target)
         staged.rename(target)
@@ -3605,12 +3628,20 @@ def main(argv):
                 convert_scene(argv[2], argv[3], argv[1])
                 return 0
             data = convert(Path(argv[3]).read_bytes(), argv[1], argv[2])
-            with open(argv[4], "xb") as out:
-                try:
-                    out.write(data)
-                except BaseException:
-                    os.unlink(argv[4])
-                    raise
+            out = Path(argv[4])
+            if os.path.lexists(out):
+                raise FileExistsError("%s already exists" % out)
+            temp = out.with_name(".%s.%d.tmp" % (out.name, os.getpid()))
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            try:
+                with os.fdopen(fd, "wb") as file:
+                    file.write(data)
+                if os.path.lexists(out):
+                    raise FileExistsError("%s already exists" % out)
+                os.rename(temp, out)
+            except BaseException:
+                os.unlink(temp)
+                raise
         except (OSError, ValueError) as error:
             sys.stderr.write("%s: %s\n" % (argv[-2], error))
             return 1
