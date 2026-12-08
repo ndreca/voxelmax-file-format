@@ -7349,7 +7349,8 @@ static const char *vmax_scene_file(const char *path, int kind, unsigned output, 
 
 static int vmax_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-/* The directory from into the new directory to; top converts object files and writes manifest as scene.json. */
+/* The directory from into the new directory to; top converts object files and writes manifest as scene.json. Every
+ * file must be a regular file once links are followed, and a link to a directory is refused. */
 static const char *vmax_scene_copy(const char *from, const char *to, int top, unsigned output, const vmax_buf *manifest,
                                    const uint8_t *scene, size_t scene_size) {
     DIR *d;
@@ -7383,26 +7384,15 @@ static const char *vmax_scene_copy(const char *from, const char *to, int top, un
         else if (top && !strcmp(names[i], "scene.json")) {
             if (vmax_write_file(target, manifest->n ? manifest->p : scene, manifest->n ? manifest->n : scene_size))
                 error = "cannot write scene.json";
-        } else if (lstat(source, &st)) error = "cannot read a scene entry";
-        else if (kind && !S_ISREG(st.st_mode)) error = "a scene object file is not a regular file";
-        else if (kind) error = vmax_scene_file(source, kind, output, target);
-        else if (S_ISDIR(st.st_mode)) error = vmax_scene_copy(source, target, 0, output, manifest, scene, scene_size);
-        else if (S_ISLNK(st.st_mode)) {
-            char link[4096];
-            long n = (long)readlink(source, link, sizeof link - 1);
-            if (!stat(source, &st) && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
-                error = "a scene link names something that is not a file or directory";
-            else if (n < 0 || n >= (long)sizeof link - 1) error = "cannot read a scene link";
-            else {
-                link[n] = 0;
-                if (symlink(link, target)) error = "cannot write a scene link";
-            }
-        } else if (!S_ISREG(st.st_mode)) error = "a scene entry is not a file, directory or link";
+        } else if (!stat(source, &st) && S_ISDIR(st.st_mode)) {
+            if (lstat(source, &st) || !S_ISDIR(st.st_mode)) error = "a scene entry is a link to a directory";
+            else error = vmax_scene_copy(source, target, 0, output, manifest, scene, scene_size);
+        } else if (kind) error = vmax_scene_file(source, kind, output, target);
         else {
             uint8_t *data;
             size_t size;
             int r = vmax_read_file(source, &data, &size);
-            if (r) error = "cannot read a scene file";
+            if (r) error = r < 0 ? "cannot read a scene file" : "a scene file is not a regular file";
             else {
                 if (vmax_write_file(target, data, size)) error = "cannot write a scene file";
                 free(data);
