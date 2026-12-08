@@ -93,7 +93,7 @@ pub fn stream(codec: u8, stored: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 #[inline]
 pub(crate) fn load32(src: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]])
+    u32::from_le_bytes(src[at..at + 4].try_into().unwrap_or_default())
 }
 
 #[inline]
