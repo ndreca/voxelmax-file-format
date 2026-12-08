@@ -29,6 +29,8 @@ In the original and plist encodings only:
 
 On the command line, `convert` and `convert-scene` also refuse special files and leave nothing behind when a write fails ([Command line and scenes](#command-line-and-scenes)).
 
+A writer accepts what the portable readers accept, which is not always what the app reads: an output written from an input past the app's own reader limits, such as `plist-data-144mib.vmaxb` from `interop/hostile.py`, may not open in the app ([reader limits](../interop/vectors/README.md#reader-limits) lists where Swift and the portable readers differ).
+
 ## Compact files
 
 **Record order** (`write_contents`, `write_history`). Records are framed as in §4.
