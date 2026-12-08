@@ -16,6 +16,7 @@ int16-high.plist.vmaxhvsb history int16-high.txt
 date-type.plist.vmaxhvsb history date-type.txt
 date-ecnt.plist.vmaxhvsb history error
 lzvn-empty-match.vmaxhvsb history error
+inflate-over-1gib.original.vmaxb contents error
 real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
 real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt

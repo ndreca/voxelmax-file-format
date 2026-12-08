@@ -90,12 +90,13 @@ Groups print before objects. Each object prints its identity, transform, content
 
 ## Reader limits
 
-The portable readers refuse input that would take unbounded time or memory. The Swift reference is not bound by these rules. `limits/` has a vector for each.
+The portable readers refuse input that would take unbounded time or memory. `limits/` has a vector for each.
 
 - **Shared property list values.** A binary plist can refer to one object many times. Readers decode each object once. Counting a shared object again each time it is reached, the top value plus every reference may not exceed the plist's length in bytes, and the bytes of all strings and data may not exceed 64 times its length plus 64 MiB. (Swift writes each distinct string and data once, so real files expand: one test scene in the app expands 55 times.)
 - **Nesting.** In a property list, CBOR item or JSON text the top value is at depth 0, and the elements of an array or dictionary, the keys of a dictionary, the content of a CBOR tag and the chunks of an indefinite-length CBOR string are one deeper. A value deeper than 100 is an error. A shared plist object counts at the depth of each place it is reached. An animation file nested too deeply prints `animation error`, a `scene.json` nested too deeply makes the scene an error.
 - **Records.** Before decompressing anything, readers check every record: at most one `META`, one `SIDX` and one mask record (`MASK` or `SMSK`), `SDAT` records declaring 1 byte to 1 MiB, and at most 1 GiB declared across the compressed records of a file. Unknown optional VXC records are skipped unread. A run is decompressed only when a descriptor first uses it, so runs that nothing uses fail the file unread. A mask record is decompressed once the snapshot count is known, and may declare at most 1024 bytes per snapshot plus 1024.
 - **Shared data.** Readers expand each SDAT run once, however many descriptors use it, and decode each package file once, however many objects name it. A 2.5 KB history with 16,000 descriptors on one run and a scene with 1,000 objects on one contents file (`interop/hostile.py`) each stay under 256 MiB.
+- **Original-encoding streams.** An original-encoding object file inflates to at most 1 GiB. `inflate-over-1gib.original.vmaxb` is a valid file that inflates to 1 GiB and 1 MiB.
 - **Empty LZVN block.** A block may declare 0 bytes, and a match in it has nothing to copy from, so the stream does not decode. `lzvn-empty-match.vmaxhvsb` checks it, and catches C readers that pass a null output buffer to `memcpy` (glibc's UBSan reports it).
 - **Scene budget.** Reading a scene, one 1 GiB budget covers everything inflated from the objects' data files: each compressed record's declared raw length, charged before inflating as for a single file, a final `META`'s inflated length, and an original-encoding stream's inflated length. A stream without a declared size decodes only as far as the scene has budget left, and one that needs more refuses the scene. An LZFSE `.scndata` file inflates once, for both the mesh check and the read. A file that several objects name counts once. One file over 1 GiB is still only that object's `error`, but once the scene's total passes 1 GiB the whole scene is refused. Scenes read no histories, and palette PNGs inflate one row. The largest scene in the app's test set inflates 118 MiB. `Budget-16x96mib.vmax` (`interop/hostile.py`) declares 1.5 GiB across 16 files.
 - **Scene packages.** Readers read a package file only when the scene uses it, and refuse a scene once the files read reach 1 GiB, using the sizes a ZIP declares before inflating. An unreadable entry the scene does not use does not fail the scene.
@@ -103,3 +104,9 @@ The portable readers refuse input that would take unbounded time or memory. The 
 - **Scene version.** `v` must fit in a signed 64-bit integer.
 - **Original-encoding chunk IDs.** A snapshot entry's chunk ID `c` must be 0–4095; a missing ID is an error.
 - **CBOR map keys.** A map key may be any CBOR value, but `SMSK` table keys and `SIDX` extension keys must be integers, as in the compact encoding (an integral float below 9×10¹⁵ counts as that integer).
+
+The Swift reference has no scene reader, so the scene rules do not apply to it. It handles every object vector in `limits/` the way the portable readers do except three, which `VectorTests.testReaderLimitVectors` pins:
+
+- `plist-shared.plist.vmaxb`: Swift does not count shared property list values.
+- `plist-depth-101.plist.vmaxb`: Swift does not limit property list nesting.
+- `uid-metadata.plist.vmaxb`: Swift accepts a UID in an original-encoding root.

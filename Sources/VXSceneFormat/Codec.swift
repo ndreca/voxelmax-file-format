@@ -187,7 +187,7 @@ public enum Codec {
     }
 
     public static func streamDecode(_ data: Data, algorithm: compression_algorithm = COMPRESSION_LZFSE) -> Data? {
-        if algorithm == COMPRESSION_LZFSE { return data.withUnsafeBytes { try? lzfse($0, limit: Int.max / 2).data } }
+        if algorithm == COMPRESSION_LZFSE { return data.withUnsafeBytes { try? lzfse($0, limit: maxDecodedRecordBytes).data } }
         return streamProcess(data, operation: COMPRESSION_STREAM_DECODE, algorithm: algorithm)
     }
 

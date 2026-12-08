@@ -138,6 +138,53 @@ def null_session_history():
     return bytes(data)
 
 
+def lzfse_freqs(freqs):
+    """The packed bvx2 frequency table for 360 counts given as {index: count}; each count is 0 or 24 to 1047."""
+    out, bits, count = bytearray(), 0, 0
+    for k in range(360):
+        f = freqs.get(k, 0)
+        assert f == 0 or 24 <= f <= 1047
+        bits |= ((f - 24) << 4 | 15 if f else 0) << count
+        count += 14 if f else 2
+        while count >= 8:
+            out.append(bits & 255)
+            bits >>= 8
+            count -= 8
+    assert count == 0
+    return bytes(out)
+
+
+def lzfse_zero_block(matches):
+    """A bvx2 block in which each match takes one literal zero and copies the byte before it 312 to 2359 times, the
+    lengths in `matches`. Every table has a single symbol, so the only coded bits are the 11 extra bits of each length."""
+    freqs = lzfse_freqs({1: 64, 20 + 19: 64, 40 + 1: 256, 104: 1024})
+    stream = 0
+    for m in matches:
+        assert 312 <= m <= 2359
+        stream = stream << 11 | (m - 312)
+    pad = -11 * len(matches) % 8 + 64
+    lmd = (stream << pad).to_bytes((11 * len(matches) + pad) // 8, "big")[::-1]
+    literal = bytes(8)
+    n = len(matches)
+    v0 = n | len(literal) << 20 | n << 40 | 7 << 60
+    v1 = len(lmd) << 40 | 7 << 60
+    return (b"bvx2" + struct.pack("<IQQQ", n + sum(matches), v0, v1, 32 + len(freqs)) + freqs + literal + lmd)
+
+
+def inflate_over_limit(size):
+    """Original-encoding contents {"snapshots": [], "v": 4, "x": <`size` zero bytes>} as an LZFSE stream: raw blocks
+    for the plist around the data, and bvx2 blocks of 10000 matches for the zeros."""
+    head = (b"bplist00\xD3\x01\x02\x03\x04\x05\x06\x59snapshots\x51v\x51x\xA0\x10\x04\x4F\x12"
+            + struct.pack(">I", size))
+    tail = struct.pack(">7I6xBBQQQ", 8, 15, 25, 27, 29, 30, 32, 4, 1, 7, 0, len(head) + size)
+    matches = [2359] * (size // 2360)
+    if size % 2360:
+        matches.append(size % 2360 - 1)
+    blocks = b"".join(lzfse_zero_block(matches[k:k + 10000]) for k in range(0, len(matches), 10000))
+    return (b"bvx-" + struct.pack("<I", len(head)) + head + blocks + b"bvx-" + struct.pack("<I", len(tail)) + tail
+            + b"bvx$")
+
+
 def zip_scene(name, stored, data):
     """A ZIP scene whose one object names "Café.vmaxb"; the entry name is the bytes `stored`, with flag bit 11 clear,
     so readers decode it as CP437."""
@@ -204,6 +251,7 @@ int16-high.plist.vmaxhvsb history int16-high.txt
 date-type.plist.vmaxhvsb history date-type.txt
 date-ecnt.plist.vmaxhvsb history error
 lzvn-empty-match.vmaxhvsb history error
+inflate-over-1gib.original.vmaxb contents error
 real-session-1e19.plist.vmaxhvsb history real-session-1e19.txt
 real-session-ninf.plist.vmaxhvsb history real-session-ninf.txt
 real-session-nan.plist.vmaxhvsb history real-session-nan.txt
@@ -243,6 +291,7 @@ def main():
         "date-type.plist.vmaxhvsb": date_history("t"),
         "date-ecnt.plist.vmaxhvsb": date_history("ecnt"),
         "lzvn-empty-match.vmaxhvsb": b"bvxn" + struct.pack("<II", 0, 8) + b"\x00\x05\x06" + bytes(5) + b"bvx$",
+        "inflate-over-1gib.original.vmaxb": inflate_over_limit((1 << 30) + (1 << 20)),
         "real-session-1e19.plist.vmaxhvsb": history_plist({"c": 0, "s": 1e19, "t": 0}),
         "real-session-ninf.plist.vmaxhvsb": history_plist({"c": 0, "s": float("-inf"), "t": 0}),
         "real-session-nan.plist.vmaxhvsb": history_plist({"c": 0, "s": float("nan"), "t": 0}),

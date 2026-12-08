@@ -167,6 +167,23 @@ final class VectorTests: XCTestCase {
         XCTAssertGreaterThan(checked, 50)
     }
 
+    func testReaderLimitVectors() throws {
+        let limits = Self.directory.appendingPathComponent("limits")
+        var differ: [String] = []
+        for line in try String(contentsOf: limits.appendingPathComponent("manifest.txt"), encoding: .utf8).split(separator: "\n") {
+            let fields = line.split(separator: " ").map(String.init)
+            guard fields[1] != "scene" else { continue }
+            let data = try Data(contentsOf: limits.appendingPathComponent(fields[0]))
+            let contents = fields[1] == "contents"
+            if fields[2] == "error" {
+                if (try? VectorSummary.read(data, contents: contents)) != nil { differ.append(fields[0]) }
+            } else if try String(contentsOf: limits.appendingPathComponent(fields[2]), encoding: .utf8) != (try? VectorSummary.text(data, contents: contents)) {
+                differ.append(fields[0])
+            }
+        }
+        XCTAssertEqual(differ, ["plist-shared.plist.vmaxb", "plist-depth-101.plist.vmaxb", "uid-metadata.plist.vmaxb"])
+    }
+
     func testSnapshotsTheOriginalEncodingCannotHoldAreNotWritten() throws {
         for name in ["history-dense-planes", "history-sparse-planes", "history-pair-runs", "history-mask-example"] {
             let compact = try Data(contentsOf: Self.directory.appendingPathComponent("\(name).compact.vmaxhvsb"))
