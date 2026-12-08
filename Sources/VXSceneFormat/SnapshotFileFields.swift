@@ -24,11 +24,19 @@ enum SnapshotFileFields {
         if let fields = snapshot.v1Extras {
             entry = V1Values.plist(restore(CBOR.from(plist: entry.foundationValue), try CBORDecoder.decode(fields)))
         }
-        guard let written = try PropertyListSerialization.propertyList(from: PlistValue.binary(entry), format: nil) as? [String: Any],
-              try HistoryCoder.snapshot(written).valid else {
+        guard let written = try PropertyListSerialization.propertyList(from: PlistValue.binary(entry), format: nil) as? [String: Any] else {
+            throw VXFormatError.malformed("snapshot \(snapshot.chunk) cannot be written in the original encoding")
+        }
+        let (read, valid) = try HistoryCoder.snapshot(written)
+        guard valid, occupied(read.voxels) >= occupied(snapshot.voxels) else {
             throw VXFormatError.malformed("snapshot \(snapshot.chunk) cannot be written in the original encoding")
         }
         return entry
+    }
+
+    private static func occupied(_ voxels: ChunkVoxels?) -> Int {
+        guard let voxels else { return 0 }
+        return voxels.data.withUnsafeBytes { raw in stride(from: 0, to: raw.count, by: 2).reduce(0) { $0 + (raw[$1] | raw[$1 + 1] != 0 ? 1 : 0) } }
     }
 
     private static func changes(from base: CBOR, to value: CBOR) -> CBOR? {

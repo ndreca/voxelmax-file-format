@@ -194,6 +194,30 @@ final class VectorTests: XCTestCase {
         }
     }
 
+    func testSnapshotsAreNotWrittenWithFewerVoxels() throws {
+        var pairs = Data(count: 2 * ChunkVoxels.voxelsPerChunk)
+        for i in stride(from: 0, to: ChunkVoxels.voxelsPerChunk, by: 8) {
+            pairs[2 * i] = 1
+            pairs[2 * i + 1] = UInt8(1 + i % 200)
+        }
+        let voxels = ChunkVoxels(first: 0, data: pairs)
+        func compact(count: Int, type: Int = 0, selected: Int = 0) throws -> Data {
+            let stats = Self.stats(0, ChunkVoxels.voxelsPerChunk - 1, count: count, selected: selected)
+            return try ObjectSnapshotsFile.encode([HistorySnapshot(session: 1, chunk: 0, type: type, stats: stats, voxels: voxels)])
+        }
+        for (count, type, selected) in [(0, 0, 0), (0, 5, 4096)] {
+            let input = try compact(count: count, type: type, selected: selected)
+            XCTAssertEqual(try ObjectSnapshotsFile.decode(input).first?.voxels, voxels)
+            for encoding in [ObjectTranscoder.Encoding.original, .binaryPlist] {
+                XCTAssertThrowsError(try ObjectTranscoder.convert(input, kind: .history, to: encoding), "count \(count) type \(type) \(encoding)")
+            }
+        }
+        for (count, type, selected) in [(1, 0, 0), (9999, 0, 0), (5000, 5, 1), (5000, 5, 4097)] {
+            let original = try ObjectTranscoder.convert(try compact(count: count, type: type, selected: selected), kind: .history, to: .original)
+            XCTAssertEqual(try ObjectSnapshotsFile.v1Snapshots(V1File.plist(original)).first?.voxels, voxels, "count \(count) type \(type)")
+        }
+    }
+
     func testWriteVectors() throws {
         guard ProcessInfo.processInfo.environment["VXSCENE_WRITE_VECTORS"] == "1" else { throw XCTSkip("set VXSCENE_WRITE_VECTORS=1 to regenerate") }
         let vectors = try Self.build()
