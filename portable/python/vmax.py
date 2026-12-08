@@ -3344,6 +3344,11 @@ def _restore(value, fields):
 
 
 def _older_entry(s):
+    stats = s.stats
+    if s.voxels and bytes(s.voxels).count(0) != len(s.voxels) and (
+            stats.count == 0 or s.type == 5 and stats.selected_count == 0):
+        _fail("snapshot of chunk %d holds voxels but its statistics count none, so the original encoding would drop "
+              "them" % s.chunk)
     entry = _from_plist(_generated(s))
     if s.extras is not None:
         entry = _restore(entry, cbor_loads(s.extras))
@@ -3487,7 +3492,9 @@ def convert(data, kind, encoding):
 
     Compact input converted to compact comes back unchanged once it reads. Raises FormatError for input the reader
     refuses, and for snapshots the target encoding cannot hold: the original and plist encodings refuse a snapshot
-    whose statistics do not cover its voxels, as their reader would."""
+    whose statistics do not cover its voxels, as their reader would, a snapshot that holds voxels while its statistics
+    count none (type 5: count or selected count none), and a property list whose repeated data would pass the
+    reader's 64 times its size plus 64 MiB."""
     data = bytes(data)
     if kind not in ("contents", "history") or encoding not in ("compact", "original", "plist"):
         _fail("unknown kind or encoding")
@@ -3506,6 +3513,10 @@ def convert(data, kind, encoding):
         plist = _contents_v1(compact)
     else:
         plist = plist_dumps([_older_entry(s) for s in read_history(compact).snapshots])
+    try:
+        plist_loads(plist)
+    except FormatError as error:
+        _fail("the %s encoding of this file would not read back: %s" % (encoding, error))
     return lzfse_encode(plist, True) if encoding == "original" else bytes(plist)
 
 
@@ -3591,7 +3602,8 @@ def convert_scene(source, target, encoding):
     that holds voxel contents, unless the file is empty or already compact (to compact) or not compact (to original).
     Copies every other file byte for byte. Then changes only the digits of `v` in scene.json: to compact, versions 3
     to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Every file must
-    be a regular file once links are followed, as the reader requires; a link to a directory is refused. Builds the copy
+    be a regular file once links are followed, as the reader requires; a link to a directory, and a directory named
+    like scene.json or an object file, are refused. Builds the copy
     in a temporary directory beside `target` and renames it at the end, so a refusal leaves no `target`."""
     source, target = Path(source), Path(target)
     if encoding not in ("compact", "original"):
@@ -3604,11 +3616,15 @@ def convert_scene(source, target, encoding):
     staging = Path(tempfile.mkdtemp(prefix="." + target.name + ".", dir=target.parent))
     try:
         staged = staging / target.name
-        for root, folders, names in os.walk(source):
+        def unreadable(error):
+            _fail("%s: %s" % (Path(error.filename).name, error.strerror))
+
+        for root, folders, names in os.walk(source, onerror=unreadable):
             root = Path(root)
             (staged / root.relative_to(source)).mkdir()
             for name in folders:
-                if (root / name).is_symlink():
+                if (root / name).is_symlink() or root == source and (
+                        name == "scene.json" or _SCENE_OBJECT_FILE.fullmatch(name)):
                     _fail("%s is not a regular file" % name)
             for name in names:
                 data = _regular_bytes(root / name)

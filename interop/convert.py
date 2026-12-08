@@ -10,8 +10,9 @@ marks error, the command must exit 1 and leave no OUT. From each original-encodi
 must end byte-identical. A generated history of 1.6 MB must convert to each encoding as the Python reference writes it,
 which covers streamed LZFSE past 768 KiB. COMMAND ARGS... convert-scene must convert a scene of every object file kind to
 compact and back, change only the digits of v, and refuse what it cannot convert without leaving OUT_DIR, including a
-FIFO or a link to /dev/zero in place of scene.json, an object file or a copied file. convert must exit 1 and leave no OUT
-when the file system refuses to grow OUT.
+FIFO, a link to /dev/zero or a dangling link in place of scene.json, an object file or a copied file, and a directory in
+place of scene.json or an object file, and a folder it cannot read. convert must exit 1 and leave no OUT when the file
+system refuses to grow OUT.
 
 With --swift, Swift's vmax-object also converts every vector: its output must equal the expected one except in the
 stored bytes of LZ4 records and of original-file LZFSE streams over 1 MiB (docs/writing.md), and it must read every
@@ -289,8 +290,9 @@ def check_scenes(conv, temp):
 
 
 def check_special_files(conv, temp):
-    """convert-scene on scenes where scene.json, an object file or a copied file is a FIFO or a link to /dev/zero, and
-    convert when the file system refuses to grow OUT: each must exit 1 within 20 seconds and leave nothing behind."""
+    """convert-scene on scenes where scene.json, an object file or a copied file is a FIFO, a link to /dev/zero or a
+    dangling link, or scene.json or an object file is a directory, or a folder cannot be read (unless run as root),
+    and convert when the file system refuses to grow OUT: each must exit 1 within 20 seconds and leave nothing behind."""
     if not hasattr(os, "mkfifo") or not os.path.exists("/dev/zero"):
         return 0, []
     import resource
@@ -298,11 +300,16 @@ def check_special_files(conv, temp):
     base.mkdir()
     cases = 0
     for name in ("scene.json", "contents1.vmaxb", "history1.vmaxhb"):
-        for special in ("FIFO", "link to /dev/zero"):
+        for special in ("FIFO", "link to /dev/zero", "dangling link", "directory")[:4 if name != "history1.vmaxhb" else 3]:
             scene = base / ("Special%d.vmax" % cases)
             mixed_scene(scene, 4)
             (scene / name).unlink()
-            os.mkfifo(scene / name) if special == "FIFO" else (scene / name).symlink_to("/dev/zero")
+            if special == "FIFO":
+                os.mkfifo(scene / name)
+            elif special == "directory":
+                (scene / name).mkdir()
+            else:
+                (scene / name).symlink_to("/dev/zero" if special == "link to /dev/zero" else scene / "missing")
             out = base / ("out%d" % cases)
             cases += 1
             try:
@@ -313,6 +320,21 @@ def check_special_files(conv, temp):
                 continue
             if status != 1 or os.path.lexists(out):
                 failures.append("convert-scene on %s as a %s: exit %d" % (name, special, status))
+
+    if os.geteuid() != 0:
+        scene = base / ("Special%d.vmax" % cases)
+        mixed_scene(scene, 4)
+        (scene / "QuickLook").chmod(0)
+        out = base / ("out%d" % cases)
+        cases += 1
+        try:
+            status = subprocess.run(conv.command + ["convert-scene", "compact", str(scene), str(out)],
+                                    capture_output=True, timeout=20).returncode
+        except subprocess.TimeoutExpired:
+            status = None
+        (scene / "QuickLook").chmod(0o755)
+        if status != 1 or os.path.lexists(out):
+            failures.append("convert-scene with an unreadable folder: exit %s" % status)
 
     def limit():
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
