@@ -15,7 +15,8 @@ public enum V1Snapshot {
 
     public static func decode(_ s: [String: Any]) throws -> Decoded {
         guard let id = s["id"] as? [String: Any], let st = s["st"] as? [String: Any] else { throw VXFormatError.malformed("snapshot entry") }
-        var d = Decoded(chunk: int(id["c"]) ?? -1, session: int(id["s"]) ?? 0, type: int(id["t"]) ?? 0, voxels: nil, valid: false)
+        guard let chunk = int(id["c"]), (0..<4096).contains(chunk) else { throw VXFormatError.malformed("snapshot chunk ID") }
+        var d = Decoded(chunk: chunk, session: int(id["s"]) ?? 0, type: int(id["t"]) ?? 0, voxels: nil, valid: false)
         func w(_ k: String) -> Int? {
             guard let a = st[k] as? [NSNumber], a.count == 4 else { return nil }
             return a[3].intValue
