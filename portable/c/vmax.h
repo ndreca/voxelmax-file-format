@@ -5432,6 +5432,13 @@ const char *vmax_scene_summary(const vmax_scene *s, char **text, size_t *size) {
 
 /* Writing object files (docs/writing.md): a port of the Python reference writer, function by function. */
 
+/* lstat needs POSIX.1-2001; a strict C99 build on glibc has only stat, which follows a link at path. */
+#if defined(__APPLE__) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L)
+#define VMAX_LEXISTS(path, st) (!lstat(path, st))
+#else
+#define VMAX_LEXISTS(path, st) (!stat(path, st))
+#endif
+
 int vmax_write_file(const char *path, const uint8_t *data, size_t size) {
     size_t n = strlen(path), base = n;
     char *temp;
@@ -5442,7 +5449,7 @@ int vmax_write_file(const char *path, const uint8_t *data, size_t size) {
     unsigned attempt;
     int f = -1;
     while (base && path[base - 1] != '/') --base;
-    if (base == n || !lstat(path, &st)) return 1;
+    if (base == n || VMAX_LEXISTS(path, &st)) return 1;
     if (!(temp = (char *)malloc(n + 48))) return -1;
     for (attempt = 0; attempt < 100 && f < 0; ++attempt) {
         snprintf(temp, n + 48, "%.*s.%s.%ld.%u", (int)base, path, path + base, (long)getpid(), attempt);
@@ -5459,7 +5466,7 @@ int vmax_write_file(const char *path, const uint8_t *data, size_t size) {
         done += (size_t)got;
     }
     ok = !close(f) && done == size;
-    exists = !lstat(path, &st);
+    exists = VMAX_LEXISTS(path, &st);
 #else
     FILE *f = fopen(path, "rb");
     (void)base;
