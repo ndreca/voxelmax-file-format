@@ -7,6 +7,7 @@ interop/c_reader.py fuzzes the converter.
 Usage: python3 -I interop/c_writer.py [CC]
 """
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
@@ -24,12 +25,14 @@ def run(*args):
 
 
 def check_links(convert, tmp):
-    """A link to a regular file converts, its target copied; a dangling link, a link to a directory and a directory
-    named as an object file are refused, leaving no output."""
+    """A link to a regular file converts, its target copied; a dangling link, a link to a directory, a directory named
+    as an object file and, unless run as root, a folder it cannot read are refused, leaving no output."""
     cases = {"a link to a regular file": lambda scene: (scene / "copy.png").symlink_to("palette.png"),
              "a dangling link": lambda scene: (scene / "copy.png").symlink_to("missing.png"),
              "a link to a directory": lambda scene: (scene / "linked").symlink_to("."),
              "a directory named contents1.vmaxb": lambda scene: (scene / "contents1.vmaxb").mkdir()}
+    if os.geteuid():
+        cases["a folder it cannot read"] = lambda scene: (scene / "Locked").mkdir(mode=0)
     failures = []
     for case, make in cases.items():
         scene, out = tmp / "Links.vmax", tmp / "links-out.vmax"
@@ -44,6 +47,8 @@ def check_links(convert, tmp):
             ok = status == 1 and not out.exists()
         if not ok:
             failures.append(case)
+        if (scene / "Locked").exists():
+            (scene / "Locked").chmod(0o700)
         shutil.rmtree(scene)
         shutil.rmtree(out, ignore_errors=True)
     if failures:

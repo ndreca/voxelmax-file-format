@@ -611,6 +611,7 @@ const char *vmax_convert_scene(unsigned output, const char *in_dir, const char *
 #ifdef VMAX_IMPLEMENTATION
 #ifndef VOXELMAX_VMAX_IMPLEMENTATION
 #define VOXELMAX_VMAX_IMPLEMENTATION
+#include <errno.h>
 #include <float.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -7430,8 +7431,13 @@ static const char *vmax_scene_copy(const char *from, const char *to, int top, un
     const char *error = NULL;
     if (mkdir(to, 0777)) return "cannot create a scene directory";
     if (!(d = opendir(from))) return "cannot list a scene directory";
-    while (!error && (e = readdir(d))) {
+    while (!error) {
         char **grown;
+        errno = 0;
+        if (!(e = readdir(d))) {
+            if (errno) error = "cannot list a scene directory";
+            break;
+        }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (count == cap) {
             cap = cap ? 2 * cap : 64;
