@@ -1121,10 +1121,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
+        if entry.file_type()?.is_dir() {
             copy_tree(&source, &target)?;
-        } else if kind.is_file() {
+        } else if fs::metadata(&source).is_ok_and(|m| m.is_file()) {
             fs::copy(&source, &target)?;
         } else {
             return Err(not_regular(&entry.file_name()));
@@ -1170,6 +1169,9 @@ fn convert_staged(
             continue;
         };
         let path = staged.join(&name);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(not_regular(&name));
+        }
         let converted = scene_file(&fs::read(&path)?, kind, encoding)
             .map_err(|e| bad(format!("{}: {e}", name.to_string_lossy())))?;
         if let Some(bytes) = converted {
@@ -1199,7 +1201,7 @@ pub fn convert_scene(source: &Path, target: &Path, encoding: Encoding) -> Result
         return Err(bad(format!("{} already exists", target.display())));
     }
     let scene = source.join("scene.json");
-    if !fs::symlink_metadata(&scene)?.is_file() {
+    if !fs::metadata(&scene).is_ok_and(|m| m.is_file()) {
         return Err(not_regular("scene.json".as_ref()));
     }
     let manifest = scene_version(&fs::read(scene)?, encoding)?;

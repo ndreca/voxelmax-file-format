@@ -205,37 +205,65 @@ fn scenes_convert_both_ways_and_refuse_without_leaving_output() {
 
 #[cfg(unix)]
 #[test]
-fn scenes_refuse_pipes_and_links_to_devices() {
+fn scenes_follow_links_to_files_and_refuse_other_special_files() {
     let work = std::env::temp_dir().join(format!("vmax-special-scene-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir(&work).unwrap();
     let source = repository().join("Samples/Beacon.vmax");
+    let plain = work.join("plain.vmax");
+    convert_scene(&source, &plain, Encoding::Original).unwrap();
+    let outside = work.join("outside");
+    fs::create_dir(&outside).unwrap();
+    for (name, bytes) in files(&source) {
+        fs::write(outside.join(name), bytes).unwrap();
+    }
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
     for name in ["scene.json", "contents.vmaxb", "palette.png"] {
-        for pipe in [true, false] {
+        let cases: [(&str, Box<dyn Fn(&Path)>); 6] = [
+            (
+                "pipe",
+                Box::new(|at| {
+                    let made = std::process::Command::new("mkfifo").arg(at).status();
+                    assert!(made.unwrap().success());
+                }),
+            ),
+            ("device", Box::new(|at| link(Path::new("/dev/zero"), at))),
+            ("dangling", Box::new(|at| link(&work.join("nowhere"), at))),
+            ("folder link", Box::new(|at| link(&outside, at))),
+            ("folder", Box::new(|at| fs::create_dir(at).unwrap())),
+            ("file link", Box::new(|at| link(&outside.join(name), at))),
+        ];
+        for (case, make) in cases {
+            if case == "folder" && name == "palette.png" {
+                continue;
+            }
             let scene = work.join("in.vmax");
             fs::create_dir(&scene).unwrap();
             for (file, bytes) in files(&source) {
                 fs::write(scene.join(file), bytes).unwrap();
             }
             fs::remove_file(scene.join(name)).unwrap();
-            if pipe {
-                let made = std::process::Command::new("mkfifo")
-                    .arg(scene.join(name))
-                    .status()
-                    .unwrap();
-                assert!(made.success());
-            } else {
-                std::os::unix::fs::symlink("/dev/zero", scene.join(name)).unwrap();
-            }
+            make(&scene.join(name));
+            let out = work.join("out.vmax");
             let started = std::time::Instant::now();
-            let error = convert_scene(&scene, &work.join("out.vmax"), Encoding::Compact)
-                .unwrap_err()
-                .to_string();
-            assert!(started.elapsed().as_secs() < 5);
-            assert_eq!(error, format!("{name} is not a regular file"));
+            let result = convert_scene(&scene, &out, Encoding::Original);
+            assert!(started.elapsed().as_secs() < 5, "{name} {case}");
             fs::remove_dir_all(&scene).unwrap();
-            let left = fs::read_dir(&work).unwrap().count();
-            assert_eq!(left, 0, "{name} {pipe}");
+            if case == "file link" {
+                result.unwrap();
+                assert_eq!(files(&out), files(&plain), "{name}");
+                assert!(fs::symlink_metadata(out.join(name)).unwrap().is_file());
+                fs::remove_dir_all(&out).unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert_eq!(error, format!("{name} is not a regular file"), "{case}");
+            }
+            let mut left: Vec<_> = fs::read_dir(&work)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            left.sort();
+            assert_eq!(left, ["outside", "plain.vmax"], "{name} {case}");
         }
     }
     fs::remove_dir_all(&work).unwrap();
