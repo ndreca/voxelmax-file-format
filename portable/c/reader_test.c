@@ -156,7 +156,7 @@ static const char *cbor(const char *s, size_t times, const char *end) {
 }
 
 static void test_cbor(void) {
-    vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0};
+    vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0, NULL};
     vmax_snapshot snaps[2];
     vmax_rec smsk;
     CHECK(!cbor("\x81", 100, "\x01"));
@@ -594,7 +594,7 @@ static void test_scenes(void) {
  * 1 GiB - 16 plus the stream's size. Run from the repository root. */
 static void test_unsized_budget(void) {
     static const char json[] = "{\"data\":\"contents-many.original.vmaxb\"}";
-    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0};
+    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0, NULL};
     vmax_source src;
     vmax_scene_object o;
     vmax_value *root;
@@ -615,7 +615,7 @@ static void test_unsized_budget(void) {
 /* A declared record size past the scene budget left fails the object before anything inflates. */
 static void test_declared_budget(void) {
     static const char json[] = "{\"data\":\"contents-many.compact.vmaxb\"}";
-    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0};
+    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0, NULL};
     vmax_source src;
     vmax_scene_object o;
     vmax_value *root;

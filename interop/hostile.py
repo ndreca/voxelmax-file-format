@@ -5,8 +5,10 @@ usage: python3 -I interop/hostile.py COMMAND [ARGS...]
 Like interop/vectors.py, the harness runs COMMAND ARGS... KIND PATH. It writes each input to a temporary directory:
 compression bombs, duplicate and unknown records, shared strings, runs and contents, deeply nested values, a 144 MiB
 property list data value, a scene
-whose data files declare more than 1 GiB between them, and scene files that are a FIFO or a link to /dev/zero. Every run must finish within 20 seconds and 256 MiB, and give the
-expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary.
+whose data files declare more than 1 GiB between them, scene files that are a FIFO or a link to /dev/zero, and a
+scene that names Contents.vmaxb where the file is contents.vmaxb. Every run must finish within 20 seconds and 256 MiB,
+and give the expected result: an error (non-zero exit, nothing on standard output) or, for a scene, a summary, which
+for the misnamed file must say `object 0 contents missing` on every file system, as names match byte for byte.
 
 Some scene and history cases pass `--max-decoded-mib N` before KIND, so COMMAND must accept it: the scene budget, and
 what a history file read on its own may inflate to, are reader options because the app can write scenes and active
@@ -206,6 +208,12 @@ def cases(directory):
             make(scene / "c.vmaxb")
             (scene / "scene.json").write_text('{"v": 3, "objects": [{"id": "A", "data": "c.vmaxb"}]}')
             yield "scene", name, None, "summary"
+    scene = directory / "Misnamed.vmax"
+    scene.mkdir()
+    vector = Path(__file__).resolve().parent / "vectors/contents-extras.compact.vmaxb"
+    (scene / "contents.vmaxb").write_bytes(vector.read_bytes())
+    (scene / "scene.json").write_text('{"v": 6, "objects": [{"id": "A", "data": "Contents.vmaxb"}]}')
+    yield "scene", scene.name, None, "object 0 contents missing\n"
     zip_bomb(directory / "Unused.vmax.zip")
     yield "scene", "Unused.vmax.zip", None, "summary"
 
@@ -240,6 +248,10 @@ def main(command):
                 ok = code.isdigit() and code != "0" and length == 0
             else:
                 ok = code == "0" and length > 0
+            if expected not in ("error", "summary"):
+                run = subprocess.run(command + options + [kind, str(directory / name)], capture_output=True,
+                                     timeout=SECONDS)
+                ok = ok and expected.encode() in run.stdout
             ok = ok and seconds <= SECONDS and peak <= MEBIBYTES
             if not ok:
                 failures += 1
