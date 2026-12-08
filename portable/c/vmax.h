@@ -6256,7 +6256,24 @@ static int vmax_pair_runs_write(const uint8_t *data, size_t count, size_t capaci
     return 1;
 }
 
-typedef struct { const uint8_t *data; size_t n; uint32_t mode, occupied, offset, length, crc; } vmax_piece;
+/* hashed: another piece has the same CRC-32C and length, so this one is found by the hash of its bytes. */
+typedef struct {
+    const uint8_t *data;
+    size_t n;
+    uint32_t mode, occupied, offset, length, crc;
+    int hashed;
+    uint64_t hash;
+} vmax_piece;
+
+static uint64_t vmax_fnv1a(const uint8_t *p, size_t n) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    while (n--) h = (h ^ *p++) * UINT64_C(1099511628211);
+    return h;
+}
+
+static size_t vmax_piece_slot(uint32_t crc, size_t n, uint64_t hash, size_t mask) {
+    return (size_t)((((uint64_t)crc << 32 ^ n ^ hash) * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & mask;
+}
 
 static const char *vmax_emit_run(vmax_run_sink *sink, const uint8_t *data, size_t n, vmax_wrec *sealed) {
     vmax_wrec r;
@@ -6447,13 +6464,20 @@ static const char *vmax_encode_runs(const vmax_snapshot *s, size_t count, size_t
         if (previous && previous->n == n && (previous->data == data || !memcmp(previous->data, data, n))) piece = previous;
         else {
             uint32_t crc = vmax_crc32c(data, n, 0);
-            size_t slot = crc & slot_mask;
-            for (; slots[slot]; slot = (slot + 1) & slot_mask) {
-                const vmax_piece *p = &pieces[slots[slot] - 1];
-                if (p->crc == crc && p->n == n && !memcmp(p->data, data, n)) {
-                    piece = p;
-                    break;
+            uint64_t hash = 0;
+            int hashed = 0, collided = 0;
+            size_t slot;
+            for (;;) {
+                for (slot = vmax_piece_slot(crc, n, hash, slot_mask); slots[slot]; slot = (slot + 1) & slot_mask) {
+                    const vmax_piece *p = &pieces[slots[slot] - 1];
+                    if (p->crc != crc || p->n != n || p->hashed != hashed || p->hash != hash) continue;
+                    if (!memcmp(p->data, data, n)) piece = p;
+                    else collided = !hashed;
+                    if (piece || collided) break;
                 }
+                if (piece || hashed || !collided) break;
+                hashed = 1;
+                hash = vmax_fnv1a(data, n);
             }
             if (!piece) {
                 vmax_piece *p = &pieces[piece_count];
@@ -6482,6 +6506,8 @@ static const char *vmax_encode_runs(const vmax_snapshot *s, size_t count, size_t
                 p->offset = (uint32_t)total;
                 p->length = (uint32_t)length;
                 p->crc = crc;
+                p->hashed = hashed;
+                p->hash = hash;
                 slots[slot] = (uint32_t)++piece_count;
                 total += length;
                 piece = p;

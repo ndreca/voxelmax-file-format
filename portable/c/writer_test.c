@@ -54,6 +54,38 @@ static const char *write_one(const vmax_snapshot *s, size_t count, unsigned kind
     return error;
 }
 
+/* Two voxel runs with one CRC-32C stay apart, and extensions are checked one by one: a0 01 a1 then a0 would join
+ * into a0 then a1 01 a0. */
+static void test_shared_crc(void) {
+    static uint8_t a[8] = {0, 0, 0, 0, 0xcc, 0x4b, 0x30, 0x0d}, b[8] = {1, 0, 0, 0, 0x74, 0xe1, 0x75, 0xd0};
+    vmax_snapshot s[4];
+    vmax_object o;
+    uint8_t *out;
+    size_t size, k;
+    memset(s, 0, sizeof s);
+    for (k = 0; k < 4; ++k) {
+        s[k].voxels = VMAX_VOXELS_SPAN;
+        s[k].count = 4;
+        s[k].chunk = (int64_t)k;
+        s[k].bytes = k % 2 ? b : a;
+    }
+    CHECK(!vmax_write_history(s, 4, VMAX_COMPACT_FILE, &out, &size));
+    if (!vmax_object_read(out, size, VMAX_HISTORY, &o)) {
+        CHECK(o.snapshot_count == 4);
+        for (k = 0; k < 4 && k < o.snapshot_count; ++k) CHECK(!memcmp(o.snapshots[k].bytes, k % 2 ? b : a, 8));
+        vmax_object_free(&o);
+    } else
+        CHECK(!"shared CRC history reads back");
+    free(out);
+    s[0].extras = (const uint8_t *)"\xa0\x01\xa1";
+    s[0].extras_size = 3;
+    s[1].extras = (const uint8_t *)"\xa0";
+    s[1].extras_size = 1;
+    CHECK(write_one(s, 2, VMAX_HISTORY));
+    s[0].extras_size = 1;
+    CHECK(!write_one(s, 2, VMAX_HISTORY));
+}
+
 static void test_refusals(void) {
     static uint8_t voxels[4] = {1, 2, 3, 4}, mask[256];
     vmax_snapshot s;
@@ -108,6 +140,7 @@ static void test_refusals(void) {
     CHECK(vmax_write_history(NULL, 0, 4, &out, &size));
     CHECK(!vmax_write_history(NULL, 0, VMAX_COMPACT_FILE, &out, &size) && size == 9);
     free(out);
+    test_shared_crc();
     CHECK(live == 0);
 }
 
