@@ -13,7 +13,8 @@ use crate::{bad, codec, lzfse};
 use miniz_oxide::inflate::TINFLStatus;
 use serde_json::{Number, Value as Json};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::fs;
 use std::io::Result;
@@ -181,7 +182,7 @@ struct ZipEntry {
 }
 
 enum Source {
-    Directory(PathBuf),
+    Directory(PathBuf, HashSet<OsString>),
     Zip {
         bytes: Vec<u8>,
         entries: HashMap<String, ZipEntry>,
@@ -194,6 +195,7 @@ struct Package {
     source: Source,
     files: RefCell<HashMap<String, Rc<[u8]>>>,
     used: Cell<u64>,
+    limit: u64,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -340,19 +342,26 @@ fn zip_read(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>> {
 }
 
 impl Package {
-    fn new(source: Source) -> Package {
+    fn new(source: Source, limit: usize) -> Package {
         Package {
             source,
             files: RefCell::default(),
             used: Cell::new(0),
+            limit: limit as u64,
         }
     }
 
-    fn open(path: &Path) -> Result<Package> {
+    fn open(path: &Path, limit: usize) -> Result<Package> {
         if path.is_dir() {
-            Ok(Package::new(Source::Directory(path.to_path_buf())))
+            let names = fs::read_dir(path)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<Result<_>>()?;
+            Ok(Package::new(
+                Source::Directory(path.to_path_buf(), names),
+                limit,
+            ))
         } else if path.is_file() {
-            Package::zip(fs::read(path)?)
+            Package::zip(fs::read(path)?, limit)
         } else {
             Err(bad("not a scene directory or ZIP archive"))
         }
@@ -360,7 +369,7 @@ impl Package {
 
     /// The entries at the root when it holds scene.json, otherwise those under
     /// the first top-level `*.vmax/` folder.
-    fn zip(bytes: Vec<u8>) -> Result<Package> {
+    fn zip(bytes: Vec<u8>, limit: usize) -> Result<Package> {
         if !bytes.starts_with(b"PK\x03\x04") {
             return Err(bad("not a scene directory or ZIP archive"));
         }
@@ -382,7 +391,7 @@ impl Package {
             })
             .map(|(n, e)| (n[prefix.len()..].to_owned(), e))
             .collect();
-        Ok(Package::new(Source::Zip { bytes, entries }))
+        Ok(Package::new(Source::Zip { bytes, entries }, limit))
     }
 
     /// `None` when the package has no such file.
@@ -391,7 +400,8 @@ impl Package {
             return Ok(Some(data.clone()));
         }
         let size = match &self.source {
-            Source::Directory(dir) => match fs::metadata(dir.join(name)) {
+            Source::Directory(_, names) if !names.contains(OsStr::new(name)) => return Ok(None),
+            Source::Directory(dir, _) => match fs::metadata(dir.join(name)) {
                 Ok(m) if m.is_file() => m.len(),
                 _ => return Ok(None),
             },
@@ -400,11 +410,11 @@ impl Package {
                 None => return Ok(None),
             },
         };
-        if size > (codec::LIMIT as u64).saturating_sub(self.used.get()) {
-            return Err(bad("scene files exceed 1 GiB"));
+        if size > self.limit.saturating_sub(self.used.get()) {
+            return Err(object::over("scene files read", self.limit));
         }
         let data: Rc<[u8]> = match &self.source {
-            Source::Directory(dir) => fs::read(dir.join(name))?,
+            Source::Directory(dir, _) => fs::read(dir.join(name))?,
             Source::Zip { bytes, entries } => zip_read(bytes, &entries[name])?,
         }
         .into();
@@ -758,15 +768,29 @@ fn animation(json: Json) -> Animation {
 impl Scene {
     /// Reads a scene directory, a `.vmax.zip` or a single-file ZIP `.vmax`.
     pub fn open(path: &Path) -> Result<Scene> {
-        Scene::read(&Package::open(path)?)
+        Scene::open_with_max_decoded(path, codec::LIMIT)
     }
 
     /// Reads a zipped scene held in memory.
     pub fn from_zip(bytes: Vec<u8>) -> Result<Scene> {
-        Scene::read(&Package::zip(bytes)?)
+        Scene::from_zip_with_max_decoded(bytes, codec::LIMIT)
     }
 
-    fn read(package: &Package) -> Result<Scene> {
+    /// Like [`Scene::open`], with `max_decoded` bytes in place of the 1 GiB
+    /// bound on the package files read and on the bytes inflated from object
+    /// data files. The app can write scenes past 1 GiB (about 31 solid 256³
+    /// objects). Each object file stays limited to 1 GiB inflated.
+    pub fn open_with_max_decoded(path: &Path, max_decoded: usize) -> Result<Scene> {
+        Scene::read(&Package::open(path, max_decoded)?, max_decoded)
+    }
+
+    /// Like [`Scene::from_zip`], with `max_decoded` as in
+    /// [`Scene::open_with_max_decoded`].
+    pub fn from_zip_with_max_decoded(bytes: Vec<u8>, max_decoded: usize) -> Result<Scene> {
+        Scene::read(&Package::zip(bytes, max_decoded)?, max_decoded)
+    }
+
+    fn read(package: &Package, max_decoded: usize) -> Result<Scene> {
         let text = package
             .read("scene.json")?
             .ok_or_else(|| bad("missing scene.json"))?;
@@ -815,7 +839,7 @@ impl Scene {
                 })
             })
             .collect::<Result<_>>()?;
-        let budget = object::Budget::default();
+        let budget = object::Budget::new(max_decoded);
         let mut decoded: HashMap<Option<String>, Arc<ObjectContents>> = HashMap::new();
         let mut palettes: HashMap<Option<String>, Arc<Palette>> = HashMap::new();
         let objects = nodes
@@ -829,7 +853,7 @@ impl Scene {
                     None => {
                         let c = Arc::new(contents(package, key.as_deref(), &budget)?);
                         if budget.spent() {
-                            return Err(bad("scene data inflates past 1 GiB"));
+                            return Err(object::over("scene data inflates", max_decoded as u64));
                         }
                         decoded.entry(key).or_insert(c).clone()
                     }
@@ -1230,7 +1254,7 @@ mod tests {
         let mut large = files.clone();
         large[2].2 = 1 << 31;
         let error = Scene::from_zip(zip64(&large)).unwrap_err().to_string();
-        assert!(error.contains("1 GiB"), "{error}");
+        assert!(error.contains("--max-decoded-mib"), "{error}");
     }
 
     #[test]

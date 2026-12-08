@@ -125,6 +125,27 @@ class WriterTests(unittest.TestCase):
         for change in bad:
             with self.subTest(change=change), self.assertRaises(vmax.FormatError):
                 vmax.write_history([replace(snapshot, **change)])
+        with self.assertRaises(vmax.FormatError):
+            vmax.write_history([replace(snapshot, extras=b"\xa0\x01\xa1"), replace(snapshot, chunk=1, extras=b"\xa0")])
+        full = ((0, 0, 0, 0), (31, 31, 31, 4095))
+        sparse = replace(snapshot, voxels=b"\x03\x07" * 4096, stats=replace(snapshot.stats, min=full[0], max=full[1],
+                                                                           extent_max=full[1]))
+        for stats, refused in ((replace(sparse.stats, count=0), True), (replace(sparse.stats, count=5), False)):
+            history = vmax.write_history([replace(sparse, stats=stats)])
+            for encoding in ("original", "plist"):
+                with self.subTest(count=stats.count, encoding=encoding):
+                    if refused:
+                        with self.assertRaises(vmax.FormatError):
+                            vmax.convert(history, "history", encoding)
+                    else:
+                        self.assertEqual(vmax.read_history(vmax.convert(history, "history", encoding)).snapshots[0].voxels,
+                                         sparse.voxels)
+        whole = (full[0], (31, 31, 31, 32767))
+        chunk = replace(snapshot, voxels=b"\x03\x07" * 32768, stats=replace(snapshot.stats, count=32768, min=whole[0],
+                                                                            max=whole[1], extent_max=whole[1]))
+        history = vmax.write_history([replace(chunk, chunk=k) for k in range(2048)])
+        with self.assertRaises(vmax.FormatError):
+            vmax.convert(history, "history", "original")
         metadata = plistlib.dumps({"v": 4}, fmt=plistlib.FMT_BINARY)
         for bad_metadata in (b"<plist/>", plistlib.dumps([4], fmt=plistlib.FMT_BINARY), metadata[:-1]):
             with self.assertRaises(vmax.FormatError):

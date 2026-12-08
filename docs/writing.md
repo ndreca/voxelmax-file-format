@@ -6,10 +6,31 @@ This guide covers the choices a writer makes that [the specification](../SPEC.md
 
 | Output | Must be byte-identical with |
 |---|---|
-| Records stored raw or with LZFSE, and every original-encoding and plist file | Swift's `VXSceneFormat` writer, and every portable writer |
+| Records stored raw, and every plist file | Swift's `VXSceneFormat` writer, and every portable writer |
+| Records stored with LZFSE, and every original-encoding file | Every portable writer, and Swift's writer while its LZFSE stream fits in its first output piece: 1 MiB for an original file, 64 KiB for `META` ([streamed LZFSE](#compressors)). Past that, and in the rare LZVN case [below](#compressors), only the decompressed payload is the same. |
 | Records stored with LZ4 | Every portable writer. Swift uses Apple's LZ4 encoder, which is not public, so its LZ4 bytes differ; the decompressed payloads are the same. |
 
-Converting a compact file to the compact encoding returns the input unchanged. A writer refuses (writes nothing) when its own reader would refuse the result, for example a snapshot that cannot be written in the original encoding because its stats do not cover its voxels.
+Converting a compact file to the compact encoding returns the input unchanged. A writer refuses (writes nothing) when its own reader would refuse the result, and when the result would hold fewer voxels than it was given.
+
+## What a writer refuses
+
+In every encoding, before writing anything:
+- metadata that is not a binary property list dictionary, or is over 1 GiB;
+- a session outside the signed 32-bit range, a chunk of 4096 or more, or a type of 256 or more;
+- an odd number of voxel bytes, or `first` plus the voxel count past 32768;
+- a layer mask that is not 0 or 256 bytes;
+- a snapshot's extras that are not exactly one CBOR map on their own;
+- a statistic outside 64 bits;
+- packed data past 4 GiB, or more than 1 GiB in compressed records.
+
+In the original and plist encodings only:
+- a snapshot whose statistics do not cover its voxels, which the reader would refuse (§9);
+- a snapshot that holds any voxel pair other than (0, 0) while its statistics count no voxels: `count` is 0, or for type 5, `count` or `scount` is 0. The reader would drop its voxels. Statistics that are wrong but not zero are written as given, as Swift writes them;
+- a property list its reader would refuse. In particular, strings and data must not pass 64 times the property list's size plus 64 MiB, counted as the reader counts them: every time a shared value is reached, dictionary keys included, and strings at their stored width (one byte per ASCII character, two per UTF-16 unit). Identical snapshots share one data value, so 4,096 identical full chunks pass this budget. The Python reference reads its property list back before compressing it.
+
+On the command line, `convert` and `convert-scene` also refuse special files and leave nothing behind when a write fails ([Command line and scenes](#command-line-and-scenes)).
+
+A writer accepts what the portable readers accept, which is not always what the app reads: an output written from an input past the app's own reader limits, such as `plist-data-144mib.vmaxb` from `interop/hostile.py`, may not open in the app ([reader limits](../interop/vectors/README.md#reader-limits) lists where Swift and the portable readers differ).
 
 ## Compact files
 
@@ -102,7 +123,9 @@ On 220 generated inputs of 4 KiB to 600 KiB, this matches Apple byte for byte on
 - The next window starts 262,144 bytes before the position where that pass stopped, and holds 786,432 bytes or the rest of the input.
 - The last window searches up to 8 bytes before the end of the input, as `compression_encode_buffer` does.
 
-Everything else, including the hash table and the blocks, carries over from pass to pass. This matches Apple's `compression_stream` byte for byte on 43 generated inputs of 700 KB to 2.6 MB, on a generated 1.6 MB history (`interop/convert.py`), and on every original-encoding conversion of the app's sample scenes but one. Apple's encoder can also move its window when a block fills just before a long match, which this model does not do: from 7 MB of input on, a stream can then differ from Swift's. The one exception is the largest object file in the sample scenes, a 32 MB property list, whose streams part at 8.1 MB. Every reader accepts both.
+Everything else, including the hash table and the blocks, carries over from pass to pass. When the caller gives `compression_stream` one output buffer large enough for the whole stream, this matches Apple byte for byte: on 43 generated inputs of 700 KB to 2.6 MB, on generated inputs of 9, 12, 20 and 40 MB, and on a 34 MB property list.
+
+Swift hands `compression_stream` its output in pieces: 1 MiB at a time for original files (`Codec.streamProcess`), and 64 KiB, 64 KiB, 128 KiB and so on for `META` (`Codec.compressMetadata`). Each time a piece fills, Apple's encoder resumes from the end of a block with its window moved, and the stream can then differ from this model. So the reference matches Swift whenever Swift's stream fits in its first piece: an original file whose stream is at most 1 MiB, or a `META` record whose stream is at most 64 KiB. That covers every original-encoding conversion of the app's sample scenes but one, a 34 MB property list whose stream is 7.2 MB. There the streams first differ in block 69, at 8.6 MB of input. Longer streams still decode to the same property list, and every reader accepts both.
 
 **LZVN** (`_lzvn_encode`). The open-source reference `lzvn_encode_buffer` with a 16-bit hash table: h = (((v mod 2²⁴) × 4161) >> 10) mod 2¹⁶, 4 entries per hash. This matches Apple on 999 of 1,000 generated inputs under 4 KiB. On the rest, Apple chooses a different match; every reader accepts both.
 
@@ -120,10 +143,10 @@ Everything else, including the hash table and the blocks, carries over from pass
 
 Every writer's command line takes the same arguments (`convert_scene` in Python):
 
-- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. On a refusal it exits 1 with a message and leaves no OUT.
+- `convert (contents|history) (compact|original|plist) IN OUT` reads IN in any encoding and writes OUT, which must not exist. It writes a temporary file beside OUT and renames it, so a refusal or a failed write exits 1 with a message and leaves no OUT.
 - `convert-scene (compact|original) IN_DIR OUT_DIR` writes a converted copy of a scene directory. OUT_DIR must not exist.
   - It converts every `contents{N}.vmaxb`, `contents{N}.selection.vmaxb` and `history{N}.vmaxhvsb`, and every `contents{N}.scndata` that holds voxel contents ([history](history.md#imported-meshes-and-textures)). It leaves a file as it is when it is empty or already in the target encoding: compact for compact, not compact for original. A file that does not read refuses the scene.
-  - It copies every other file byte for byte, and refuses an object file that is a link.
+  - It copies every other file byte for byte. It reads `scene.json` first. Every file, `scene.json` included, must be a regular file once links are followed, as for the reader: it follows a link to a regular file, and refuses a FIFO, a device, a dangling link, a link to anything else, a link to a directory, and a directory named `scene.json` or like an object file. It opens files without blocking, so a FIFO or a device refuses the scene at once.
   - Then it changes only the digits of `v` in `scene.json`, the value of the top-level key `v`: to compact, 3, 4 and 5 become 6; to original, 6 becomes 5. It refuses any `v` outside 0–6, and below 3 for compact.
   - It builds the copy in a temporary directory beside OUT_DIR and renames it at the end, so a refusal leaves no OUT_DIR.
 

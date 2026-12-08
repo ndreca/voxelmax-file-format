@@ -51,6 +51,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -1395,21 +1396,25 @@ def _length_varint(r):
     _fail("invalid compact length")
 
 
-class _Budget:
-    """Bytes inflated from a scene's object data files, which share 1 GiB between them."""
+def _over(what, limit):
+    _fail("%s past %d MiB; pass a larger max_decoded (--max-decoded-mib) to read it" % (what, limit >> 20))
 
-    def __init__(self):
-        self.used = 0
+
+class _Budget:
+    """Bytes inflated from a scene's object data files, which share `limit` (1 GiB by default) between them."""
+
+    def __init__(self, limit=LIMIT, file_limit=LIMIT):
+        self.used, self.limit, self.file_limit = 0, limit, file_limit
 
     def take(self, n):
         self.used += n
-        if self.used > LIMIT:
-            _fail("scene data inflates past 1 GiB")
+        if self.used > self.limit:
+            _over("scene data inflates", self.limit)
 
     def inflate(self, src, limit=LIMIT):
         """lzfse_decode within `limit` and what the scene has left. A stream that needs more than the scene has left
         spends the budget, so the scene is refused."""
-        left = LIMIT - self.used
+        left = self.limit - self.used
         try:
             return lzfse_decode(src, min(limit, left))
         except _OverLimit:
@@ -1422,8 +1427,8 @@ class _Gate:
     """Checks every record before it is inflated: at most one META, SIDX and mask record, SDAT runs of 1 byte to
     1 MiB, and at most 1 GiB inflated across the file, which also counts against the scene's budget."""
 
-    def __init__(self, budget=None):
-        self.seen, self.total, self.budget = set(), 0, budget or _Budget()
+    def __init__(self, budget=None, history=False):
+        self.seen, self.total, self.budget, self.history = set(), 0, budget or _Budget(), history
 
     def check(self, name, raw, inflated):
         group = "MASK" if name == "SMSK" else name
@@ -1435,7 +1440,9 @@ class _Gate:
         self.seen.add(group)
         if inflated:
             self.total += raw
-            if self.total > LIMIT:
+            if self.total > self.budget.file_limit:
+                if self.history:
+                    _over("history inflates", self.budget.file_limit)
                 _fail("records inflate past 1 GiB")
             self.budget.take(raw)
 
@@ -1448,7 +1455,7 @@ def _compact_records(data, expected, budget=None):
     r = _Reader(data, 4)
     records = []
     count = 0
-    gate = _Gate(budget)
+    gate = _Gate(budget, expected == "OSNP")
     while True:
         start = r.at
         tag = r.u8()
@@ -1486,7 +1493,7 @@ def _compact_records(data, expected, budget=None):
             elif codec == 0:
                 records.append((name, bytes(payload)))
             else:
-                inflated, end = gate.budget.inflate(payload, LIMIT - gate.total)
+                inflated, end = gate.budget.inflate(payload, gate.budget.file_limit - gate.total)
                 if end != len(payload):
                     _fail("metadata stream length")
                 gate.check(name, len(inflated), True)
@@ -1512,7 +1519,7 @@ def _vxc_records(data, expected, budget=None):
     if count > (len(data) - 32) // 32:
         _fail("record count exceeds data")
     records = []
-    gate = _Gate(budget)
+    gate = _Gate(budget, expected == "OSNP")
     for _ in range(count):
         name, flags, stored, raw, crc, _ = struct.unpack("<4sIQQII", r.take(32, "record header"))
         name = name.decode("latin-1")
@@ -1896,14 +1903,22 @@ def _reencoded(root):
     return visit(root)
 
 
-def read_history(data):
-    """Decode an active snapshot history file in any encoding."""
+def read_history(data, max_decoded=LIMIT):
+    """Decode an active snapshot history file in any encoding.
+
+    The file may inflate to `max_decoded` bytes, 1 GiB by default. The app can write active histories past 1 GiB: a
+    batch holds up to 100 sessions, and each saves the chunks it touched. Raise it to read them."""
     data = bytes(data)
+    budget = _Budget(max_decoded, max_decoded)
     if data.startswith(MAGIC):
-        encoding, records = _object_records(data, "OSNP")
+        encoding, records = _object_records(data, "OSNP", budget)
         return History(encoding, _snapshots(records))
     encoding = "plist" if data.startswith(PLIST) else "original"
-    entries = plist_loads(_inflate_v1(data))
+    try:
+        plist = _inflate_v1(data, budget)
+    except _OverLimit:
+        _over("history inflates", max_decoded)
+    entries = plist_loads(plist)
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         _fail("snapshot list")
     return History(encoding, [_v1_snapshot(e) for e in entries])
@@ -2158,15 +2173,15 @@ class Scene:
 
 
 class _Package(Mapping):
-    """The files of a scene package, each read when first used; at most 1 GiB in total."""
+    """The files of a scene package, each read when first used; at most `limit` (1 GiB by default) in total."""
 
-    def __init__(self, sizes, read):
-        self._sizes, self._read, self._files, self._used = sizes, read, {}, 0
+    def __init__(self, sizes, read, limit=LIMIT):
+        self._sizes, self._read, self._files, self._used, self._limit = sizes, read, {}, 0, limit
 
     def __getitem__(self, name):
         if name not in self._files:
-            if self._sizes[name] > LIMIT - self._used:
-                _fail("scene files exceed 1 GiB")
+            if self._sizes[name] > self._limit - self._used:
+                _over("scene files read", self._limit)
             data = self._read(name)
             self._used += len(data)
             self._files[name] = data
@@ -2207,11 +2222,11 @@ def _zip_directory(data):
     return at == end
 
 
-def _package_files(path):
+def _package_files(path, limit=LIMIT):
     path = Path(path)
     if path.is_dir():
         sizes = {str(p.relative_to(path)).replace("\\", "/"): p.stat().st_size for p in path.rglob("*") if p.is_file()}
-        return _Package(sizes, lambda name: (path / name).read_bytes())
+        return _Package(sizes, lambda name: (path / name).read_bytes(), limit)
     data = path.read_bytes()
     if not data.startswith(b"PK\x03\x04"):
         _fail("not a scene directory or ZIP archive")
@@ -2235,7 +2250,7 @@ def _package_files(path):
         except _ZIP_ERRORS as error:
             _fail("invalid ZIP entry %s: %s" % (name, error))
 
-    return _Package({n: i.file_size for n, i in entries.items()}, read)
+    return _Package({n: i.file_size for n, i in entries.items()}, read, limit)
 
 
 def _node(raw, is_object):
@@ -2314,9 +2329,13 @@ def _object_contents(files, name, budget):
         return None, "error"
 
 
-def read_scene(path):
-    """Read a .vmax directory, a Name.vmax.zip or a single-file zipped .vmax."""
-    files = _package_files(path)
+def read_scene(path, max_decoded=LIMIT):
+    """Read a .vmax directory, a Name.vmax.zip or a single-file zipped .vmax.
+
+    `max_decoded` bounds both the bytes of package files read and the bytes inflated from object data files, 1 GiB by
+    default. The app can write scenes past 1 GiB (about 31 solid 256³ objects); raise it to read them. Each object
+    file stays limited to 1 GiB inflated."""
+    files = _package_files(path, max_decoded)
     if "scene.json" not in files:
         _fail("scene.json is missing")
     manifest = _json(files["scene.json"], "scene.json")
@@ -2334,13 +2353,13 @@ def read_scene(path):
     if not isinstance(raw_groups, list):
         _fail("scene.json groups is not an array")
     groups = [_node(g, False) for g in raw_groups]
-    contents, palettes, budget = {}, {}, _Budget()
+    contents, palettes, budget = {}, {}, _Budget(max_decoded)
     for obj in objects:
         name = obj.file("data")
         if name not in contents:
             contents[name] = _object_contents(files, name, budget)
-            if budget.used > LIMIT:
-                _fail("scene data inflates past 1 GiB")
+            if budget.used > budget.limit:
+                _over("scene data inflates", budget.limit)
         obj.contents, obj.contents_status = contents[name]
         pal = obj.file("pal") if _plain(obj.file("pal")) else None
         settings = pal[:-4] + ".settings.vmaxpsb" if pal and pal.endswith(".png") else pal
@@ -3187,9 +3206,9 @@ def _encode_runs(snapshots, limit, emit):
         if previous is not None and previous[0] == data:
             piece = previous[1]
         else:
-            crc = crc32c(data)
-            piece = next((p for d, p in offsets.get(crc, ()) if d == data), None)
+            piece = offsets.get(data)
             if piece is None:
+                crc = crc32c(data)
                 (packed, occupied, mode), sealed = _representation(data, small_batch, len(snapshots) == 1)
                 if sealed is not None:
                     single_run = sealed
@@ -3199,7 +3218,7 @@ def _encode_runs(snapshots, limit, emit):
                 if total + len(packed) > 0xFFFFFFFF:
                     _fail("snapshot data exceeds 4 GiB")
                 piece = (mode, occupied, total, len(packed), crc)
-                offsets.setdefault(crc, []).append((data, piece))
+                offsets[data] = piece
                 data_bytes += packed
                 total += len(packed)
         previous = (data, piece)
@@ -3210,6 +3229,12 @@ def _encode_runs(snapshots, limit, emit):
     for s in snapshots:
         _write_stats(table, s.stats)
     extras = [(i, s.extras) for i, s in enumerate(snapshots) if s.extras is not None]
+    for i, value in extras:
+        try:
+            if not isinstance(cbor_loads(value), dict):
+                raise FormatError("not a map")
+        except FormatError:
+            _fail("extras of snapshot %d are not one CBOR map" % i)
     if extras:
         fields = bytearray()
         _cbor_head(5, len(extras), fields)
@@ -3249,8 +3274,8 @@ def write_contents(metadata, snapshots=()):
     ObjectContents.metadata_bytes holds it; `snapshots` are Snapshot values in file order. Raises FormatError, and
     returns nothing, for input the reader would refuse: metadata that is not a binary plist dictionary or is over
     1 GiB, a session outside 32 bits, chunk 4096 or more, type 256 or more, an odd voxel byte length, first + count
-    past 32768, a layer mask that is not 0 or 256 bytes, extension bytes that are not one CBOR map, a statistic outside
-    64 bits, packed data over 4 GiB, or more than 1 GiB in compressed records."""
+    past 32768, a layer mask that is not 0 or 256 bytes, a snapshot's extras that are not exactly one CBOR map, a
+    statistic outside 64 bits, packed data over 4 GiB, or more than 1 GiB in compressed records."""
     metadata, snapshots = bytes(metadata), list(snapshots)
     if not metadata.startswith(PLIST):
         _fail("expected binary object metadata")
@@ -3339,6 +3364,11 @@ def _restore(value, fields):
 
 
 def _older_entry(s):
+    stats = s.stats
+    if s.voxels and bytes(s.voxels).count(0) != len(s.voxels) and (
+            stats.count == 0 or s.type == 5 and stats.selected_count == 0):
+        _fail("snapshot of chunk %d holds voxels but its statistics count none, so the original encoding would drop "
+              "them" % s.chunk)
     entry = _from_plist(_generated(s))
     if s.extras is not None:
         entry = _restore(entry, cbor_loads(s.extras))
@@ -3482,7 +3512,9 @@ def convert(data, kind, encoding):
 
     Compact input converted to compact comes back unchanged once it reads. Raises FormatError for input the reader
     refuses, and for snapshots the target encoding cannot hold: the original and plist encodings refuse a snapshot
-    whose statistics do not cover its voxels, as their reader would."""
+    whose statistics do not cover its voxels, as their reader would, a snapshot that holds voxels while its statistics
+    count none (type 5: count or selected count none), and a property list whose repeated data would pass the
+    reader's 64 times its size plus 64 MiB."""
     data = bytes(data)
     if kind not in ("contents", "history") or encoding not in ("compact", "original", "plist"):
         _fail("unknown kind or encoding")
@@ -3501,6 +3533,10 @@ def convert(data, kind, encoding):
         plist = _contents_v1(compact)
     else:
         plist = plist_dumps([_older_entry(s) for s in read_history(compact).snapshots])
+    try:
+        plist_loads(plist)
+    except FormatError as error:
+        _fail("the %s encoding of this file would not read back: %s" % (encoding, error))
     return lzfse_encode(plist, True) if encoding == "original" else bytes(plist)
 
 
@@ -3554,6 +3590,19 @@ def _scene_version(manifest, encoding):
     _fail("scene.json has no version digits")
 
 
+def _regular_bytes(path):
+    """The bytes of `path`, which must be a regular file once links are followed. Opening does not block, so a FIFO
+    or a device is refused before anything is read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        _fail("%s: %s" % (path.name, error.strerror))
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            _fail("%s is not a regular file" % path.name)
+        return file.read()
+
+
 def _scene_file(data, kind, encoding):
     """The converted bytes of a scene's object file, or None to copy it: empty files, files already in the target
     encoding family, and .scndata meshes."""
@@ -3572,7 +3621,9 @@ def convert_scene(source, target, encoding):
     Converts every contents{N}.vmaxb, contents{N}.selection.vmaxb and history{N}.vmaxhvsb, and every contents{N}.scndata
     that holds voxel contents, unless the file is empty or already compact (to compact) or not compact (to original).
     Copies every other file byte for byte. Then changes only the digits of `v` in scene.json: to compact, versions 3
-    to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Builds the copy
+    to 5 become 6; to original, 6 becomes 5. Refuses a version outside 0 to 6, and below 3 for compact. Every file must
+    be a regular file once links are followed, as the reader requires; a link to a directory, and a directory named
+    like scene.json or an object file, are refused. Builds the copy
     in a temporary directory beside `target` and renames it at the end, so a refusal leaves no `target`."""
     source, target = Path(source), Path(target)
     if encoding not in ("compact", "original"):
@@ -3581,25 +3632,31 @@ def convert_scene(source, target, encoding):
         _fail("%s is not a scene directory" % source)
     if os.path.lexists(target):
         _fail("%s already exists" % target)
-    manifest = _scene_version((source / "scene.json").read_bytes(), encoding)
+    manifest = _scene_version(_regular_bytes(source / "scene.json"), encoding)
     staging = Path(tempfile.mkdtemp(prefix="." + target.name + ".", dir=target.parent))
     try:
         staged = staging / target.name
-        shutil.copytree(source, staged, symlinks=True)
-        for path in sorted(staged.iterdir()):
-            if not _SCENE_OBJECT_FILE.fullmatch(path.name):
-                continue
-            if path.is_symlink() or not path.is_file():
-                _fail("%s is not a regular file" % path.name)
-            kind = "history" if path.suffix == ".vmaxhvsb" else "scndata" if path.suffix == ".scndata" else "contents"
-            try:
-                converted = _scene_file(path.read_bytes(), kind, encoding)
-            except FormatError as error:
-                _fail("%s: %s" % (path.name, error))
-            if converted is not None:
-                path.write_bytes(converted)
-        (staged / "scene.json").unlink()
-        (staged / "scene.json").write_bytes(manifest)
+        def unreadable(error):
+            _fail("%s: %s" % (Path(error.filename).name, error.strerror))
+
+        for root, folders, names in os.walk(source, onerror=unreadable):
+            root = Path(root)
+            (staged / root.relative_to(source)).mkdir()
+            for name in folders:
+                if (root / name).is_symlink() or root == source and (
+                        name == "scene.json" or _SCENE_OBJECT_FILE.fullmatch(name)):
+                    _fail("%s is not a regular file" % name)
+            for name in names:
+                data = _regular_bytes(root / name)
+                if root == source and _SCENE_OBJECT_FILE.fullmatch(name):
+                    kind = "history" if name.endswith(".vmaxhvsb") else "scndata" if name.endswith(".scndata") else "contents"
+                    try:
+                        data = _scene_file(data, kind, encoding) or data
+                    except FormatError as error:
+                        _fail("%s: %s" % (name, error))
+                elif root == source and name == "scene.json":
+                    data = manifest
+                (staged / root.relative_to(source) / name).write_bytes(data)
         if os.path.lexists(target):
             _fail("%s already exists" % target)
         staged.rename(target)
@@ -3607,7 +3664,7 @@ def convert_scene(source, target, encoding):
         shutil.rmtree(staging, ignore_errors=True)
 
 
-_USAGE = ("usage: vmax.py [read] (contents|history) FILE | vmax.py [read] scene PATH\n"
+_USAGE = ("usage: vmax.py [read] contents FILE | vmax.py [read] [--max-decoded-mib N] (history FILE|scene PATH)\n"
           "       vmax.py convert (contents|history) (compact|original|plist) IN NEW_OUT\n"
           "       vmax.py convert-scene (compact|original) IN_DIR NEW_OUT_DIR\n")
 
@@ -3625,12 +3682,20 @@ def main(argv):
                 convert_scene(argv[2], argv[3], argv[1])
                 return 0
             data = convert(Path(argv[3]).read_bytes(), argv[1], argv[2])
-            with open(argv[4], "xb") as out:
-                try:
-                    out.write(data)
-                except BaseException:
-                    os.unlink(argv[4])
-                    raise
+            out = Path(argv[4])
+            if os.path.lexists(out):
+                raise FileExistsError("%s already exists" % out)
+            temp = out.with_name(".%s.%d.tmp" % (out.name, os.getpid()))
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            try:
+                with os.fdopen(fd, "wb") as file:
+                    file.write(data)
+                if os.path.lexists(out):
+                    raise FileExistsError("%s already exists" % out)
+                os.rename(temp, out)
+            except BaseException:
+                os.unlink(temp)
+                raise
         except (OSError, ValueError) as error:
             sys.stderr.write("%s: %s\n" % (argv[-2], error))
             return 1
@@ -3638,12 +3703,15 @@ def main(argv):
     read = argv[:1] == ["read"]
     if read:
         argv = argv[1:]
-    if len(argv) != 2 or argv[0] not in ("contents", "history", "scene"):
+    max_decoded, flagged = LIMIT, argv[:1] == ["--max-decoded-mib"]
+    if flagged and len(argv) > 1 and argv[1].isascii() and argv[1].isdigit() and 0 < int(argv[1]) < 1 << 44:
+        max_decoded, argv = int(argv[1]) << 20, argv[2:]
+    if len(argv) != 2 or argv[0] not in ("contents", "history", "scene") or flagged and argv[0] == "contents":
         sys.stderr.write(_USAGE)
         return 2
     try:
         if argv[0] == "scene":
-            scene = read_scene(argv[1])
+            scene = read_scene(argv[1], max_decoded)
             if read:
                 files = {id(o.contents): o.contents for o in scene.objects if o.contents is not None}
                 text = _read_line(s for c in files.values() for s in c.snapshots)
@@ -3655,7 +3723,7 @@ def main(argv):
                 contents = read_contents(data)
                 text = _read_line(contents.snapshots) if read else contents_summary(contents)
             else:
-                history = read_history(data)
+                history = read_history(data, max_decoded)
                 text = _read_line(history.snapshots) if read else history_summary(history)
     except (FormatError, OSError, ValueError, zipfile.BadZipFile) as error:
         sys.stderr.write("%s: %s\n" % (argv[1], error))

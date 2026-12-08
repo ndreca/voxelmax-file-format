@@ -9,10 +9,14 @@ IN OUT. OUT must equal the expected output byte for byte, and read to the same v
 marks error, the command must exit 1 and leave no OUT. From each original-encoding output, every A to B to A round trip
 must end byte-identical. A generated history of 1.6 MB must convert to each encoding as the Python reference writes it,
 which covers streamed LZFSE past 768 KiB. COMMAND ARGS... convert-scene must convert a scene of every object file kind to
-compact and back, change only the digits of v, and refuse what it cannot convert without leaving OUT_DIR.
+compact and back, change only the digits of v, and refuse what it cannot convert without leaving OUT_DIR, including a
+FIFO, a link to /dev/zero or a dangling link in place of scene.json, an object file or a copied file, and a directory in
+place of scene.json or an object file, and a folder it cannot read. convert must exit 1 and leave no OUT when the file
+system refuses to grow OUT.
 
 With --swift, Swift's vmax-object also converts every vector: its output must equal the expected one except in the
-stored bytes of LZ4 records, and it must read every expected output to the same read line as the vector. Swift writes
+stored bytes of LZ4 records and of original-file LZFSE streams over 1 MiB (docs/writing.md), and it must read every
+expected output to the same read line as the vector. Swift writes
 the conversions marked error, whose snapshots its own reader refuses (issue #32), and it must convert the generated
 history to the same bytes. --write regenerates the expected outputs with the Python reference writer.
 """
@@ -20,10 +24,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import count
 import json
+import os
 from pathlib import Path
 import plistlib
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -109,6 +115,14 @@ def lz4_only(a, b):
         return False
 
 
+def same_output(swift, want, encoding):
+    """Whether Swift's output is the expected one, allowing other stored bytes in LZ4 records, and in an original
+    file's LZFSE stream past Swift's first 1 MiB output piece when it decodes to the same property list."""
+    if swift == want or encoding == "compact" and lz4_only(swift, want):
+        return True
+    return encoding == "original" and len(swift) > 1 << 20 and vmax._inflate_v1(swift) == vmax._inflate_v1(want)
+
+
 def check_files(conv, swift, temp):
     failures = []
     jobs = [line.split() for line in (converted / "manifest.txt").read_text().splitlines() if line]
@@ -128,7 +142,7 @@ def check_files(conv, swift, temp):
         if swift:
             ref = temp / ("swift-%s-%s" % (Path(path).name, encoding))
             subprocess.run([swift, kind, encoding, vectors / path, ref], check=True, capture_output=True)
-            if ref.read_bytes() != want and not (encoding == "compact" and lz4_only(ref.read_bytes(), want)):
+            if not same_output(ref.read_bytes(), want, encoding):
                 problems.append("%s to %s: Swift writes other bytes" % (path, encoding))
             lines = [subprocess.run([swift, kind, "read", f], capture_output=True, text=True).stdout
                      for f in (vectors / path, vectors / expected)]
@@ -200,7 +214,7 @@ def check_large(conv, swift, temp):
         if swift:
             ref = temp / ("swift-large-%s" % encoding)
             subprocess.run([swift, "history", encoding, source, ref], check=True, capture_output=True)
-            if ref.read_bytes() != want and not (encoding == "compact" and lz4_only(ref.read_bytes(), want)):
+            if not same_output(ref.read_bytes(), want, encoding):
                 failures.append("large history to %s: Swift writes other bytes" % encoding)
     return 3, failures
 
@@ -275,6 +289,69 @@ def check_scenes(conv, temp):
     return 7, failures
 
 
+def check_special_files(conv, temp):
+    """convert-scene on scenes where scene.json, an object file or a copied file is a FIFO, a link to /dev/zero or a
+    dangling link, or scene.json or an object file is a directory, or a folder cannot be read (unless run as root),
+    and convert when the file system refuses to grow OUT: each must exit 1 within 20 seconds and leave nothing behind."""
+    if not hasattr(os, "mkfifo") or not os.path.exists("/dev/zero"):
+        return 0, []
+    import resource
+    failures, base = [], temp / "special"
+    base.mkdir()
+    cases = 0
+    for name in ("scene.json", "contents1.vmaxb", "history1.vmaxhb"):
+        for special in ("FIFO", "link to /dev/zero", "dangling link", "directory")[:4 if name != "history1.vmaxhb" else 3]:
+            scene = base / ("Special%d.vmax" % cases)
+            mixed_scene(scene, 4)
+            (scene / name).unlink()
+            if special == "FIFO":
+                os.mkfifo(scene / name)
+            elif special == "directory":
+                (scene / name).mkdir()
+            else:
+                (scene / name).symlink_to("/dev/zero" if special == "link to /dev/zero" else scene / "missing")
+            out = base / ("out%d" % cases)
+            cases += 1
+            try:
+                status = subprocess.run(conv.command + ["convert-scene", "compact", str(scene), str(out)],
+                                        capture_output=True, timeout=20).returncode
+            except subprocess.TimeoutExpired:
+                failures.append("convert-scene hangs on %s as a %s" % (name, special))
+                continue
+            if status != 1 or os.path.lexists(out):
+                failures.append("convert-scene on %s as a %s: exit %d" % (name, special, status))
+
+    if os.geteuid() != 0:
+        scene = base / ("Special%d.vmax" % cases)
+        mixed_scene(scene, 4)
+        (scene / "QuickLook").chmod(0)
+        out = base / ("out%d" % cases)
+        cases += 1
+        try:
+            status = subprocess.run(conv.command + ["convert-scene", "compact", str(scene), str(out)],
+                                    capture_output=True, timeout=20).returncode
+        except subprocess.TimeoutExpired:
+            status = None
+        (scene / "QuickLook").chmod(0o755)
+        if status != 1 or os.path.lexists(out):
+            failures.append("convert-scene with an unreadable folder: exit %s" % status)
+
+    def limit():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    target = base / "full"
+    target.mkdir()
+    status = subprocess.run(conv.command + ["convert", "history", "original", str(vectors / "one-voxel.vmaxhvsb"),
+                                            str(target / "out")], capture_output=True, timeout=20, preexec_fn=limit).returncode
+    if status != 1 or any(target.iterdir()):
+        failures.append("convert with no room to write: exit %d, leaves %s" % (status, [p.name for p in target.iterdir()]))
+    leftovers = [p.name for p in base.iterdir() if not p.name.startswith("Special") and p.name != "full"]
+    if leftovers:
+        failures.append("convert-scene leaves %s" % leftovers)
+    return cases + 1, failures
+
+
 def main(argv):
     if argv == ["--write"]:
         write()
@@ -291,7 +368,8 @@ def main(argv):
         for name, check in (("conversions", lambda: check_files(conv, swift, temp)),
                             ("round trips", lambda: check_round_trips(conv)),
                             ("large file checks", lambda: check_large(conv, swift, temp)),
-                            ("scene checks", lambda: check_scenes(conv, temp))):
+                            ("scene checks", lambda: check_scenes(conv, temp)),
+                            ("special file checks", lambda: check_special_files(conv, temp))):
             count, problems = check()
             for p in problems:
                 print("FAIL", p)
