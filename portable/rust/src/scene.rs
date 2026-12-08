@@ -13,7 +13,8 @@ use crate::{bad, codec, lzfse};
 use miniz_oxide::inflate::TINFLStatus;
 use serde_json::{Number, Value as Json};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::fs;
 use std::io::Result;
@@ -181,7 +182,7 @@ struct ZipEntry {
 }
 
 enum Source {
-    Directory(PathBuf),
+    Directory(PathBuf, HashSet<OsString>),
     Zip {
         bytes: Vec<u8>,
         entries: HashMap<String, ZipEntry>,
@@ -352,7 +353,13 @@ impl Package {
 
     fn open(path: &Path, limit: usize) -> Result<Package> {
         if path.is_dir() {
-            Ok(Package::new(Source::Directory(path.to_path_buf()), limit))
+            let names = fs::read_dir(path)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<Result<_>>()?;
+            Ok(Package::new(
+                Source::Directory(path.to_path_buf(), names),
+                limit,
+            ))
         } else if path.is_file() {
             Package::zip(fs::read(path)?, limit)
         } else {
@@ -393,7 +400,8 @@ impl Package {
             return Ok(Some(data.clone()));
         }
         let size = match &self.source {
-            Source::Directory(dir) => match fs::metadata(dir.join(name)) {
+            Source::Directory(_, names) if !names.contains(OsStr::new(name)) => return Ok(None),
+            Source::Directory(dir, _) => match fs::metadata(dir.join(name)) {
                 Ok(m) if m.is_file() => m.len(),
                 _ => return Ok(None),
             },
@@ -406,7 +414,7 @@ impl Package {
             return Err(object::over("scene files read", self.limit));
         }
         let data: Rc<[u8]> = match &self.source {
-            Source::Directory(dir) => fs::read(dir.join(name))?,
+            Source::Directory(dir, _) => fs::read(dir.join(name))?,
             Source::Zip { bytes, entries } => zip_read(bytes, &entries[name])?,
         }
         .into();
