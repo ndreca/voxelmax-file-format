@@ -5623,8 +5623,10 @@ static int vmax_d_symbol(uint32_t value) {
     return lo;
 }
 
+/* The L or M symbol of a value: the base values of both start 0 to 15. */
 static int vmax_lm_symbol(const int32_t *base, uint32_t value) {
     int s = 19;
+    if (value < 16) return (int)value;
     while ((uint32_t)base[s] > value) --s;
     return s;
 }
@@ -5674,7 +5676,6 @@ static int vmax_push_match(vmax_lzfse_writer *w, size_t pos, size_t ref, size_t 
 }
 
 static int vmax_lzfse_write_block(vmax_lzfse_writer *w) {
-    static uint8_t l_symbol[VMAX_L_MAX + 1], m_symbol[VMAX_M_MAX + 1];
     uint32_t l_counts[20], m_counts[20], d_counts[64], literal_counts[256], raw = 0, previous = 0;
     uint16_t l_freq[20], m_freq[20], d_freq[64], literal_freq[256];
     vmax_fse_code l_code[20], m_code[20], d_code[64], literal_code[256];
@@ -5685,12 +5686,6 @@ static int vmax_lzfse_write_block(vmax_lzfse_writer *w) {
     vmax_bits_out bits;
     uint8_t *p;
     if (!w->literals && !w->matches) return 1;
-    if (!l_symbol[VMAX_L_MAX]) {
-        for (i = 0; i <= VMAX_M_MAX; ++i) {
-            if (i <= VMAX_L_MAX) l_symbol[i] = (uint8_t)vmax_lm_symbol(vmax_l_base_value, (uint32_t)i);
-            m_symbol[i] = (uint8_t)vmax_lm_symbol(vmax_m_base_value, (uint32_t)i);
-        }
-    }
     memset(w->lit + n, 0, padded - n);
     memset(l_counts, 0, sizeof l_counts);
     memset(m_counts, 0, sizeof m_counts);
@@ -5700,8 +5695,8 @@ static int vmax_lzfse_write_block(vmax_lzfse_writer *w) {
         raw += w->l[i] + w->m[i];
         if (w->d[i] == previous) w->d[i] = 0;
         else previous = w->d[i];
-        ++l_counts[l_symbol[w->l[i]]];
-        ++m_counts[m_symbol[w->m[i]]];
+        ++l_counts[vmax_lm_symbol(vmax_l_base_value, w->l[i])];
+        ++m_counts[vmax_lm_symbol(vmax_m_base_value, w->m[i])];
         ++d_counts[vmax_d_symbol(w->d[i])];
     }
     for (i = 0; i < padded; ++i) ++literal_counts[w->lit[i]];
@@ -5743,10 +5738,10 @@ static int vmax_lzfse_write_block(vmax_lzfse_writer *w) {
         int s = vmax_d_symbol(w->d[i]);
         vmax_bits_push(&bits, vmax_d_extra_bits[s], w->d[i] - (uint32_t)vmax_d_base_value[s]);
         d_state = vmax_bits_encode(&bits, d_state, &d_code[s]);
-        s = m_symbol[w->m[i]];
+        s = vmax_lm_symbol(vmax_m_base_value, w->m[i]);
         vmax_bits_push(&bits, vmax_m_extra_bits[s], w->m[i] - (uint32_t)vmax_m_base_value[s]);
         m_state = vmax_bits_encode(&bits, m_state, &m_code[s]);
-        s = l_symbol[w->l[i]];
+        s = vmax_lm_symbol(vmax_l_base_value, w->l[i]);
         vmax_bits_push(&bits, vmax_l_extra_bits[s], w->l[i] - (uint32_t)vmax_l_base_value[s]);
         l_state = vmax_bits_encode(&bits, l_state, &l_code[s]);
         vmax_bits_flush(&bits);
