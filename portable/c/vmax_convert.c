@@ -6,6 +6,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #define VMAX_IMPLEMENTATION
+#include <signal.h>
 #include "vmax.h"
 
 static unsigned encoding(const char *name, int scene) {
@@ -20,6 +21,9 @@ int main(int argc, char **argv) {
     const char *error;
     uint8_t *data, *out;
     size_t size, out_size;
+#ifdef SIGXFSZ
+    signal(SIGXFSZ, SIG_IGN);
+#endif
     if (file) {
         kind = !strcmp(argv[2], "contents") ? VMAX_CONTENTS : !strcmp(argv[2], "history") ? VMAX_HISTORY : 0;
         output = encoding(argv[3], 0);

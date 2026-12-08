@@ -570,7 +570,8 @@ const char *vmax_scene_summary(const vmax_scene *scene, char **text, size_t *siz
 
 /* Whole-file read; 1 when the file cannot be opened or is not a regular file, -1 on a read or memory error. */
 int vmax_read_file(const char *path, uint8_t **data, size_t *size);
-/* Whole-file write to a new file; 1 when it exists or cannot be created, -1 on a write error (nothing is left). */
+/* Whole-file write to a new file, through a temporary file beside it that is renamed at the end; 1 when it exists or
+ * cannot be created, -1 on a write or memory error. A failure leaves neither file. */
 int vmax_write_file(const char *path, const uint8_t *data, size_t size);
 
 /* Writer (docs/writing.md), byte for byte as the other writers in this repository. output is VMAX_COMPACT_FILE,
@@ -5387,31 +5388,58 @@ const char *vmax_scene_summary(const vmax_scene *s, char **text, size_t *size) {
 /* Writing object files (docs/writing.md): a port of the Python reference writer, function by function. */
 
 int vmax_write_file(const char *path, const uint8_t *data, size_t size) {
+    size_t n = strlen(path), base = n;
+    char *temp;
+    int ok, exists;
 #ifdef VMAX_POSIX
-    int f = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666), ok;
+    struct stat st;
     size_t done = 0;
-    if (f < 0) return 1;
+    unsigned attempt;
+    int f = -1;
+    while (base && path[base - 1] != '/') --base;
+    if (base == n || !lstat(path, &st)) return 1;
+    if (!(temp = (char *)malloc(n + 48))) return -1;
+    for (attempt = 0; attempt < 100 && f < 0; ++attempt) {
+        snprintf(temp, n + 48, "%.*s.%s.%ld.%u", (int)base, path, path + base, (long)getpid(), attempt);
+        f = open(temp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    }
+    if (f < 0) {
+        free(temp);
+        return 1;
+    }
     while (done < size) {
         size_t step = size - done < 65536 ? size - done : 65536;
-        long n = (long)write(f, data + done, step);
-        if (n <= 0) break;
-        done += (size_t)n;
+        long got = (long)write(f, data + done, step);
+        if (got <= 0) break;
+        done += (size_t)got;
     }
-    ok = close(f) == 0 && done == size;
+    ok = !close(f) && done == size;
+    exists = !lstat(path, &st);
 #else
     FILE *f = fopen(path, "rb");
-    int ok;
+    (void)base;
     if (f) {
         fclose(f);
         return 1;
     }
-    if (!(f = fopen(path, "wb"))) return 1;
+    if (!(temp = (char *)malloc(n + 6))) return -1;
+    snprintf(temp, n + 6, "%s.part", path);
+    if (!(f = fopen(temp, "wb"))) {
+        free(temp);
+        return 1;
+    }
     ok = fwrite(data, 1, size, f) == size;
     ok = !fclose(f) && ok;
+    exists = (f = fopen(path, "rb")) != NULL;
+    if (f) fclose(f);
 #endif
-    if (ok) return 0;
-    remove(path);
-    return -1;
+    if (ok && !exists && !rename(temp, path)) {
+        free(temp);
+        return 0;
+    }
+    remove(temp);
+    free(temp);
+    return exists ? 1 : -1;
 }
 
 static const char vmax_out_of_memory[] = "out of memory";
@@ -7336,7 +7364,9 @@ static const char *vmax_scene_copy(const char *from, const char *to, int top, un
         else if (S_ISLNK(st.st_mode)) {
             char link[4096];
             long n = (long)readlink(source, link, sizeof link - 1);
-            if (n < 0 || n >= (long)sizeof link - 1) error = "cannot read a scene link";
+            if (!stat(source, &st) && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+                error = "a scene link names something that is not a file or directory";
+            else if (n < 0 || n >= (long)sizeof link - 1) error = "cannot read a scene link";
             else {
                 link[n] = 0;
                 if (symlink(link, target)) error = "cannot write a scene link";
