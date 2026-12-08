@@ -1148,6 +1148,10 @@ static const char *vmax_lzfse_v1_header(const uint8_t *p, size_t avail, vmax_lzf
 
 /* M bytes from D back, as a byte-by-byte copy makes them: each pass doubles the repeating span. */
 static void vmax_match(uint8_t *p, size_t D, size_t M) {
+    if (D == 1) {
+        memset(p, p[-1], M);
+        return;
+    }
     for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
     memcpy(p, p - D, M);
 }
