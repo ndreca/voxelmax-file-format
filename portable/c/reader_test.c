@@ -156,7 +156,7 @@ static const char *cbor(const char *s, size_t times, const char *end) {
 }
 
 static void test_cbor(void) {
-    vmax_ctx c = {0, 0, 0, UINT64_MAX};
+    vmax_ctx c = {0, 0, 0, UINT64_MAX, VMAX_LIMIT, 0};
     vmax_snapshot snaps[2];
     vmax_rec smsk;
     CHECK(!cbor("\x81", 100, "\x01"));
@@ -505,8 +505,8 @@ static void test_scene_budget(void) {
           s.objects[1].contents_state == VMAX_CONTENTS_ERROR);
     vmax_scene_free(&s);
     e[0].data = two;
-    CHECK(same(scene(e, 3, &s), "scene data inflates past 1 GiB"));
-    CHECK(!same(object(data, n, VMAX_CONTENTS), "scene data inflates past 1 GiB"));
+    CHECK(same(scene(e, 3, &s), vmax_scene_over));
+    CHECK(!same(object(data, n, VMAX_CONTENTS), vmax_scene_over));
 }
 
 static int scene_ok(const char *json) {
@@ -594,7 +594,7 @@ static void test_scenes(void) {
  * 1 GiB - 16 plus the stream's size. Run from the repository root. */
 static void test_unsized_budget(void) {
     static const char json[] = "{\"data\":\"contents-many.original.vmaxb\"}";
-    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET};
+    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0};
     vmax_source src;
     vmax_scene_object o;
     vmax_value *root;
@@ -605,7 +605,7 @@ static void test_unsized_budget(void) {
     c.a = vmax_arena_new();
     CHECK(!vmax_json_read((const uint8_t *)json, strlen(json), &root, &owner));
     o.json = root;
-    CHECK(same(vmax_scene_contents(&c, &src, &o), "scene data inflates past 1 GiB"));
+    CHECK(same(vmax_scene_contents(&c, &src, &o), vmax_scene_over));
     CHECK(o.contents_state == VMAX_CONTENTS_ERROR && c.inflated == (uint64_t)VMAX_BUDGET + 1);
     vmax_object_free(&o.contents);
     vmax_owner_free(owner);
@@ -615,7 +615,7 @@ static void test_unsized_budget(void) {
 /* A declared record size past the scene budget left fails the object before anything inflates. */
 static void test_declared_budget(void) {
     static const char json[] = "{\"data\":\"contents-many.compact.vmaxb\"}";
-    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET};
+    vmax_ctx c = {0, VMAX_BUDGET, VMAX_BUDGET - 16, VMAX_BUDGET, VMAX_LIMIT, 0};
     vmax_source src;
     vmax_scene_object o;
     vmax_value *root;
@@ -626,8 +626,8 @@ static void test_declared_budget(void) {
     c.a = vmax_arena_new();
     CHECK(!vmax_json_read((const uint8_t *)json, strlen(json), &root, &owner));
     o.json = root;
-    CHECK(same(vmax_scene_contents(&c, &src, &o), "scene data inflates past 1 GiB"));
-    CHECK(o.contents_state == VMAX_CONTENTS_ERROR && same(o.contents_error, "scene data inflates past 1 GiB"));
+    CHECK(same(vmax_scene_contents(&c, &src, &o), vmax_scene_over));
+    CHECK(o.contents_state == VMAX_CONTENTS_ERROR && same(o.contents_error, vmax_scene_over));
     vmax_object_free(&o.contents);
     vmax_owner_free(owner);
     vmax_owner_free(c.a);
