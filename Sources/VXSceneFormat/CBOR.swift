@@ -234,7 +234,7 @@ public enum CBOREncoder {
 }
 
 public enum CBORDecoder {
-    static let maxDepth = 512
+    static let maxDepth = 100
 
     public static func decode(_ data: Data) throws -> CBOR {
         try data.withUnsafeBytes { try decode($0) }

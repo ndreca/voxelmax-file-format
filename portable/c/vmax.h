@@ -518,6 +518,12 @@ const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vm
 /* vmax_object_read for a buffer from malloc, which the object then owns instead of copying: it is freed with the
  * object, or before an error returns. */
 const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vmax_object *out);
+/* Like vmax_object_read and vmax_object_read_owned, with max_decoded bytes in place of the 1 GiB a history file may
+ * inflate to. The app can write active histories past 1 GiB: a batch holds up to 100 sessions, and each saves the
+ * chunks it touched. Contents stay limited to 1 GiB. */
+const char *vmax_object_read_max(const uint8_t *data, size_t size, unsigned kind, size_t max_decoded, vmax_object *out);
+const char *vmax_object_read_owned_max(uint8_t *data, size_t size, unsigned kind, size_t max_decoded,
+                                       vmax_object *out);
 void vmax_object_free(vmax_object *object);
 /* Visit the object's voxels sorted by x, y, z, layer, colour (interop/vectors/README.md).
  * A nonzero return from each stops the walk with an error. */
@@ -560,6 +566,11 @@ typedef struct {
 /* A .vmax directory, a .vmax.zip, or a single-file ZIP .vmax. */
 const char *vmax_scene_open(const char *path, vmax_scene *out);
 const char *vmax_scene_read_zip(const uint8_t *data, size_t size, vmax_scene *out);
+/* Like vmax_scene_open and vmax_scene_read_zip, with max_decoded bytes in place of the 1 GiB bound on the package
+ * files read, the bytes inflated from object data files and the memory the scene decodes into. The app can write
+ * scenes past 1 GiB (about 31 solid 256³ objects); raise it to read them. Each object file stays limited to 1 GiB. */
+const char *vmax_scene_open_max(const char *path, size_t max_decoded, vmax_scene *out);
+const char *vmax_scene_read_zip_max(const uint8_t *data, size_t size, size_t max_decoded, vmax_scene *out);
 void vmax_scene_free(vmax_scene *scene);
 /* The scene summary of the reader contract: *text is NUL-terminated; free() it. */
 const char *vmax_scene_summary(const vmax_scene *scene, char **text, size_t *size);
@@ -1137,6 +1148,10 @@ static const char *vmax_lzfse_v1_header(const uint8_t *p, size_t avail, vmax_lzf
 
 /* M bytes from D back, as a byte-by-byte copy makes them: each pass doubles the repeating span. */
 static void vmax_match(uint8_t *p, size_t D, size_t M) {
+    if (D == 1) {
+        memset(p, p[-1], M);
+        return;
+    }
     for (; M > D; p += D, M -= D, D += D) memcpy(p, p - D, D);
     memcpy(p, p - D, M);
 }
@@ -2353,8 +2368,15 @@ static int vmax_cbor_encode(const vmax_value *v, vmax_buf *out, int depth) {
 #define VMAX_CHUNK_VOXELS 32768
 
 /* inflated: bytes inflated from compressed records and original streams, as a scene counts them. room: the scene
- * budget left when the file began, UINT64_MAX outside a scene; a scene's own context has room 1 GiB. */
-typedef struct { vmax_arena *a; size_t budget; uint64_t inflated, room; } vmax_ctx;
+ * budget left when the file began, UINT64_MAX outside a scene; a scene's own context has room 1 GiB. file: what one
+ * object file may inflate to, 1 GiB unless a history read raises it. history: the refusal then names the option. */
+typedef struct { vmax_arena *a; size_t budget; uint64_t inflated, room, file; int history; } vmax_ctx;
+/* The budget refusals. A caller that knows the max_decoded it passed can print " past N MiB" in place of
+ * " past max_decoded", as vmax_summary does, to give the same text as the Python and Rust readers. */
+static const char vmax_scene_over[] =
+    "scene data inflates past max_decoded; pass a larger max_decoded (--max-decoded-mib) to read it";
+static const char vmax_history_over[] =
+    "history inflates past max_decoded; pass a larger max_decoded (--max-decoded-mib) to read it";
 /* An SDAT run keeps its stored bytes until a snapshot first reaches it; p is NULL until then. */
 typedef struct { uint32_t type; const uint8_t *p; size_t n; const uint8_t *stored; size_t stored_n; unsigned codec; } vmax_rec;
 
@@ -2471,9 +2493,9 @@ static const char *vmax_gate_check(vmax_ctx *c, unsigned *seen, uint32_t type, u
     if (*seen & bit) return "duplicate record";
     *seen |= bit;
     if (!inflated) return NULL;
-    if (raw > VMAX_LIMIT - c->inflated) return "records inflate past 1 GiB";
+    if (raw > c->file - c->inflated) return c->history ? vmax_history_over : "records inflate past 1 GiB";
     c->inflated += raw;
-    return c->inflated > c->room ? "scene data inflates past 1 GiB" : NULL;
+    return c->inflated > c->room ? vmax_scene_over : NULL;
 }
 
 /* SDAT and mask records stay compressed until a snapshot needs them. */
@@ -2509,7 +2531,7 @@ static const char *vmax_compact(vmax_ctx *c, const uint8_t *d, size_t n, unsigne
         type = VMAX_4CC(names[r.type]);
         if (r.decoded_size == VMAX_UNKNOWN_SIZE) {
             if (r.size < 8) return "short metadata stream";
-            if ((error = vmax_inflate_lzfse(c, r.stored, r.size, (size_t)(VMAX_LIMIT - c->inflated), 1, &payload, &size)) ||
+            if ((error = vmax_inflate_lzfse(c, r.stored, r.size, (size_t)(c->file - c->inflated), 1, &payload, &size)) ||
                 (error = vmax_gate_check(c, &seen, type, size, 1)) || (error = vmax_push_rec(out, type, payload, size)))
                 return error;
         } else if ((error = vmax_gate_check(c, &seen, type, r.decoded_size, r.codec != VMAX_RAW)) ||
@@ -3397,8 +3419,9 @@ static const char *vmax_v1_plist(vmax_ctx *c, const uint8_t *d, size_t n, vmax_v
     size_t size = n;
     const char *error;
     if (n < 8 || memcmp(d, "bplist00", 8)) {
-        if (vmax_inflate_lzfse(c, d, n, VMAX_BUDGET, 0, &p, &size) || size < 8 || memcmp(p, "bplist00", 8))
-            return "expected a binary property list";
+        if ((error = vmax_inflate_lzfse(c, d, n, (size_t)c->file, 0, &p, &size)) == vmax_over_limit && c->history)
+            return vmax_history_over;
+        if (error || size < 8 || memcmp(p, "bplist00", 8)) return "expected a binary property list";
         c->inflated += size;
     }
     if ((error = vmax_bplist_parse(p, size, c->a, root))) return error;
@@ -3500,7 +3523,7 @@ static const char *vmax_v1(vmax_ctx *c, const uint8_t *d, size_t n, unsigned kin
 
 /* owned, when not NULL, is data from malloc: the object keeps it instead of a copy, and it is freed on every error. */
 static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned kind, vmax_object *out, uint64_t room,
-                                    uint64_t *inflated, uint8_t *owned) {
+                                    size_t max_decoded, uint64_t *inflated, uint8_t *owned) {
     vmax_ctx c;
     vmax_recs recs = {0, 0, 0};
     uint8_t *copy = owned;
@@ -3516,7 +3539,9 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
         free(owned);
         return "out of memory";
     }
-    c.budget = VMAX_BUDGET;
+    c.history = kind == VMAX_HISTORY;
+    c.file = c.history ? max_decoded : VMAX_LIMIT;
+    c.budget = c.history && max_decoded > VMAX_BUDGET ? max_decoded : VMAX_BUDGET;
     c.inflated = 0;
     c.room = room;
     out->owner = c.a;
@@ -3551,13 +3576,22 @@ static const char *vmax_object_load(const uint8_t *data, size_t size, unsigned k
 }
 
 const char *vmax_object_read(const uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
-    uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, NULL);
+    return vmax_object_read_max(data, size, kind, VMAX_LIMIT, out);
 }
 
 const char *vmax_object_read_owned(uint8_t *data, size_t size, unsigned kind, vmax_object *out) {
+    return vmax_object_read_owned_max(data, size, kind, VMAX_LIMIT, out);
+}
+
+const char *vmax_object_read_max(const uint8_t *data, size_t size, unsigned kind, size_t max_decoded, vmax_object *out) {
     uint64_t inflated;
-    return vmax_object_load(data, size, kind, out, UINT64_MAX, &inflated, data);
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, NULL);
+}
+
+const char *vmax_object_read_owned_max(uint8_t *data, size_t size, unsigned kind, size_t max_decoded,
+                                       vmax_object *out) {
+    uint64_t inflated;
+    return vmax_object_load(data, size, kind, out, UINT64_MAX, max_decoded, &inflated, data);
 }
 
 void vmax_object_free(vmax_object *object) {
@@ -4641,7 +4675,8 @@ static const char *vmax_zip_open(vmax_ctx *c, const uint8_t *z, size_t n, vmax_s
     return NULL;
 }
 
-static const char vmax_too_large[] = "scene files exceed the reader's budget";
+static const char vmax_too_large[] =
+    "scene files read past max_decoded; pass a larger max_decoded (--max-decoded-mib) to read it";
 
 /* Follows symbolic links. 0 read, 1 missing or not a regular file, -1 read or memory error, -2 larger than limit */
 static int vmax_read_regular(const char *path, size_t limit, uint8_t **data, size_t *size) {
@@ -4701,7 +4736,7 @@ static int vmax_dir_read(vmax_ctx *c, vmax_source *src, const uint8_t *name, siz
     path[dir_n] = '/';
     memcpy(path + dir_n + 1, name, name_n);
     path[dir_n + 1 + name_n] = 0;
-    if ((r = vmax_read_regular(path, VMAX_BUDGET - src->used, &data, &n)) == -2) {
+    if ((r = vmax_read_regular(path, (size_t)(c->room - src->used), &data, &n)) == -2) {
         *error = vmax_too_large;
         return -1;
     }
@@ -4746,7 +4781,7 @@ static int vmax_source_read(vmax_ctx *c, vmax_source *src, const uint8_t *name, 
         free(full);
         if (!e || !vmax_zip_listed(src, e)) return 0;
         if (!e->data) {
-            const char *failure = e->size > VMAX_BUDGET - src->used ? vmax_too_large : vmax_zip_read(c, src, e);
+            const char *failure = e->size > c->room - src->used ? vmax_too_large : vmax_zip_read(c, src, e);
             if (failure) {
                 e->data = NULL;
                 *error = failure;
@@ -4865,13 +4900,13 @@ static const char *vmax_scene_contents(vmax_ctx *c, vmax_source *src, vmax_scene
         uint8_t *owned = data == b.p ? b.p : NULL;
         if (owned) b.p = NULL;
         if ((o->contents_error = vmax_object_load(data, n, VMAX_CONTENTS, &o->contents,
-                                                  c->inflated < VMAX_BUDGET ? VMAX_BUDGET - c->inflated : 0, &file,
-                                                  owned)))
+                                                  c->inflated < c->room ? c->room - c->inflated : 0, VMAX_LIMIT,
+                                                  &file, owned)))
             o->contents_state = VMAX_CONTENTS_ERROR;
     }
     free(b.p);
     c->inflated += file;
-    return c->inflated > VMAX_BUDGET ? "scene data inflates past 1 GiB" : NULL;
+    return c->inflated > c->room ? vmax_scene_over : NULL;
 }
 
 /* For each object, the first object whose key names the same file: a package file is decoded once per scene. */
@@ -4985,20 +5020,26 @@ static const char *vmax_scene_zip(vmax_ctx *c, const uint8_t *data, size_t size,
     return vmax_scene_finish(c, &src, out);
 }
 
-static const char *vmax_scene_begin(vmax_scene *out, vmax_ctx *c) {
+static const char *vmax_scene_begin(vmax_scene *out, vmax_ctx *c, size_t max_decoded) {
     memset(out, 0, sizeof *out);
     if (!(c->a = vmax_arena_new())) return "out of memory";
-    c->budget = VMAX_BUDGET;
+    c->budget = max_decoded;
     c->inflated = 0;
-    c->room = VMAX_BUDGET;
+    c->room = max_decoded;
+    c->file = VMAX_LIMIT;
+    c->history = 0;
     out->owner = c->a;
     return NULL;
 }
 
 const char *vmax_scene_read_zip(const uint8_t *data, size_t size, vmax_scene *out) {
+    return vmax_scene_read_zip_max(data, size, VMAX_BUDGET, out);
+}
+
+const char *vmax_scene_read_zip_max(const uint8_t *data, size_t size, size_t max_decoded, vmax_scene *out) {
     vmax_ctx c;
     uint8_t *copy;
-    const char *error = vmax_scene_begin(out, &c);
+    const char *error = vmax_scene_begin(out, &c, max_decoded);
     if (error) return error;
     if (!(copy = (uint8_t *)vmax_alloc(c.a, size))) {
         vmax_scene_free(out);
@@ -5009,13 +5050,17 @@ const char *vmax_scene_read_zip(const uint8_t *data, size_t size, vmax_scene *ou
 }
 
 const char *vmax_scene_open(const char *path, vmax_scene *out) {
+    return vmax_scene_open_max(path, VMAX_BUDGET, out);
+}
+
+const char *vmax_scene_open_max(const char *path, size_t max_decoded, vmax_scene *out) {
     vmax_ctx c;
     size_t size;
     uint8_t *data;
     int r;
-    const char *error = vmax_scene_begin(out, &c);
+    const char *error = vmax_scene_begin(out, &c, max_decoded);
     if (error) return error;
-    if ((r = vmax_read_regular(path, VMAX_BUDGET, &data, &size)) == 1) {
+    if ((r = vmax_read_regular(path, max_decoded, &data, &size)) == 1) {
         vmax_source src;
         memset(&src, 0, sizeof src);
         src.dir = path;

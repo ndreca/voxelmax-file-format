@@ -3,7 +3,7 @@
 use crate::hash::{sha256_hex, Sha256};
 use crate::object::{self, Contents, Kind, Mask, Snapshot, Voxels};
 use crate::plist::Value;
-use crate::{bad, scene};
+use crate::{bad, codec::LIMIT, scene};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::Result;
@@ -202,6 +202,16 @@ pub fn geometry(contents: &Contents) -> Result<String> {
 
 /// The object summary of interop/vectors/README.md.
 pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
+    object_summary_with_max_decoded(bytes, kind, LIMIT)
+}
+
+/// Like [`object_summary`], reading a history with
+/// [`object::read_history_with_max_decoded`].
+pub fn object_summary_with_max_decoded(
+    bytes: &[u8],
+    kind: Kind,
+    max_decoded: usize,
+) -> Result<String> {
     let mut out = String::new();
     match kind {
         Kind::Contents => {
@@ -221,7 +231,7 @@ pub fn object_summary(bytes: &[u8], kind: Kind) -> Result<String> {
             let _ = writeln!(out, "geometry {}", geometry(&contents)?);
         }
         Kind::History => {
-            let snapshots = object::read_history(bytes)?;
+            let snapshots = object::read_history_with_max_decoded(bytes, max_decoded)?;
             let _ = writeln!(out, "kind history\nsnapshots {}", snapshots.len());
             let mut hashes = Hashes::new();
             for (i, s) in snapshots.iter().enumerate() {
