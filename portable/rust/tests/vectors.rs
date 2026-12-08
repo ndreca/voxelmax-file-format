@@ -292,3 +292,33 @@ fn scene_file_names_match_exactly() {
     fs::remove_dir_all(&work).unwrap();
     assert!(summary.contains("object 0 contents missing\n"), "{summary}");
 }
+
+#[cfg(unix)]
+#[test]
+fn scenes_with_an_unreadable_folder_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = std::env::temp_dir().join(format!("vmax-unreadable-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir(&work).unwrap();
+    let scene = work.join("in.vmax");
+    fs::create_dir(&scene).unwrap();
+    for (file, bytes) in files(&repository().join("Samples/Beacon.vmax")) {
+        fs::write(scene.join(file), bytes).unwrap();
+    }
+    let folder = scene.join("extra");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("notes.txt"), b"kept").unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&folder).is_ok();
+    let result = convert_scene(&scene, &work.join("out.vmax"), Encoding::Original);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    let left: Vec<_> = fs::read_dir(&work)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    fs::remove_dir_all(&work).unwrap();
+    if !readable {
+        assert!(result.is_err());
+        assert_eq!(left, ["in.vmax"]);
+    }
+}
