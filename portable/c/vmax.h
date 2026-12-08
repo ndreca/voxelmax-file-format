@@ -7415,7 +7415,8 @@ static const char *vmax_scene_file(const char *path, int kind, unsigned output, 
 static int vmax_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 /* The directory from into the new directory to; top converts object files and writes manifest as scene.json. Every
- * file must be a regular file once links are followed, and a link to a directory is refused. */
+ * file must be a regular file once links are followed; a link to a directory, and a directory with an object file's
+ * name, are refused. */
 static const char *vmax_scene_copy(const char *from, const char *to, int top, unsigned output, const vmax_buf *manifest,
                                    const uint8_t *scene, size_t scene_size) {
     DIR *d;
@@ -7450,7 +7451,8 @@ static const char *vmax_scene_copy(const char *from, const char *to, int top, un
             if (vmax_write_file(target, manifest->n ? manifest->p : scene, manifest->n ? manifest->n : scene_size))
                 error = "cannot write scene.json";
         } else if (!stat(source, &st) && S_ISDIR(st.st_mode)) {
-            if (lstat(source, &st) || !S_ISDIR(st.st_mode)) error = "a scene entry is a link to a directory";
+            if (kind) error = "an object file is a directory";
+            else if (lstat(source, &st) || !S_ISDIR(st.st_mode)) error = "a scene entry is a link to a directory";
             else error = vmax_scene_copy(source, target, 0, output, manifest, scene, scene_size);
         } else if (kind) error = vmax_scene_file(source, kind, output, target);
         else {
