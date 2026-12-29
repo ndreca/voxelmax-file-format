@@ -41,6 +41,7 @@ Readers in more languages are welcome, in this repository under `portable/<langu
 | `contents*.vmaxb` | Object voxels and metadata. Saved selections also use this encoding. Instances can share contents. |
 | `history*.vmaxhvsb` | Active undo snapshots. Other history files have their own layouts. |
 | `animations.vmaxa` | Clips, tracks, keys, markers and playback assignments. Its version is independent of the scene version. |
+| `presentation.json` | What a tap starts: clips, recordings and behaviors. Optional. |
 
 ## Verify an implementation
 
