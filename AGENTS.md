@@ -9,7 +9,7 @@ The specification and reference libraries for the Voxel Max `.vmax` scene format
 | Path | Contents |
 | --- | --- |
 | `SPEC.md` | The normative specification: scene directory, object file encodings, conversion. |
-| `docs/` | Normative detail linked from SPEC: `scene-json.md`, `palette.md`, `history.md`, `animation.md`, `compatibility.md`; `languages.md` shows the libraries in use. |
+| `docs/` | Normative detail linked from SPEC: `scene-json.md`, `palette.md`, `history.md`, `animation.md`, `presentation.md`, `compatibility.md`; `languages.md` shows the libraries in use. |
 | `Sources/`, `Tests/`, `Package.swift` | The Swift package (Apple platforms): full encode and decode, including the original encoding. |
 | `portable/c`, `portable/rust`, `portable/python` | Portable readers and writers of the compact record framing. |
 | `interop/` | Cross-language checks and shared test vectors (`interop/vectors/`). |
